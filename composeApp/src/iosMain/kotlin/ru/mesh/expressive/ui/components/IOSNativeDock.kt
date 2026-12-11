@@ -3,17 +3,23 @@ package ru.mesh.expressive.ui.components
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.UIKitInteropInteractionMode
 import androidx.compose.ui.viewinterop.UIKitInteropProperties
 import androidx.compose.ui.viewinterop.UIKitViewController
 import kotlinx.cinterop.ExperimentalForeignApi
+import platform.UIKit.UIApplication
+import platform.UIKit.UIColor
 import platform.UIKit.UIViewController
+import platform.UIKit.UIWindow
 import ru.mesh.expressive.ui.theme.LocalIsDarkTheme
 import ru.mesh.expressive.ui.theme.LocalVisualStyle
 import ru.mesh.expressive.ui.theme.VISUAL_STYLE_MONOCHROME
@@ -86,6 +92,12 @@ internal class IOSNativeDock(private val factory: IOSDockFactory) : NativeDock {
             LocalIsDarkTheme.current, LocalVisualStyle.current == VISUAL_STYLE_MONOCHROME, opacity
         )
 
+        // Compose cuts a transparent hole for the interop view; what shows through is the window /
+        // root view background (white by default). That was the white rectangle behind the dock in
+        // dark theme. Paint the host with the app background so the hole matches the screen.
+        val hostBackground = MaterialTheme.colorScheme.background
+        SideEffect { applyHostBackground(hostBackground) }
+
         UIKitViewController(
             factory = factory::makeDock,
             modifier = modifier
@@ -121,4 +133,20 @@ private fun MainTab.systemSymbol(): String = when (this) {
     MainTab.EVENTS_FEED -> "bell"
     MainTab.SETTINGS -> "gearshape"
     MainTab.AUTH -> "person.crop.circle"
+}
+
+@OptIn(ExperimentalForeignApi::class)
+private fun applyHostBackground(color: Color) {
+    val ui = UIColor.colorWithRed(
+        red = color.red.toDouble(),
+        green = color.green.toDouble(),
+        blue = color.blue.toDouble(),
+        alpha = 1.0
+    )
+    UIApplication.sharedApplication.windows.forEach { window ->
+        (window as? UIWindow)?.let {
+            it.backgroundColor = ui
+            it.rootViewController?.view?.backgroundColor = ui
+        }
+    }
 }
