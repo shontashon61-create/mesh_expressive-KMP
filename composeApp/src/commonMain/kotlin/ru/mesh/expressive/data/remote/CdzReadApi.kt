@@ -11,6 +11,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
+import io.ktor.http.content.ByteArrayContent
 import io.ktor.http.contentType
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -164,23 +165,23 @@ internal class CdzReadApi(
                     header(k, v)
                 }
             }
+            val boundary = "MeshForm" + buildString {
+                val alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                repeat(24) { append(alphabet[kotlin.random.Random.nextInt(alphabet.length)]) }
+            }
+            // Same bytes a browser sends: ONE Content-Disposition with filename, JSON part type,
+            // known Content-Length (no chunked body). Ktor's formData() added a second
+            // Content-Disposition header and Darwin sent it chunked: server answered HTTP 500
+            // MultipartException on iOS.
+            val multipart = "--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"request\"; filename=\"blob\"\r\n" +
+                "Content-Type: application/json\r\n\r\n" +
+                requestJson + "\r\n" +
+                "--$boundary--\r\n"
             setBody(
-                MultiPartFormDataContent(
-                    formData {
-                        append(
-                            key = "request",
-                            value = requestJson.encodeToByteArray(),
-                            headers = Headers.build {
-                                append(HttpHeaders.ContentType, "application/json")
-                                // formData already adds `form-data; name="request"`.
-                                // Add only the filename to avoid duplicating that header.
-                                append(
-                                    HttpHeaders.ContentDisposition,
-                                    "filename=\"blob\""
-                                )
-                            }
-                        )
-                    }
+                ByteArrayContent(
+                    multipart.encodeToByteArray(),
+                    ContentType.parse("multipart/form-data; boundary=$boundary")
                 )
             )
         }
