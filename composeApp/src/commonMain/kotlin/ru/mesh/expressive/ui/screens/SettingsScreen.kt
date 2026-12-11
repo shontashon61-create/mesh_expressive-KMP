@@ -878,9 +878,10 @@ fun SettingsScreen(
         // 4. Section: Оценки и Успеваемость
         item {
             val dashboardGpaScope by viewModel.dashboardGpaScope.collectAsState()
+            val gradeScalePreference by viewModel.gradeScalePreference.collectAsState()
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SettingsSectionHeader("Оценки и Цели успеваемости")
-                ExpressiveSegmentedCard(index = 0, count = 4, highlighted = highlightedSettingKey == "cfg_gpa") {
+                ExpressiveSegmentedCard(index = 0, count = 5, highlighted = highlightedSettingKey == "cfg_gpa") {
                     SettingsToggleRow(
                         icon = Icons.Rounded.Calculate,
                         title = "Средневзвешенный балл",
@@ -890,7 +891,32 @@ fun SettingsScreen(
                         onCheckedChange = { viewModel.toggleShowWeightedGpa(it) }
                     )
                 }
-                ExpressiveSegmentedCard(index = 1, count = 4) {
+                ExpressiveSegmentedCard(index = 1, count = 5) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SettingsIconBadge(icon = Icons.Rounded.Calculate)
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column {
+                            Text("Система оценивания", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text("Авто берёт шкалу из данных МЭШ. Если оценки считаются неверно, выберите свою", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    val scaleOptions = remember {
+                        listOf(
+                            "AUTO" to "Авто",
+                            "FIVE" to "5-балльная",
+                            "TEN" to "10-балльная"
+                        )
+                    }
+                    val selectedScaleOption = scaleOptions.find { it.first == gradeScalePreference } ?: scaleOptions.first()
+                    ru.mesh.expressive.ui.components.M3ConnectedButtonGroup(
+                        items = scaleOptions,
+                        selectedItem = selectedScaleOption,
+                        onItemSelected = { viewModel.setGradeScalePreference(it.first) },
+                        label = { it.second },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                ExpressiveSegmentedCard(index = 2, count = 5) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SettingsIconBadge(icon = Icons.Rounded.CalendarMonth)
                         Spacer(modifier = Modifier.width(14.dp))
@@ -918,7 +944,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                ExpressiveSegmentedCard(index = 2, count = 4) {
+                ExpressiveSegmentedCard(index = 3, count = 5) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SettingsIconBadge(icon = Icons.Rounded.TrendingUp)
                         Spacer(modifier = Modifier.width(14.dp))
@@ -943,7 +969,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                ExpressiveSegmentedCard(index = 3, count = 4) {
+                ExpressiveSegmentedCard(index = 4, count = 5) {
                     GpaTargetScoreContent(
                         gpaTargetScore = gpaTargetScore,
                         onValueChange = { viewModel.setGpaTargetScore(it) },

@@ -136,6 +136,9 @@ class MeshMainViewModel(
     private val _showWeightedGpa = MutableStateFlow(sessionManager.showWeightedGpa)
     val showWeightedGpa: StateFlow<Boolean> = _showWeightedGpa.asStateFlow()
 
+    private val _gradeScalePreference = MutableStateFlow(sessionManager.gradeScalePreference)
+    val gradeScalePreference: StateFlow<String> = _gradeScalePreference.asStateFlow()
+
     private val _hideCompletedQuests = MutableStateFlow(sessionManager.hideCompletedQuests)
     val hideCompletedQuests: StateFlow<Boolean> = _hideCompletedQuests.asStateFlow()
 
@@ -592,7 +595,8 @@ class MeshMainViewModel(
         _showWeightedGpa,
         periodsSchedules,
         corePeriods,
-        _dashboardGpaScope
+        _dashboardGpaScope,
+        _gradeScalePreference
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val subjects = values[0] as List<SubjectSummary>
@@ -1476,6 +1480,13 @@ class MeshMainViewModel(
     fun toggleHideExtraActivities(enabled: Boolean) {
         sessionManager.hideExtraActivities = enabled
         _hideExtraActivities.value = enabled
+    }
+
+    fun setGradeScalePreference(value: String) {
+        val normalized = if (value == "FIVE" || value == "TEN") value else "AUTO"
+        sessionManager.gradeScalePreference = normalized
+        _gradeScalePreference.value = normalized
+        repository.refreshLiveGpaAndRating()
     }
 
     fun toggleShowWeightedGpa(enabled: Boolean) {

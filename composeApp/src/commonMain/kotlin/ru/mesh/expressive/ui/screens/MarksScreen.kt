@@ -64,6 +64,7 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
     val isRefreshing by viewModel.isRefreshing.collectAsState()
     val viewMode by viewModel.marksViewMode.collectAsState()
     val showWeightedGpa by viewModel.showWeightedGpa.collectAsState()
+    val gradeScalePref by viewModel.gradeScalePreference.collectAsState()
 
     val periodsSchedules by viewModel.periodsSchedules.collectAsState()
     val corePeriods by viewModel.corePeriods.collectAsState()
@@ -126,7 +127,7 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
     }
 
     // Фильтрация предметов и пересчет среднего балла и итоговых оценок под выбранный период
-    val displaySubjectSummaries = remember(subjectSummaries, selectedPeriod, showWeightedGpa) {
+    val displaySubjectSummaries = remember(subjectSummaries, selectedPeriod, showWeightedGpa, gradeScalePref) {
         val today = todayDateStr
 
         if (selectedPeriod.id == "all") {
@@ -212,7 +213,7 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
         availableControlForms.any { it.first.equals(sel, ignoreCase = true) }
     }
 
-    val filteredSubjectSummaries = remember(displaySubjectSummaries, activeControlForm, showWeightedGpa) {
+    val filteredSubjectSummaries = remember(displaySubjectSummaries, activeControlForm, showWeightedGpa, gradeScalePref) {
         val filterForm = activeControlForm ?: return@remember displaySubjectSummaries
         displaySubjectSummaries.mapNotNull { subj ->
             val matchedMarks = subj.marks.filter {
@@ -264,13 +265,13 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
     }
 
     // Локальный расчёт строго по оценкам выбранного периода (четверти / всего года)
-    val localGpa = remember(displaySubjectSummaries, showWeightedGpa) {
+    val localGpa = remember(displaySubjectSummaries, showWeightedGpa, gradeScalePref) {
         val subjAverages = displaySubjectSummaries.mapNotNull { subj ->
             subj.localAverage(showWeightedGpa).takeIf { it.hasValue }?.value
         }
         if (subjAverages.isNotEmpty()) subjAverages.average() else 0.0
     }
-    val localGpaPartial = remember(displaySubjectSummaries, showWeightedGpa) {
+    val localGpaPartial = remember(displaySubjectSummaries, showWeightedGpa, gradeScalePref) {
         displaySubjectSummaries.any { subj ->
             subj.localAverage(showWeightedGpa).let { it.isPartial || it.mixedScales }
         }

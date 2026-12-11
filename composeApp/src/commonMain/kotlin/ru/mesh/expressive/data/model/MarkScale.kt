@@ -1,5 +1,8 @@
 package ru.mesh.expressive.data.model
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -69,6 +72,23 @@ object MarkScale {
     private val FIVE_RANGE = 2..5
     private val TEN_RANGE = 1..10
 
+    /**
+     * The grading system the user picked in Settings. UNKNOWN means "Auto": use only the scale the
+     * API confirmed for each mark. FIVE / TEN is an explicit user decision and overrides the API
+     * field for every mark (the user knows which system their school uses).
+     * Compose state, so screens that read it recompute when the setting changes.
+     */
+    var userScale: GradeScale by mutableStateOf(GradeScale.UNKNOWN)
+
+    fun effective(apiScale: GradeScale): GradeScale =
+        if (userScale != GradeScale.UNKNOWN) userScale else apiScale
+
+    fun fromPreference(value: String?): GradeScale = when (value?.trim()?.uppercase()) {
+        "FIVE" -> GradeScale.FIVE
+        "TEN" -> GradeScale.TEN
+        else -> GradeScale.UNKNOWN
+    }
+
     /** Maps an explicit `grade_system_type` value. Anything else stays UNKNOWN. */
     fun fromGradeSystemType(type: String?): GradeScale =
         when (type?.trim()?.lowercase()) {
@@ -117,7 +137,7 @@ object MarkScale {
      * - text marks: not numeric.
      */
     fun classify(mark: MarkItem, overrideValue: Int? = null): MarkCount {
-        val scale = mark.scale
+        val scale = effective(mark.scale)
         if (overrideValue != null) {
             return if (isInRange(overrideValue, scale)) MarkCount.Counted(overrideValue) else MarkCount.Dropped
         }
@@ -139,12 +159,12 @@ object MarkScale {
 
     /** Common explicit scale of the marks, UNKNOWN when absent or conflicting. */
     fun scaleOf(marks: Iterable<MarkItem>): GradeScale {
-        val explicit = marks.map { it.scale }.filter { it != GradeScale.UNKNOWN }.distinct()
+        val explicit = marks.map { effective(it.scale) }.filter { it != GradeScale.UNKNOWN }.distinct()
         return if (explicit.size == 1) explicit.first() else GradeScale.UNKNOWN
     }
 
     fun average(marks: List<MarkItem>, weighted: Boolean): MarkAverage {
-        val explicit = marks.map { it.scale }.filter { it != GradeScale.UNKNOWN }.distinct()
+        val explicit = marks.map { effective(it.scale) }.filter { it != GradeScale.UNKNOWN }.distinct()
         var sum = 0.0
         var totalWeight = 0.0
         var counted = 0

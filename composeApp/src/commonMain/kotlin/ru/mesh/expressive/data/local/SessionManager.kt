@@ -12,6 +12,7 @@ import ru.mesh.expressive.data.model.EgeOgeExamDTO
 import ru.mesh.expressive.data.model.FeedEventItem
 import ru.mesh.expressive.data.model.GamificationProfile
 import ru.mesh.expressive.data.model.GovExamItem
+import ru.mesh.expressive.data.model.MarkScale
 import ru.mesh.expressive.data.model.HomeworkItem
 import ru.mesh.expressive.data.model.LessonScheduleItem
 import ru.mesh.expressive.data.model.MealsBalance
@@ -39,6 +40,7 @@ class SessionManager(
     init {
         RegionRegistry.setActiveRegion(selectedRegionId, customRegionUrl)
         RegionRegistry.setCollegeRoleId(collegeRoleId)
+        MarkScale.userScale = MarkScale.fromPreference(gradeScalePreference)
         if (settings.getStringOrNull("epgu_refresh_state") == null &&
             !settings.getStringOrNull("epgu_session_id").isNullOrBlank()
         ) {
@@ -376,6 +378,14 @@ class SessionManager(
     var showWeightedGpa: Boolean
         get() = settings.getBoolean("show_weighted_gpa", true)
         set(value) = settings.putBoolean("show_weighted_gpa", value)
+
+    /** "AUTO" (scale from MESH data), "FIVE" or "TEN" (the user's choice). */
+    var gradeScalePreference: String
+        get() = settings.getString("grade_scale_preference", "AUTO")
+        set(value) {
+            settings.putString("grade_scale_preference", value)
+            MarkScale.userScale = MarkScale.fromPreference(value)
+        }
 
     var hideCompletedQuests: Boolean
         get() = settings.getBoolean("hide_completed_quests", false)
