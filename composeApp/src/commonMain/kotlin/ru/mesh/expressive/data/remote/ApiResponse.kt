@@ -192,7 +192,13 @@ internal suspend inline fun <reified T> executeMeshRequest(
         val respHeaders = resp.headers.entries().associate { it.key to it.value }
 
         if (status !in 200..399) {
-            val errBody = runCatching { resp.bodyAsText() }.getOrDefault("")
+            val errBody = try {
+                resp.bodyAsText()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                ""
+            }
             RegionDiagnosticsLog.log(
                 "MESH_HTTP",
                 "${method.value} $path -> $status ${errBody.take(512).replace("\n", " ")}"
@@ -234,6 +240,8 @@ internal suspend inline fun <reified T> executeMeshRequest(
             data = parsedData,
             headers = respHeaders
         )
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
     } catch (e: Exception) {
         RegionDiagnosticsLog.log("MESH_HTTP_ERR", "${method.value} $path -> ${e::class.simpleName}: ${e.message}")
         ApiResponse(statusCode = 0, data = null, errorText = e.message)

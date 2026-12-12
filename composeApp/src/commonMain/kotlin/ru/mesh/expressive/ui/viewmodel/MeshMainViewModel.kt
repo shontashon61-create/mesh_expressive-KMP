@@ -2794,6 +2794,8 @@ class MeshMainViewModel(
                             )
                         }
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {
                 } finally {
                     _isLoadingHomeworkMaterials.value = false
@@ -3313,6 +3315,8 @@ class MeshMainViewModel(
         viewModelScope.launch {
             try {
                 repository.loadScheduleForDateRange(beginDate, endDate)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {}
         }
     }

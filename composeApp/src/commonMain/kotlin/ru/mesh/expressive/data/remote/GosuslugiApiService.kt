@@ -838,7 +838,13 @@ class GosuslugiApiService(
             val status = resp.status.value
             val respHeaders = resp.headers.entries().associate { it.key to it.value }
             if (status !in 200..399) {
-                val snippet = runCatching { resp.bodyAsText() }.getOrDefault("")
+                val snippet = try {
+                    resp.bodyAsText()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    ""
+                }
                 RegionDiagnosticsLog.log("EPGU_HTTP", "${method.value} /$path -> $status ${snippet.take(512).replace("\n", " ")}")
                 return ApiResponse(statusCode = status, data = null, errorText = snippet, headers = respHeaders)
             }
@@ -857,6 +863,8 @@ class GosuslugiApiService(
                 }
             }
             ApiResponse(statusCode = status, data = parsed, headers = respHeaders)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             RegionDiagnosticsLog.log("EPGU_HTTP_ERR", "${method.value} /$path -> ${e::class.simpleName}: ${e.message}")
             ApiResponse(statusCode = 0, data = null, errorText = e.message)

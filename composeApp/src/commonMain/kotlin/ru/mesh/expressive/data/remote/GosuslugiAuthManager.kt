@@ -399,6 +399,8 @@ class GosuslugiAuthManager(
             Result.failure(
                 IllegalStateException("Ошибка обновления сессии Госуслуг: HTTP $errCode $respJson")
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -461,6 +463,8 @@ class GosuslugiAuthManager(
             sessionManager.epguRefreshState = state
             sessionManager.authToken = newAccess
             newAccess
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }

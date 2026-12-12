@@ -6734,6 +6734,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 sessionManager.cachedWeekSchedule = updated
                 return@withContext true
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
         false
     }
@@ -6821,6 +6823,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             _weekSchedule.value = updated
             sessionManager.cachedWeekSchedule = updated
             return@withContext true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             false
         }
