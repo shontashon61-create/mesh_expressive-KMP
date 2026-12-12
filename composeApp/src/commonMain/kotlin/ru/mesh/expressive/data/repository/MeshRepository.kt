@@ -2561,6 +2561,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             val (raw, bearer) = currentRawAndBearer()
             val mobileResp = try {
                 mobileCall(bearer)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 null
             }
@@ -2570,6 +2572,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             if (RegionRegistry.currentRegion.isCollege) {
                 val webResp = try {
                     webCall(raw, bearer)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {
                     null
                 }
@@ -2580,6 +2584,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
             val webResp = try {
                 webCall(raw, bearer)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 null
             }
@@ -2736,6 +2742,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                     "College eventcalendar HTTP ${evResp.code()}"
                                 )
                             }
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
                         } catch (e: Exception) {
                             ru.mesh.expressive.util.RegionDiagnosticsLog.log(
                                 "HOMEWORK",
@@ -2855,6 +2863,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         // 3. Домашние задания (Mobile API + Web fallback + EventCalendar)
@@ -2959,6 +2969,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     sessionManager.cachedHomeworkList = combinedHw
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
             }
 
