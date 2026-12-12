@@ -2288,9 +2288,10 @@ class MeshRepository(val sessionManager: SessionManager) {
                         sessionManager.collegeRoleId = prevRoleId
                         RegionRegistry.setActiveRegion(RegionRegistry.REGION_MOSCOW)
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     sessionManager.collegeRoleId = prevRoleId
                     RegionRegistry.setActiveRegion(RegionRegistry.REGION_MOSCOW)
+                    if (e is kotlinx.coroutines.CancellationException) throw e
                 }
             }
 
@@ -2307,6 +2308,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         "AUTH_PROBE",
                         "College profile_info -> HTTP ${infoResp.code()} [$infoSummary]"
                     )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     ru.mesh.expressive.util.RegionDiagnosticsLog.log("AUTH_PROBE", "College profile_info err: ${e::class.simpleName}")
                 }
@@ -2322,6 +2325,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         "AUTH_PROBE",
                         "College profeducation/academic_years -> HTTP ${ayResp.code()} $aySnippet"
                     )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     ru.mesh.expressive.util.RegionDiagnosticsLog.log("AUTH_PROBE", "College profeducation/academic_years err: ${e::class.simpleName}")
                 }
@@ -2338,6 +2343,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         "AUTH_PROBE",
                         "College profeducation/periods_schedules -> HTTP ${psResp.code()} size=$psCount"
                     )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     ru.mesh.expressive.util.RegionDiagnosticsLog.log("AUTH_PROBE", "College profeducation/periods_schedules err: ${e::class.simpleName}")
                 }
@@ -2365,6 +2372,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                             mobileProfileResp = probeResp
                             break
                         }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) {}
                 }
 
