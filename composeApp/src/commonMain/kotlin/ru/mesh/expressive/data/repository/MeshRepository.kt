@@ -5968,6 +5968,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 notifyUnauthorized()
             }
             null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
@@ -6015,7 +6017,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         )
                     )
                 }
-            }.getOrNull()
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
             val signed = extResp?.body()?.externalLink?.takeIf { it.isNotBlank() }
             if (signed != null) return@withContext signed
         }
@@ -6046,7 +6048,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
                 if (lessonId != null && lessonId > 0L && token.isNotBlank() && pid > 0L) {
-                    val lessonDetails = runCatching { fetchLessonDetails(lessonId) }.getOrNull()
+                    val lessonDetails = runCatching { fetchLessonDetails(lessonId) }
+                        .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                        .getOrNull()
                     val matchedMat = lessonDetails?.testMaterials?.firstOrNull { mat ->
                         resolvedMaterialUuid != null && mat.materialUuid.equals(resolvedMaterialUuid, ignoreCase = true)
                     } ?: lessonDetails?.testMaterials?.firstOrNull { it.homeworkEntryId != null }
