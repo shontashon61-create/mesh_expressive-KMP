@@ -1490,6 +1490,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 }
                 _aeGroups.value = items
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
         }
     }
@@ -1525,7 +1527,10 @@ class MeshRepository(val sessionManager: SessionManager) {
                         ids = numericId,
                         excludeScheduleSlots = false
                     )
-                }.getOrNull()
+                }.getOrElse { failure ->
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
+                    null
+                }
                 if (byIdResp?.isSuccessful == true) {
                     byIdResp.body()?.searchResItems?.forEach { item ->
                         combined[item.serviceId] = item
@@ -1545,7 +1550,10 @@ class MeshRepository(val sessionManager: SessionManager) {
                             excludeScheduleSlots = false
                         )
                     )
-                }.getOrNull()
+                }.getOrElse { failure ->
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
+                    null
+                }
                 if (textResp?.isSuccessful == true) {
                     textResp.body()?.searchResItems?.forEach { item ->
                         if (!combined.containsKey(item.serviceId)) {
@@ -1560,6 +1568,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             val resultList = combined.values.toList()
             _circleSearchResults.value = resultList
             resultList
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             _circleSearchError.value = e.message ?: "Не удалось загрузить кружки"
             emptyList()
