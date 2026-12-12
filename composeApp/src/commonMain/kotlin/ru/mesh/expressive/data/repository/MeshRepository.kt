@@ -830,6 +830,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 } else if (profResp.code() == 404) {
                     isGamificationProfileEndpointUnavailable = true
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {}
         }
 
@@ -850,6 +852,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                             name = parsed
                         }
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {}
             }
         }
@@ -3801,6 +3805,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
             }
 
@@ -5001,6 +5007,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 }
                 return@withContext reconciledItems
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         val cached = if (subjectId != null) _cachedSubjectRanksMap[subjectId] else null
@@ -5184,6 +5192,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 _cachedLessonRanksMap[cacheKey] = rankedItems
                 return@withContext rankedItems
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         emptyList()
