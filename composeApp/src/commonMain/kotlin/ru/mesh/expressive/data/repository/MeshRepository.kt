@@ -2192,6 +2192,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                             applyRoleId(roleIdFor(firstProfile, RegionRegistry.currentRegion.isCollege))
                         }
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {}
                 if (dynamicProfileId == 0L && !RegionRegistry.currentRegion.isCollege) {
                     try {
@@ -2208,6 +2210,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 applyRoleId(roleIdFor(firstProfile, isCollege = true))
                             }
                         }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) {}
                 }
             }
@@ -2218,6 +2222,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 skipUnauthNotify = "1"
             )
             if (!mobileProfileResp.isSuccessful || !hasUsableProfileBody(mobileProfileResp)) {
+                val previousRoleId = sessionManager.collegeRoleId
                 try {
                     val (curRaw, curBearer) = currentRawAndBearer()
                     val infoResp = if (RegionRegistry.currentRegion.isCollege) {
@@ -2240,6 +2245,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                             mobileProfileResp = probed.first
                         }
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    applyRoleId(previousRoleId)
+                    throw cancelled
                 } catch (_: Exception) {}
             }
 
@@ -2537,6 +2545,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     sessionManager.cachedProfile = profileObj
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         val activeGuid = _studentProfile.value.contingentGuid
