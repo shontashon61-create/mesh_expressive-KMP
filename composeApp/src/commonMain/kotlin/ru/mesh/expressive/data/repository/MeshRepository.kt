@@ -7453,6 +7453,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     _govExams.value = list
                     sessionManager.cachedGovExams = list
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 RegionDiagnosticsLog.log("MeshExams", "govexams/list error" + ": " + (e).message)
             }
@@ -7491,6 +7493,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         sessionManager.cachedEgeOgeExams = flattened
                     }
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 RegionDiagnosticsLog.log("MeshExams", "egeoge error" + ": " + (e).message)
             }
@@ -7513,6 +7517,8 @@ class MeshRepository(val sessionManager: SessionManager) {
         try {
             val resp = MeshNetworkClient.uchebnikExamsApi.getExamTasks(examId = examId)
             if (resp.isSuccessful) resp.body() else null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
@@ -7522,6 +7528,8 @@ class MeshRepository(val sessionManager: SessionManager) {
         try {
             val resp = MeshNetworkClient.uchebnikExamsApi.getTaskMaterials(examId = examId, taskId = taskId)
             if (resp.isSuccessful) resp.body() else null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
@@ -7539,6 +7547,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             if (resp.isSuccessful) {
                 resp.body()?.url?.takeIf { it.isNotBlank() } ?: resp.body()?.previewUrl?.takeIf { it.isNotBlank() }
             } else null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
