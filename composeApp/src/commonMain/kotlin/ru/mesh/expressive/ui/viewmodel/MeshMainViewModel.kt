@@ -2322,6 +2322,8 @@ class MeshMainViewModel(
             _isRefreshing.value = true
             try {
                 repository.saveAuthToken(token)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
             } finally {
                 _isRefreshing.value = false
@@ -2360,6 +2362,8 @@ class MeshMainViewModel(
                 launch {
                     runCatching { repository.refreshEventsFeed() }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
             } finally {
                 watchdogJob.cancel()
@@ -2619,6 +2623,8 @@ class MeshMainViewModel(
                     val detailed = repository.fetchMarkDetails(targetMarkId)
                     _selectedMarkDetailed.value = detailed
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
             } finally {
                 _isMarkDetailedLoading.value = false
