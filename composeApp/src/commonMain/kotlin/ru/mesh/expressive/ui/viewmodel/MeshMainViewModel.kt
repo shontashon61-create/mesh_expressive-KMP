@@ -1104,6 +1104,8 @@ class MeshMainViewModel(
                 if (release != null && release.tagName != sessionManager.dismissedUpdateVersion) {
                     _availableUpdate.value = release
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {}
         }
     }
@@ -1134,6 +1136,9 @@ class MeshMainViewModel(
                 } else {
                     onResult(false, "У вас установлена последняя версия")
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                _isCheckingUpdate.value = false
+                throw cancelled
             } catch (e: Exception) {
                 _isCheckingUpdate.value = false
                 onResult(false, "Ошибка проверки: ${e.message ?: "нет сети"}")

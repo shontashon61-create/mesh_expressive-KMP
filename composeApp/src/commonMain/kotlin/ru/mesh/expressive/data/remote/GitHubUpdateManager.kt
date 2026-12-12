@@ -89,6 +89,8 @@ class GitHubUpdateManager(
                     )
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
         }
         null
