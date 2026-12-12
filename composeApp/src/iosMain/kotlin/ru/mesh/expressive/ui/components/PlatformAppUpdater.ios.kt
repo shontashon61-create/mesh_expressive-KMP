@@ -47,7 +47,7 @@ private class IosPlatformAppUpdater : PlatformAppUpdater {
             presentShareSheet(filePath)
         }
         return if (presented) {
-            UpdateActionResult.Installed
+            UpdateActionResult.ExportSheetOpened
         } else {
             UpdateActionResult.FallbackBrowser
         }

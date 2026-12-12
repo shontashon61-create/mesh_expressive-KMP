@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 
 sealed interface UpdateActionResult {
     data object Installed : UpdateActionResult
+    data object ExportSheetOpened : UpdateActionResult
     data object NeedsPermission : UpdateActionResult
     data object FallbackBrowser : UpdateActionResult
     data class Error(val message: String) : UpdateActionResult

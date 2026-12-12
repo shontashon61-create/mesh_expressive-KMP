@@ -72,6 +72,7 @@ fun UpdateAvailableDialog(
             isDownloading = false
             when (result) {
                 UpdateActionResult.Installed -> Unit
+                UpdateActionResult.ExportSheetOpened -> Unit
                 UpdateActionResult.NeedsPermission -> needsPermission = true
                 UpdateActionResult.FallbackBrowser -> onFallbackOpenBrowser(releaseInfo.htmlUrl)
                 is UpdateActionResult.Error -> errorText = result.message
