@@ -3004,6 +3004,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 )
                             }
                         )
+                    }.onFailure { failure ->
+                        if (failure is kotlinx.coroutines.CancellationException) throw failure
                     }.getOrNull()
                 }
                 val corePeriodsDeferred = async {
@@ -3015,6 +3017,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                             subsystem = activeRegion.mesSubsystem,
                             studentProfileId = dynamicStudentId
                         )
+                    }.onFailure { failure ->
+                        if (failure is kotlinx.coroutines.CancellationException) throw failure
                     }.getOrNull()
                 }
 
@@ -3041,6 +3045,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
             }
 
@@ -3048,11 +3054,15 @@ class MeshRepository(val sessionManager: SessionManager) {
         // 3.2. Портфолио, олимпиады, награды и диагностики (Portfolio Gateway API)
         try {
             fetchPortfolioInternal(bearerToken, dynamicProfileId, _studentProfile.value.contingentGuid)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         // 3.3. Экзамены ГИА / Пробные и Подготовка ЕГЭ/ОГЭ
         try {
             fetchExamsInternal(bearerToken, dynamicProfileId, _studentProfile.value.contingentGuid)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
             }
 
@@ -7575,6 +7585,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     personGuid = activeGuid,
                     size = 9999
                 ).body()?.data.orEmpty()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) { emptyList() }
         }
 
@@ -7586,6 +7598,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     personGuid = activeGuid,
                     size = 200
                 ).body()?.data.orEmpty()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) { emptyList() }
         }
 
@@ -7598,6 +7612,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
                 RegionDiagnosticsLog.log("MeshPortfolio", "diagRating code=${resp.code()} years=${resp.body()?.data?.size}")
                 resp.body()?.data.orEmpty()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) { emptyList() }
         }
 
@@ -7759,6 +7775,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 id = id
             )
             if (resp.isSuccessful) resp.body()?.data else null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
