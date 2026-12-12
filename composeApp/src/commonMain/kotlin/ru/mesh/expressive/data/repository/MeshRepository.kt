@@ -8575,7 +8575,9 @@ class MeshRepository(val sessionManager: SessionManager) {
             val api = ru.mesh.expressive.data.remote.MeshExtendedNetworkClient.workbookApi
             coroutineScope {
                 val periodsDeferred = async {
-                    runCatching { api.getPeriods(ctx.bearer, ctx.subsystem, ctx.roleId) }.getOrNull()
+                    runCatching { api.getPeriods(ctx.bearer, ctx.subsystem, ctx.roleId) }
+                        .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                        .getOrNull()
                 }
                 val subjectsDeferred = async {
                     runCatching {
@@ -8584,10 +8586,14 @@ class MeshRepository(val sessionManager: SessionManager) {
                         } else {
                             api.getSubjects(ctx.bearer, ctx.subsystem, ctx.roleId, ctx.personId)
                         }
-                    }.getOrNull()
+                    }
+                        .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                        .getOrNull()
                 }
                 val latestDeferred = async {
-                    runCatching { api.getLatestWorks(ctx.bearer, ctx.subsystem, ctx.roleId, ctx.personId) }.getOrNull()
+                    runCatching { api.getLatestWorks(ctx.bearer, ctx.subsystem, ctx.roleId, ctx.personId) }
+                        .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                        .getOrNull()
                 }
 
                 val periodsResp = periodsDeferred.await()
@@ -8624,6 +8630,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
             }
             refreshActiveWorkbookLessons()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _workbookState.update { it.copy(isLoading = false) }
+            throw cancelled
         } catch (e: Exception) {
             _workbookState.value = _workbookState.value.copy(
                 isLoading = false,
@@ -8776,27 +8785,34 @@ class MeshRepository(val sessionManager: SessionManager) {
 
         _workbookState.value = _workbookState.value.copy(isLoadingActiveLessons = true)
         val existingById = _workbookState.value.activeLessons.associateBy { it.lessonScheduleItemId }
-        val enriched = coroutineScope {
-            candidateLessons.map { base ->
-                async {
-                    val details = runCatching { fetchLessonDetails(base.lessonScheduleItemId) }.getOrNull()
-                    val sw = details?.studentWork
-                    val prev = existingById[base.lessonScheduleItemId]
-                    val beginMs = details?.beginUtcMs ?: base.beginMs
-                    val endMs = details?.endUtcMs ?: base.endMs
-                    base.copy(
-                        beginMs = beginMs,
-                        endMs = endMs,
-                        deadlineMs = endMs + WorkbookTimeUtils.ACTIVE_EDIT_AFTER_LESSON_END_MS,
-                        room = details?.room?.takeIf { it.isNotBlank() } ?: base.room,
-                        teacherName = details?.teacherName?.takeIf { it.isNotBlank() } ?: base.teacherName,
-                        studentWorkId = sw?.studentWorkId?.takeIf { it > 0L } ?: prev?.studentWorkId,
-                        variant = sw?.variant ?: prev?.variant,
-                        files = sw?.files ?: prev?.files.orEmpty()
-                    )
-                }
-            }.map { it.await() }
-        }.filter { nowMs >= it.beginMs && nowMs < it.deadlineMs }
+        val enriched = try {
+            coroutineScope {
+                candidateLessons.map { base ->
+                    async {
+                        val details = runCatching { fetchLessonDetails(base.lessonScheduleItemId) }
+                            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                            .getOrNull()
+                        val sw = details?.studentWork
+                        val prev = existingById[base.lessonScheduleItemId]
+                        val beginMs = details?.beginUtcMs ?: base.beginMs
+                        val endMs = details?.endUtcMs ?: base.endMs
+                        base.copy(
+                            beginMs = beginMs,
+                            endMs = endMs,
+                            deadlineMs = endMs + WorkbookTimeUtils.ACTIVE_EDIT_AFTER_LESSON_END_MS,
+                            room = details?.room?.takeIf { it.isNotBlank() } ?: base.room,
+                            teacherName = details?.teacherName?.takeIf { it.isNotBlank() } ?: base.teacherName,
+                            studentWorkId = sw?.studentWorkId?.takeIf { it > 0L } ?: prev?.studentWorkId,
+                            variant = sw?.variant ?: prev?.variant,
+                            files = sw?.files ?: prev?.files.orEmpty()
+                        )
+                    }
+                }.map { it.await() }
+            }.filter { nowMs >= it.beginMs && nowMs < it.deadlineMs }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _workbookState.update { it.copy(isLoadingActiveLessons = false) }
+            throw cancelled
+        }
 
         _workbookState.value = _workbookState.value.copy(
             isLoadingActiveLessons = false,
