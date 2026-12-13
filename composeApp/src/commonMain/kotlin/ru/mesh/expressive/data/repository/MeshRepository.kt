@@ -4202,6 +4202,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
                 return@withContext "Ежедневный подарок уже был получен ранее."
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             _gamificationProfile.value = _gamificationProfile.value.copy(
                 dailyGiftAvailable = false
@@ -4272,6 +4274,8 @@ class MeshRepository(val sessionManager: SessionManager) {
         if (profileId <= 0L || actualGamifId.isBlank() || actualGamifId == "0") return@withContext
         try {
             fetchGamificationWorksList(bearerToken, profileId, actualGamifId)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
     }
 
@@ -4317,6 +4321,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 }
             }
             Result.failure(IllegalStateException("Не удалось получить ссылку на задание (HTTP $code)"))
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -4346,6 +4352,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         IllegalStateException("Не удалось начислить звезды (HTTP ${resp.code()})")
                     )
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 return@withContext Result.failure(e)
             }
@@ -4384,6 +4392,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
                 fetchGamificationWorksList(bearerToken, profileId, gamifId)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {}
         }
 
@@ -4422,6 +4432,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         starsEarned += work.rewardStars
                         claimedIds.add(work.id)
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {}
             } else {
                 completed++
