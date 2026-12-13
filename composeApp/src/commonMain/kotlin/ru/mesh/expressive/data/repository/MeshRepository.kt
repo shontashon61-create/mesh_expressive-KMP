@@ -8773,6 +8773,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
                 emptyList()
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _workbookState.value = _workbookState.value.copy(isLoadingWorks = false)
+            throw cancelled
         } catch (e: Exception) {
             _workbookState.value = _workbookState.value.copy(
                 isLoadingWorks = false,
@@ -8835,6 +8838,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                     null
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _workbookState.value = _workbookState.value.copy(isLoadingDetail = false)
+            throw cancelled
         } catch (e: Exception) {
             _workbookState.value = _workbookState.value.copy(
                 isLoadingDetail = false,
@@ -8987,6 +8993,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 _workbookState.value = _workbookState.value.copy(uploadError = err)
                 Result.failure(IllegalStateException(err))
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             val err = e.message ?: "Ошибка обновления варианта"
             _workbookState.value = _workbookState.value.copy(uploadError = err)
@@ -9045,6 +9053,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
                 Result.failure(IllegalStateException(err))
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _workbookState.value = _workbookState.value.copy(uploadingLessonId = null)
+            throw cancelled
         } catch (e: Exception) {
             val err = e.message ?: "Ошибка удаления файла"
             _workbookState.value = _workbookState.value.copy(
