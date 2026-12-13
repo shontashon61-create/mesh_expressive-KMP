@@ -7905,6 +7905,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     _collegeStudentCard.value
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             _collegeStudentCardError.value = e.message ?: "Сетевая ошибка"
             _collegeStudentCard.value
@@ -7934,6 +7936,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             } else {
                 null
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
@@ -7979,6 +7983,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 _collegeAttestationError.value = "Ошибка загрузки зачетной книжки (HTTP ${resp.code()})"
                 existing
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             _collegeAttestationError.value = e.message ?: "Сетевая ошибка"
             existing
@@ -8023,6 +8029,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             val gbNum = _studentProfile.value.gradeBookNumber.takeIf { it.isNotBlank() }?.let { "_$it" }.orEmpty()
             val fileName = "Зачетная_книжка${gbNum}.pdf"
             Result.success(fileName to bytes)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Result.failure(e)
         }
