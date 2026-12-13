@@ -1376,6 +1376,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     sessionManager.cachedEventsFeed = fallback
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             val fallback = buildLocalEventsFeedFallback()
             if (fallback.isNotEmpty() && _eventsFeed.value.isEmpty()) {
@@ -1595,12 +1597,16 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             val v3Complex = runCatching {
                 MeshNetworkClient.mealsApi.getComplexMenu(bearerToken, "familymp", "diary-mobile", clientIdObjectJson, todayStr, todayStr, "in")
+            }.onFailure { failure ->
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
             }.getOrNull()
             if (v3Complex?.isSuccessful == true) {
                 parseMealsMenuJson(v3Complex.body(), "Комплекс", todayStr, parsedMenu)
             } else {
                 val v2Complex = runCatching {
                     MeshNetworkClient.mealsApi.getComplexMenuV2(bearerToken, "familymp", "diary-mobile", todayStr, mealsGuid)
+                }.onFailure { failure ->
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
                 }.getOrNull()
                 if (v2Complex?.isSuccessful == true) {
                     parseMealsMenuJson(v2Complex.body(), "Комплекс", todayStr, parsedMenu)
@@ -1609,12 +1615,16 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             val v3Buffet = runCatching {
                 MeshNetworkClient.mealsApi.getBuffetMenu(bearerToken, "familymp", "diary-mobile", clientIdObjectJson, todayStr, todayStr, "in")
+            }.onFailure { failure ->
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
             }.getOrNull()
             if (v3Buffet?.isSuccessful == true) {
                 parseMealsMenuJson(v3Buffet.body(), "Буфет", todayStr, parsedMenu)
             } else {
                 val v2Buffet = runCatching {
                     MeshNetworkClient.mealsApi.getBuffetMenuV2(bearerToken, "familymp", "diary-mobile", todayStr, mealsGuid)
+                }.onFailure { failure ->
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
                 }.getOrNull()
                 if (v2Buffet?.isSuccessful == true) {
                     parseMealsMenuJson(v2Buffet.body(), "Буфет", todayStr, parsedMenu)
@@ -1626,6 +1636,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 _mealsBalance.value = updated
                 sessionManager.cachedMealsBalance = updated
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
     }
 
