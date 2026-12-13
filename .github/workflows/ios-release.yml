@@ -89,10 +89,13 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
             TAG_NAME="${{ inputs.tag }}"
           fi
-          IPA_NAME="MeshExpressive-${VERSION}-ios.ipa"
+          # The app version (CFBundleShortVersionString) stays ${VERSION}: MESH server checks and the updater read it.
+          # Builds are told apart by the build number (CFBundleVersion) and by the file name.
+          IPA_NAME="MeshExpressive-${VERSION}-b${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}-ios.ipa"
 
           mkdir -p build/ipa/Payload
           cp -R iosApp/build/MeshExpressive.xcarchive/Products/Applications/MeshExpressive.app build/ipa/Payload/
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" build/ipa/Payload/MeshExpressive.app/Info.plist
           (cd build/ipa && zip -qry "../$IPA_NAME" Payload)
 
           unzip -Z1 "build/$IPA_NAME" > build/ipa/entries.txt
