@@ -1852,8 +1852,20 @@ fun MarkDetailBottomSheet(viewModel: MeshMainViewModel) {
                             }
                         }
                     }
-                } else if (ranks.isNotEmpty()) {
-                    // Fallback to classmates academic ranking without fake lesson marks
+                }
+                if (ranks.isNotEmpty()) {
+                    // Classmates ranking by name (same data as the Rating screen). It used to appear only when
+                    // the server sent no mark distribution; now it is always shown when we have it.
+                    if (distributions.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = "Рейтинг класса по предмету",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         ranks.forEachIndexed { idx, item ->
                             val isMe = item.isCurrentUser
@@ -1923,7 +1935,7 @@ fun MarkDetailBottomSheet(viewModel: MeshMainViewModel) {
                             }
                         }
                     }
-                } else {
+                } else if (distributions.isEmpty()) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = ExpressiveSheetCardShape,

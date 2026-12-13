@@ -50,6 +50,7 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
     val subjectAcademicRanks by viewModel.subjectAcademicRanks.collectAsState()
     val isSubjectRankLoading by viewModel.isSubjectRankLoading.collectAsState()
     val ratingPeriodMode by viewModel.ratingPeriodMode.collectAsState()
+    val studyPeriodModeForRating by viewModel.studyPeriodMode.collectAsState()
     var showGpaInfoDialog by remember { mutableStateOf(false) }
 
     val rawRanks = remember(selectedRatingSubjectId, ratingPeriodMode, subjectAcademicRanks, semesterAcademicRanks, academicRanks) {
@@ -235,7 +236,17 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
                     items = RatingPeriodMode.entries,
                     selectedItem = ratingPeriodMode,
                     onItemSelected = { viewModel.selectRatingPeriodMode(it) },
-                    label = { it.title },
+                    label = { mode ->
+                        // The middle option is the school period of the user; name it as set in Settings
+                        if (mode == RatingPeriodMode.SEMESTER) {
+                            when (studyPeriodModeForRating) {
+                                "TRIMESTERS" -> "За триместр"
+                                "QUARTERS" -> "За четверть"
+                                "MODULES" -> "За модуль"
+                                else -> mode.title
+                            }
+                        } else mode.title
+                    },
                     scrollable = false,
                     modifier = Modifier.fillMaxWidth()
                 )
