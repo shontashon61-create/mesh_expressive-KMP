@@ -4238,6 +4238,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         )
                     )
                 )
+            }.onFailure { failure ->
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
             }.getOrNull()
         }
         val wonDeferred = async(Dispatchers.IO) {
@@ -4255,6 +4257,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         )
                     )
                 )
+            }.onFailure { failure ->
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
             }.getOrNull()
         }
         val accResp = accessibleDeferred.await()
