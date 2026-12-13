@@ -8083,7 +8083,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
             }
             if (resp.isSuccessful) resp.body() else null
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
     }
 
     suspend fun fetchAdditionalEducationGroups(): JsonElement? = withContext(Dispatchers.IO) {
@@ -8095,7 +8095,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             val resp = ru.mesh.expressive.data.remote.MeshExtendedNetworkClient.additionalServicesApi
                 .getAdditionalEducationGroups(bearer, profileId, RegionRegistry.currentRegion.mesSubsystem, studentId.toString())
             if (resp.isSuccessful) resp.body() else null
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
     }
 
     suspend fun fetchIssuedBooks(): JsonElement? = withContext(Dispatchers.IO) {
@@ -8106,7 +8106,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             val resp = ru.mesh.expressive.data.remote.MeshExtendedNetworkClient.additionalServicesApi
                 .getIssuedBooks(bearer, RegionRegistry.currentRegion.mesSubsystem, guid)
             if (resp.isSuccessful) resp.body() else null
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
     }
 
     suspend fun fetchCertificates(limit: Int = 20, offset: Int = 0): JsonElement? = withContext(Dispatchers.IO) {
@@ -8117,7 +8117,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             val resp = ru.mesh.expressive.data.remote.MeshExtendedNetworkClient.additionalServicesApi
                 .getCertificates(bearer, guid, limit, offset)
             if (resp.isSuccessful) resp.body() else null
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
     }
 
     suspend fun fetchMessagesFeed(page: Int = 1, npp: Int = 20): JsonElement? = withContext(Dispatchers.IO) {
@@ -8127,7 +8127,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             val resp = ru.mesh.expressive.data.remote.MeshExtendedNetworkClient.messagesAndKnowledgeApi
                 .getMessagesFeed(bearer, RegionRegistry.currentRegion.mesSubsystem, page, npp)
             if (resp.isSuccessful) resp.body() else null
-        }.getOrNull()
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
     }
 
     suspend fun fetchEpguRegions(): List<ru.mesh.expressive.data.remote.EpguRegionModelDto> = withContext(Dispatchers.IO) {
