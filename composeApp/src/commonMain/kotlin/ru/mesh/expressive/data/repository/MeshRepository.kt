@@ -6754,6 +6754,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         )
                     )
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Throwable) {
                 return EpguWelcomeResult(lastCode, null)
             }
