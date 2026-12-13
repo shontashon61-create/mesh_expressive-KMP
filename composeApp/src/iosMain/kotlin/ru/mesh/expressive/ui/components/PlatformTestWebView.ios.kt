@@ -2,20 +2,21 @@
 
 package ru.mesh.expressive.ui.components
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.ObjCAction
 import kotlinx.cinterop.ObjCSignatureOverride
+import platform.Foundation.NSError
 import platform.Foundation.NSHTTPCookie
 import platform.Foundation.NSHTTPCookieDomain
 import platform.Foundation.NSHTTPCookieMaximumAge
@@ -23,23 +24,44 @@ import platform.Foundation.NSHTTPCookieName
 import platform.Foundation.NSHTTPCookiePath
 import platform.Foundation.NSHTTPCookieSecure
 import platform.Foundation.NSHTTPCookieValue
-import platform.Foundation.NSError
-import platform.darwin.NSObject
+import platform.Foundation.NSSelectorFromString
 import platform.Foundation.NSURL
 import platform.Foundation.NSURLRequest
+import platform.UIKit.UIApplication
+import platform.UIKit.UIBarButtonItem
+import platform.UIKit.UIBarButtonSystemItem
+import platform.UIKit.UIColor
+import platform.UIKit.UIModalPresentationFullScreen
+import platform.UIKit.UINavigationController
+import platform.UIKit.UIRectEdgeNone
+import platform.UIKit.UIUserInterfaceStyle
+import platform.UIKit.UIViewAutoresizingFlexibleHeight
+import platform.UIKit.UIViewAutoresizingFlexibleWidth
+import platform.UIKit.UIViewController
 import platform.WebKit.WKHTTPCookieStore
 import platform.WebKit.WKNavigation
 import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKUserScript
 import platform.WebKit.WKUserScriptInjectionTime
 import platform.WebKit.WKWebView
+import platform.WebKit.WKWebViewConfiguration
+import platform.darwin.DISPATCH_TIME_NOW
+import platform.darwin.NSObject
+import platform.darwin.dispatch_after
+import platform.darwin.dispatch_get_main_queue
+import platform.darwin.dispatch_time
 
 @Composable
 actual fun rememberPlatformTestWebViewController(): PlatformTestWebViewController {
     return remember { PlatformTestWebViewController(supportsAiExtraction = false) }
 }
 
-@OptIn(ExperimentalForeignApi::class)
+/**
+ * The web page is shown on a NATIVE full-screen UINavigationController instead of a Compose UIKitView
+ * inside a Compose Dialog: there the page could not be scrolled on iPhone (testers report: page
+ * freezes). A native screen gives normal WKWebView touch handling. The composable only keeps the
+ * lifecycle (present / reload / dismiss) and draws a plain background underneath.
+ */
 @Composable
 actual fun PlatformTestWebView(
     url: String,
@@ -64,18 +86,13 @@ actual fun PlatformTestWebView(
     val progressState = rememberUpdatedState(onProgressChanged)
     val loadingState = rememberUpdatedState(onLoadingChanged)
     val errorState = rememberUpdatedState(onErrorChanged)
-    var webViewRef by remember { mutableStateOf<WKWebView?>(null) }
-    var navigationDelegateRef by remember { mutableStateOf<MeshTestWebViewNavigationDelegate?>(null) }
+    val hostState = remember { mutableStateOf<NativeTestWebHost?>(null) }
 
-    DisposableEffect(controller) {
-        onDispose { controller.onReload = null }
+    LaunchedEffect(isDarkTheme, hostState.value) {
+        hostState.value?.applyTheme(isDarkTheme)
     }
 
-    LaunchedEffect(isDarkTheme, webViewRef) {
-        webViewRef?.evaluateJavaScript(buildThemeScript(isDarkTheme), completionHandler = null)
-    }
-
-    key(
+    DisposableEffect(
         url,
         authToken,
         contingentGuid,
@@ -87,70 +104,204 @@ actual fun PlatformTestWebView(
         epguAccessToken,
         epguUserId
     ) {
-        UIKitView(
-            factory = {
-                val webView = WKWebView()
-                webViewRef = webView
-
-                val cookieTargets = listOf(
-                    apiSchoolUrl,
-                    apiBaseUrl,
-                    "https://school.mos.ru",
-                    "https://uchebnik.mos.ru"
-                ).distinct()
-                val allowedHosts = if (authToken.isNotBlank()) {
-                    cookieTargets.mapNotNull(::hostFor).toSet()
-                } else {
-                    emptySet()
-                }
-                webView.configuration.userContentController.addUserScript(
-                    WKUserScript(
-                        buildDocumentStartScript(allowedHosts, isDarkTheme),
-                        WKUserScriptInjectionTime.WKUserScriptInjectionTimeAtDocumentStart,
-                        true
-                    )
-                )
-
-                val delegate = MeshTestWebViewNavigationDelegate(
-                    onProgress = { value -> progressState.value(value) },
-                    onLoading = { value -> loadingState.value(value) },
-                    onError = { value -> errorState.value(value) }
-                )
-                webView.navigationDelegate = delegate
-                navigationDelegateRef = delegate
-
-                val requestUrl = NSURL.URLWithString(url)
-                if (requestUrl == null) {
-                    loadingState.value(false)
-                    progressState.value(0)
-                    errorState.value("Некорректная ссылка для теста")
-                } else {
-                    loadingState.value(true)
-                    progressState.value(0)
-                    val cookieSpecs = buildCookieSpecs(
-                        authToken = authToken,
-                        contingentGuid = contingentGuid,
-                        isCollege = isCollege,
-                        apiSchoolUrl = apiSchoolUrl,
-                        apiBaseUrl = apiBaseUrl,
-                        epguSessionId = epguSessionId,
-                        epguAccessToken = epguAccessToken,
-                        epguUserId = epguUserId
-                    )
-                    loadAfterCookies(webView, requestUrl, cookieSpecs)
-                }
-                webView
-            },
-            update = { webView ->
-                controller.onReload = {
-                    errorState.value(null)
-                    loadingState.value(true)
-                    progressState.value(0)
-                    webView.reload()
-                }
-            },
-            modifier = modifier.fillMaxSize()
+        val host = NativeTestWebHost(
+            title = title,
+            url = url,
+            authToken = authToken,
+            contingentGuid = contingentGuid,
+            isCollege = isCollege,
+            apiSchoolUrl = apiSchoolUrl,
+            apiBaseUrl = apiBaseUrl,
+            epguSessionId = epguSessionId,
+            epguAccessToken = epguAccessToken,
+            epguUserId = epguUserId,
+            isDarkTheme = isDarkTheme,
+            onProgress = { value -> progressState.value(value) },
+            onLoading = { value -> loadingState.value(value) },
+            onError = { value -> errorState.value(value) },
+            onCloseRequested = { controller.requestClose() }
         )
+        hostState.value = host
+        controller.onReload = { host.reload() }
+        host.present()
+        onDispose {
+            controller.onReload = null
+            host.dismiss()
+            if (hostState.value === host) hostState.value = null
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface))
+}
+
+private class NativeTestWebActions(
+    private val onClose: () -> Unit,
+    private val onReload: () -> Unit
+) : NSObject() {
+    @ObjCAction
+    fun closeTapped() {
+        onClose()
+    }
+
+    @ObjCAction
+    fun reloadTapped() {
+        onReload()
+    }
+}
+
+private class NativeTestWebHost(
+    private val title: String,
+    private val url: String,
+    private val authToken: String,
+    private val contingentGuid: String,
+    private val isCollege: Boolean,
+    private val apiSchoolUrl: String,
+    private val apiBaseUrl: String,
+    private val epguSessionId: String,
+    private val epguAccessToken: String,
+    private val epguUserId: String,
+    private val isDarkTheme: Boolean,
+    private val onProgress: (Int) -> Unit,
+    private val onLoading: (Boolean) -> Unit,
+    private val onError: (String?) -> Unit,
+    private val onCloseRequested: () -> Unit
+) {
+    private var navigation: UINavigationController? = null
+    private var webView: WKWebView? = null
+    private var navigationDelegate: MeshTestWebViewNavigationDelegate? = null
+    private var actions: NativeTestWebActions? = null
+    private var cancelled = false
+
+    fun present() {
+        val requestUrl = NSURL.URLWithString(url)
+        if (requestUrl == null) {
+            onLoading(false)
+            onProgress(0)
+            onError("Некорректная ссылка для теста")
+            return
+        }
+        // The Compose dialog is still being presented at this point; wait for it so UIKit does not
+        // refuse a second presentation.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400_000_000L), dispatch_get_main_queue()) {
+            if (!cancelled) show(requestUrl)
+        }
+    }
+
+    private fun show(requestUrl: NSURL) {
+        val screen = UIViewController()
+        screen.title = title.ifBlank { "Задание" }
+        screen.edgesForExtendedLayout = UIRectEdgeNone
+        screen.view.backgroundColor = UIColor.systemBackgroundColor
+
+        val cookieTargets = listOf(
+            apiSchoolUrl,
+            apiBaseUrl,
+            "https://school.mos.ru",
+            "https://uchebnik.mos.ru"
+        ).distinct()
+        val allowedHosts = if (authToken.isNotBlank()) {
+            cookieTargets.mapNotNull(::hostFor).toSet()
+        } else {
+            emptySet()
+        }
+        val configuration = WKWebViewConfiguration()
+        configuration.userContentController.addUserScript(
+            WKUserScript(
+                buildDocumentStartScript(allowedHosts, isDarkTheme),
+                WKUserScriptInjectionTime.WKUserScriptInjectionTimeAtDocumentStart,
+                true
+            )
+        )
+        val web = WKWebView(frame = screen.view.bounds, configuration = configuration)
+        web.autoresizingMask = UIViewAutoresizingFlexibleWidth or UIViewAutoresizingFlexibleHeight
+        web.allowsBackForwardNavigationGestures = true
+        val delegate = MeshTestWebViewNavigationDelegate(
+            onProgress = onProgress,
+            onLoading = onLoading,
+            onError = onError
+        )
+        web.navigationDelegate = delegate
+        screen.view.addSubview(web)
+        webView = web
+        navigationDelegate = delegate
+
+        val handler = NativeTestWebActions(
+            onClose = onCloseRequested,
+            onReload = { reload() }
+        )
+        actions = handler
+        screen.navigationItem.leftBarButtonItem = UIBarButtonItem(
+            UIBarButtonSystemItem.UIBarButtonSystemItemClose,
+            handler,
+            NSSelectorFromString("closeTapped")
+        )
+        screen.navigationItem.rightBarButtonItem = UIBarButtonItem(
+            UIBarButtonSystemItem.UIBarButtonSystemItemRefresh,
+            handler,
+            NSSelectorFromString("reloadTapped")
+        )
+
+        val nav = UINavigationController(rootViewController = screen)
+        nav.modalPresentationStyle = UIModalPresentationFullScreen
+        nav.overrideUserInterfaceStyle = if (isDarkTheme) {
+            UIUserInterfaceStyle.UIUserInterfaceStyleDark
+        } else {
+            UIUserInterfaceStyle.UIUserInterfaceStyleLight
+        }
+        navigation = nav
+        topViewController()?.presentViewController(nav, animated = true, completion = null)
+
+        onLoading(true)
+        onProgress(0)
+        val cookieSpecs = buildCookieSpecs(
+            authToken = authToken,
+            contingentGuid = contingentGuid,
+            isCollege = isCollege,
+            apiSchoolUrl = apiSchoolUrl,
+            apiBaseUrl = apiBaseUrl,
+            epguSessionId = epguSessionId,
+            epguAccessToken = epguAccessToken,
+            epguUserId = epguUserId
+        )
+        loadAfterCookies(web, requestUrl, cookieSpecs)
+    }
+
+    fun reload() {
+        val web = webView ?: return
+        onError(null)
+        onLoading(true)
+        onProgress(0)
+        web.reload()
+    }
+
+    fun applyTheme(dark: Boolean) {
+        webView?.evaluateJavaScript(buildThemeScript(dark), completionHandler = null)
+        navigation?.overrideUserInterfaceStyle = if (dark) {
+            UIUserInterfaceStyle.UIUserInterfaceStyleDark
+        } else {
+            UIUserInterfaceStyle.UIUserInterfaceStyleLight
+        }
+    }
+
+    fun dismiss() {
+        cancelled = true
+        val nav = navigation
+        navigation = null
+        webView?.stopLoading()
+        webView?.navigationDelegate = null
+        webView = null
+        if (nav != null && nav.presentingViewController != null) {
+            nav.dismissViewControllerAnimated(true, completion = null)
+        }
+    }
+
+    private fun topViewController(): UIViewController? {
+        var top: UIViewController = UIApplication.sharedApplication.keyWindow?.rootViewController ?: return null
+        while (true) {
+            val next = top.presentedViewController ?: break
+            top = next
+        }
+        return top
     }
 }
 

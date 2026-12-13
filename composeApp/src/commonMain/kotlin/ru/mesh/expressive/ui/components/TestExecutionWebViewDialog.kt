@@ -60,6 +60,7 @@ fun TestExecutionWebViewDialog(viewModel: MeshMainViewModel) {
         var isCdzDarkTheme by remember(targetUrl, isAppDark) { mutableStateOf(isAppDark) }
         var loadErrorText by remember(targetUrl) { mutableStateOf<String?>(null) }
         val controller = rememberPlatformTestWebViewController()
+        SideEffect { controller.onCloseRequested = { viewModel.closeTestExecution() } }
         val coroutineScope = rememberCoroutineScope()
 
         val aiEndpoint = remember(targetUrl) { AiEndpointStore(viewModel.sessionManager).activeReadyEndpoint() }

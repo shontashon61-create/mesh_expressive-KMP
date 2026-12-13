@@ -16,6 +16,13 @@ class PlatformTestWebViewController(
         onReload?.invoke()
     }
 
+    internal var onCloseRequested: (() -> Unit)? = null
+
+    /** Asks the host screen to close the test (used by the native iOS web screen). */
+    fun requestClose() {
+        onCloseRequested?.invoke()
+    }
+
     fun extractAiTasks() {
         onExtractAiTasks?.invoke()
     }
