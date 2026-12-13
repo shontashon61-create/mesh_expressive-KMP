@@ -4823,6 +4823,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 sessionManager.cachedProfileRewards = items
                             }
                         }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) {}
                 }
 
@@ -4830,6 +4832,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             } else {
                 return@withContext Pair(false, "Ошибка сервера при отправке подарка (${sendResp.code()})")
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             return@withContext Pair(false, "Ошибка: ${e.message ?: "не удалось отправить"}")
         }
@@ -4879,7 +4883,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             if (resp.isSuccessful && resp.body() != null) {
                 val newAvatar = resp.body()!!
                 if (!newAvatar.isDefault && newAvatar.id > 0L) {
-                    val patchResp = runCatching {
+                    val patchResp = try {
                         MeshNetworkClient.avatarApi.setDefaultAvatar(
                             token = bearerToken,
                             authToken = cleanToken,
@@ -4889,7 +4893,11 @@ class MeshRepository(val sessionManager: SessionManager) {
                             avatarId = newAvatar.id,
                             isDefault = true
                         )
-                    }.getOrNull()
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
                     if (patchResp != null && !patchResp.isSuccessful) {
                         val err = extractAvatarApiError(patchResp.code(), patchResp.errorBodyString())
                         return@withContext false to err
@@ -4906,6 +4914,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 val err = extractAvatarApiError(resp.code(), resp.errorBodyString())
                 false to err
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             false to (e.message ?: "Ошибка сети при загрузке аватара")
         }
@@ -4950,6 +4960,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 val err = extractAvatarApiError(resp.code(), resp.errorBodyString())
                 false to err
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             false to (e.message ?: "Ошибка сети при удалении аватара")
         }
@@ -4985,6 +4997,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             if (resp.isSuccessful && resp.body() != null) {
                 return@withContext resp.body()!!.items
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
         emptyList()
     }
