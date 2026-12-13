@@ -7447,6 +7447,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
 
             Result.success(fileName)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Result.failure(e)
         }
