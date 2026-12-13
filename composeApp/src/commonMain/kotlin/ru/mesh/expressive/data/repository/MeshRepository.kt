@@ -4075,6 +4075,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
             }
 
@@ -4540,7 +4542,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             .trim()
                         val studentId = _studentProfile.value.id.toLongOrNull()?.takeIf { it > 0L } ?: profileId
                         if (dateKey.isNotBlank() && dateKey.length == 10 && studentId > 0L) {
-                            val freshResp = runCatching {
+                            val freshResp = try {
                                 MeshNetworkClient.familyMobileApi.getHomeworksShort(
                                     token = cleanToken,
                                     profileId = profileId,
@@ -4548,7 +4550,11 @@ class MeshRepository(val sessionManager: SessionManager) {
                                     from = dateKey,
                                     to = dateKey
                                 )
-                            }.getOrNull()
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                null
+                            }
                             val targetDescNorm = targetHw!!.description.trim().lowercase().replace(Regex("\\s+"), " ")
                             val freshId = freshResp?.body()?.payload.orEmpty().firstOrNull { dto ->
                                 val sameLesson = targetHw!!.lessonId != null && dto.lessonId == targetHw!!.lessonId
@@ -4579,6 +4585,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         _homeworkList.value = reverted
                         sessionManager.cachedHomeworkList = reverted
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     ru.mesh.expressive.util.RegionDiagnosticsLog.log("HOMEWORK", "markHomework error: ${e.message}")
                 }
@@ -7468,6 +7476,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         sessionManager.hasServerRoundingLimits = true
                     }
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {}
         }
         getCachedRoundingLimits()
