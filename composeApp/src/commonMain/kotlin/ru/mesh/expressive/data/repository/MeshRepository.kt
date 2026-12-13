@@ -2449,6 +2449,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         )
                         notifyUnauthorized()
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {
                     if (mobileProfileResp.code() == 401 && !collegeProfEduHealthy) {
                         val prefix = if (RegionRegistry.currentRegion.isCollege) "College profile 401" else "Profile 401"
