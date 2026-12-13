@@ -8556,6 +8556,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
                 false
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _softSkillsState.value = _softSkillsState.value.copy(isSaving = false)
+            throw cancelled
         } catch (e: Exception) {
             _softSkillsState.value = _softSkillsState.value.copy(
                 isSaving = false,
@@ -8600,6 +8603,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
                 false
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _softSkillsState.value = _softSkillsState.value.copy(isSaving = false)
+            throw cancelled
         } catch (e: Exception) {
             _softSkillsState.value = _softSkillsState.value.copy(
                 isSaving = false,
