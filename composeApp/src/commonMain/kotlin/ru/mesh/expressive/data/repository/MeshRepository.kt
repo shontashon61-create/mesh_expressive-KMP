@@ -8223,7 +8223,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         token = bearer,
                         profileId = profileId
                     )
-                }.getOrNull()
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
                 if (ayResp != null && ayResp.isSuccessful) {
                     val parsed = SoftSkillsDataMapper.parseAcademicYears(ayResp.body())
                     if (parsed.isNotEmpty()) academicYears = parsed
@@ -8264,7 +8264,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         aid = selectedAyId,
                         studentPersonId = personGuid
                     )
-                }.getOrNull()
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
 
                 if (periodsResp == null || !periodsResp.isSuccessful) {
                     if (cachedPeriods != null) {
@@ -8277,7 +8277,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     } else {
                         val code = periodsResp?.code()
                         if (code == 401) notifyUnauthorized()
-                        val errBody = runCatching { periodsResp?.errorBodyString()?.take(180) }.getOrNull()
+                        val errBody = runCatching { periodsResp?.errorBodyString()?.take(180) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
                         _softSkillsState.value = _softSkillsState.value.copy(
                             isLoading = false,
                             academicYears = academicYears,
@@ -8331,7 +8331,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             studentPersonId = personGuid,
                             periodId = targetPeriodId
                         )
-                    }.getOrNull()
+                    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
                 }
                 val qaDeferred = async {
                     val primary = runCatching {
@@ -8341,7 +8341,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             aid = resolvedAyId,
                             parallel = null
                         )
-                    }.getOrNull()
+                    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
                     if (primary != null && primary.isSuccessful && primary.body()?.questionGroups?.isNotEmpty() == true) {
                         primary
                     } else if (classLevel != null) {
@@ -8352,7 +8352,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 aid = resolvedAyId,
                                 parallel = classLevel
                             )
-                        }.getOrNull() ?: primary
+                        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull() ?: primary
                     } else {
                         primary
                     }
@@ -8368,7 +8368,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             organizationId = orgId,
                             periodId = targetPeriodId
                         )
-                    }.getOrNull()
+                    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
                 }
 
                 val teachersDto = teachersDeferred.await()?.takeIf { it.isSuccessful }?.body()
@@ -8388,7 +8388,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 organizationId = orgId,
                                 periodId = targetPeriodId
                             )
-                        }.getOrNull()?.takeIf { it.isSuccessful }?.body()
+                        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()?.takeIf { it.isSuccessful }?.body()
                     }
                 }
 
@@ -8408,7 +8408,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                                         organizationId = effectiveOrgId,
                                         periodId = targetPeriodId
                                     )
-                                }.getOrNull()
+                                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
                             } else null
 
                             val body = surveyResp?.takeIf { it.isSuccessful }?.body()
@@ -8471,6 +8471,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                     totalQuestionsCount = qaDto?.totalQuestionsCount ?: mergedGroups.sumOf { it.questions.size }
                 )
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            _softSkillsState.value = _softSkillsState.value.copy(isLoading = false)
+            throw cancelled
         } catch (e: Exception) {
             _softSkillsState.value = _softSkillsState.value.copy(
                 isLoading = false,
