@@ -5148,6 +5148,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     personId = effectiveGuid
                 )
                 if (resp.isSuccessful) resp.body() else null
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 null
             }
@@ -5419,6 +5421,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 }
                             }
                         }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) {}
                 }
 
@@ -5643,6 +5647,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     studentWork = mappedStudentWork
                 )
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
         null
     }
@@ -5804,6 +5810,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         if (testMaterials.isEmpty() && fileMaterials.isEmpty()) {
@@ -5877,6 +5885,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     }
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {}
         }
         return merged
