@@ -6374,7 +6374,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             )
                         )
                     }
-                }
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             }
 
             val schoolRegionActive = activeStudent.regionActive == true
@@ -6440,7 +6440,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 if (rResp.isSuccessful && !rResp.body().isNullOrEmpty()) {
                     _epguRegions.value = rResp.body().orEmpty()
                 }
-            }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
 
             val avatarUrl = runCatching {
                 val oid = sessionManager.epguUserId?.takeIf { it.isNotBlank() } ?: activeStudent.studentOid
@@ -6449,7 +6449,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     val rel = avResp.body()?.url?.takeIf { it.isNotBlank() }
                     rel?.let { "https://esia.gosuslugi.ru/useravatar$it" }
                 } else null
-            }.getOrNull()
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
 
             val today = KmpDateHelpers.today()
             val tomorrow = today.plus(1, DateTimeUnit.DAY)
@@ -6463,7 +6463,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
             val currentYear = runCatching {
                 executeGosuslugiWithRefresh { gosuslugiApi.getCurrentYear() }.body()?.currentYear
-            }.getOrNull() ?: academicYearStart.year
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull() ?: academicYearStart.year
             val yearIntervalId = currentYear.toString()
 
             val rangeStart = today.minus(14, DateTimeUnit.DAY)
@@ -6689,7 +6689,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     _portfolioAchievements.value = achievements
                     sessionManager.cachedPortfolioAchievements = achievements
                 }
-            }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
 
             val mappedCorePeriods = GosuslugiMapper.mapCorePeriods(classes)
             if (mappedCorePeriods.isNotEmpty()) {
