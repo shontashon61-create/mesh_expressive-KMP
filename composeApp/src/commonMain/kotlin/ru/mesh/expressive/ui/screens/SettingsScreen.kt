@@ -1277,6 +1277,37 @@ fun SettingsScreen(
             }
         }
 
+        // 6.5 Section: Сервисы для учёбы
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SettingsSectionHeader("Сервисы для учёбы")
+                val studyServices = remember {
+                    listOf(
+                        Triple("ЯКласс", "yaklass.ru", "https://www.yaklass.ru/"),
+                        Triple("Учи.ру", "uchi.ru", "https://uchi.ru/"),
+                        Triple("Яндекс Учебник", "education.yandex.ru", "https://education.yandex.ru/"),
+                        Triple("Российская электронная школа", "resh.edu.ru", "https://resh.edu.ru/"),
+                        Triple("Skysmart", "edu.skysmart.ru", "https://edu.skysmart.ru/"),
+                        Triple("Фоксфорд", "foxford.ru", "https://foxford.ru/"),
+                        Triple("Решу ЕГЭ / ОГЭ", "sdamgia.ru", "https://sdamgia.ru/"),
+                        Triple("ИнтернетУрок", "interneturok.ru", "https://interneturok.ru/")
+                    )
+                }
+                studyServices.forEachIndexed { index, service ->
+                    ExpressiveSegmentedCard(index = index, count = studyServices.size) {
+                        SettingsActionRow(
+                            icon = Icons.Rounded.School,
+                            title = service.first,
+                            subtitle = "Открыть ${service.second} в приложении",
+                            onClick = {
+                                viewModel.openCloudKnowledgeInAppBrowser(url = service.third, title = service.first)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
         // 7. Section: Помощь
         item {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

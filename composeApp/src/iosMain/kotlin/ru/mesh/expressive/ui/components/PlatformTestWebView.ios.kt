@@ -205,6 +205,9 @@ private class NativeTestWebHost(
             emptySet()
         }
         val configuration = WKWebViewConfiguration()
+        // A bare WKWebView has no "Version/.. Safari/.." in its user agent; many school services (and their
+        // anti-bot filters) answer "access blocked" to it. Identify as mobile Safari.
+        configuration.applicationNameForUserAgent = "Version/18.0 Mobile/15E148 Safari/604.1"
         configuration.userContentController.addUserScript(
             WKUserScript(
                 buildDocumentStartScript(allowedHosts, isDarkTheme),
