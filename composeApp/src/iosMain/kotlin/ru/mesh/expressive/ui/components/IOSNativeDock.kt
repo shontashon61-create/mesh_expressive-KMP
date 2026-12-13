@@ -3,11 +3,13 @@ package ru.mesh.expressive.ui.components
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.UIKitInteropInteractionMode
 import androidx.compose.ui.viewinterop.UIKitInteropProperties
@@ -33,7 +35,9 @@ class IOSDockState(
     val liquidGlass: Boolean,
     val darkTheme: Boolean,
     val monochrome: Boolean,
-    val opacity: Float
+    val opacity: Float,
+    /** App background as ARGB: painted INSIDE the dock view (the interop hole shows the window colour). */
+    val backgroundArgb: Int
 ):
     Any() {
     val tabCount: Int get() = tabModels.size
@@ -83,7 +87,8 @@ internal class IOSNativeDock(private val factory: IOSDockFactory) : NativeDock {
         }
         val state = IOSDockState(
             tabModels, currentTab.name, onSearchClick != null, liquidGlass,
-            LocalIsDarkTheme.current, LocalVisualStyle.current == VISUAL_STYLE_MONOCHROME, opacity
+            LocalIsDarkTheme.current, LocalVisualStyle.current == VISUAL_STYLE_MONOCHROME, opacity,
+            MaterialTheme.colorScheme.background.toArgb()
         )
 
         UIKitViewController(

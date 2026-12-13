@@ -119,7 +119,22 @@ private struct NativeDockView: View {
             .padding(5)
             .modifier(DockBackground(glass: state.liquidGlass, opacity: Double(state.opacity)))
             .environment(\.colorScheme, state.darkTheme ? .dark : .light)
+            // Compose cuts a transparent hole for this view and the window colour (white) shows
+            // through the corners of the dock capsule. Fill our own frame with the app background.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(hostColor(state.backgroundArgb))
         }
+    }
+
+    private func hostColor(_ argb: Int32) -> Color {
+        let value = UInt32(bitPattern: argb)
+        return Color(
+            .sRGB,
+            red: Double((value >> 16) & 0xFF) / 255.0,
+            green: Double((value >> 8) & 0xFF) / 255.0,
+            blue: Double(value & 0xFF) / 255.0,
+            opacity: 1.0
+        )
     }
 
     private var selectedTint: Color {
