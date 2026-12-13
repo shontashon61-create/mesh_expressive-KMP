@@ -191,7 +191,7 @@ private class NativeTestWebHost(
         val screen = UIViewController()
         screen.title = title.ifBlank { "Задание" }
         screen.edgesForExtendedLayout = UIRectEdgeNone
-        screen.view.backgroundColor = UIColor.systemBackgroundColor
+        screen.view.backgroundColor = if (isDarkTheme) UIColor.blackColor else UIColor.whiteColor
 
         val cookieTargets = listOf(
             apiSchoolUrl,
@@ -233,15 +233,23 @@ private class NativeTestWebHost(
             onReload = { reload() }
         )
         actions = handler
-        screen.navigationItem.leftBarButtonItem = UIBarButtonItem(
-            UIBarButtonSystemItem.UIBarButtonSystemItemClose,
-            handler,
-            NSSelectorFromString("closeTapped")
+        // KVC keeps the native navigation buttons available despite the missing UIKit property binding.
+        val navigationItem = screen.valueForKey("navigationItem") as? NSObject
+        navigationItem?.setValue(
+            UIBarButtonItem(
+                UIBarButtonSystemItem.UIBarButtonSystemItemClose,
+                handler,
+                NSSelectorFromString("closeTapped")
+            ),
+            forKey = "leftBarButtonItem"
         )
-        screen.navigationItem.rightBarButtonItem = UIBarButtonItem(
-            UIBarButtonSystemItem.UIBarButtonSystemItemRefresh,
-            handler,
-            NSSelectorFromString("reloadTapped")
+        navigationItem?.setValue(
+            UIBarButtonItem(
+                UIBarButtonSystemItem.UIBarButtonSystemItemRefresh,
+                handler,
+                NSSelectorFromString("reloadTapped")
+            ),
+            forKey = "rightBarButtonItem"
         )
 
         val nav = UINavigationController(rootViewController = screen)
