@@ -8129,7 +8129,7 @@ class MeshRepository(val sessionManager: SessionManager) {
     }
 
     suspend fun fetchEpguRegions(): List<ru.mesh.expressive.data.remote.EpguRegionModelDto> = withContext(Dispatchers.IO) {
-        val resp = runCatching { executeGosuslugiWithRefresh { gosuslugiApi.getRegions() } }.getOrNull()
+        val resp = runCatching { executeGosuslugiWithRefresh { gosuslugiApi.getRegions() } }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
         val list = resp?.body().orEmpty()
         if (list.isNotEmpty()) _epguRegions.value = list
         list
@@ -8140,7 +8140,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         runCatching {
             val resp = executeGosuslugiWithRefresh { gosuslugiApi.getChecklists(sid) }
             if (resp.isSuccessful) resp.body().orEmpty() else emptyList()
-        }.getOrDefault(emptyList())
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(emptyList())
     }
 
     suspend fun toggleEpguChecklistTask(
@@ -8162,7 +8162,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     )
                 )
             }.isSuccessful
-        }.getOrDefault(false)
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(false)
     }
 
     suspend fun sendEpguFeedback(text: String): Boolean = withContext(Dispatchers.IO) {
@@ -8171,7 +8171,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             executeGosuslugiWithRefresh {
                 gosuslugiApi.sendFeedback(ru.mesh.expressive.data.remote.EpguFeedbackRequest(text = text))
             }.isSuccessful
-        }.getOrDefault(false)
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(false)
     }
 
     fun selectSoftSkillsTeacher(staffId: Long?) {
