@@ -6244,6 +6244,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 fetchRemoteData()
                 return@withContext true
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
         false
     }
@@ -6267,6 +6269,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 fetchRemoteData()
                 return@withContext true
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
         false
     }
