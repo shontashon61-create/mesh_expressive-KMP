@@ -4651,7 +4651,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 if (orgId > 0L) {
                     _studentProfile.value = _studentProfile.value.copy(globalSchoolId = orgId)
                 }
-            }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
         }
         if (orgId <= 0L) return@withContext emptyList()
         runCatching {
@@ -4665,7 +4665,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     .filter { it.uid.isNotBlank() }
                     .sortedWith(compareBy<SchoolClassSearchItem>({ it.parallelId ?: 99 }, { it.letter ?: "" }, { it.displayName }))
             } else emptyList()
-        }.getOrDefault(emptyList())
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            .getOrDefault(emptyList())
     }
 
     suspend fun fetchClassStudents(classUid: String): List<ClassmateItem> = withContext(Dispatchers.IO) {
@@ -4694,7 +4695,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     )
                 }
             } else emptyList()
-        }.getOrDefault(emptyList())
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            .getOrDefault(emptyList())
     }
 
     suspend fun sendGift(
