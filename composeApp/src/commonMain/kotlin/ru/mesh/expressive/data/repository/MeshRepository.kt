@@ -1947,6 +1947,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     sessionManager.cachedSubjectSummaries = summaries
                 }
             }
+        }.onFailure { failure ->
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
         }
     }
 
@@ -3110,6 +3112,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 )
                             }
                         )
+                    }.onFailure { failure ->
+                        if (failure is kotlinx.coroutines.CancellationException) throw failure
                     }.getOrNull()
                 }
                 val marksRespDeferred = async {
@@ -3179,6 +3183,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                         }
                                     )
                                     if (resp.isSuccessful) resp.body()?.let { sId to it } else null
+                                }.onFailure { failure ->
+                                    if (failure is kotlinx.coroutines.CancellationException) throw failure
                                 }.getOrNull()
                             }
                         }.awaitAll().filterNotNull()
@@ -3418,6 +3424,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
             }
 
@@ -3465,6 +3473,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 )
                             )
                         )
+                    }.onFailure { failure ->
+                        if (failure is kotlinx.coroutines.CancellationException) throw failure
                     }.getOrNull()
 
                     // 5.2 Поиск одноклассников (POST /persons/search)
@@ -3473,6 +3483,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                             bearerToken, dynamicProfileId, "familymp", "diary-mobile",
                             PersonsSearchFilterBody(filters = ClassUidFilter(classUid = activeClassUid))
                         )
+                    }.onFailure { failure ->
+                        if (failure is kotlinx.coroutines.CancellationException) throw failure
                     }.getOrNull()
 
                     val searchItems = if (searchResp != null && searchResp.isSuccessful) {
@@ -3585,6 +3597,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 }
             }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {}
         } else {
             _isClassmatesLoading.value = false
@@ -3655,6 +3669,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                         orderType = listOf(3),
                         status = listOf(0, 1, 2, 3)
                     )
+                }.onFailure { failure ->
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
                 }.getOrNull()
                 val preordersList = if (preordersResp != null && preordersResp.isSuccessful && preordersResp.body() != null) {
                     preordersResp.body()!!.orders
@@ -3701,6 +3717,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                 // Меню столовой на сегодня (комплексы + буфет)
                 refreshMealsMenu()
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         try {
@@ -3892,6 +3910,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     updateMergedAttendance(attDto = rawAttendanceDto)
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         // 9. ЕМИАС (Медицинские рекомендации и справки: GET /api/ej/core/family/v1/emias_medical_recommendations)
@@ -3959,6 +3979,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     updateMergedAttendance(emias = currentYearRecords)
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         // 10. Проходы и турникеты (GET /api/pass/entrances/v1/visit_durations)
@@ -4014,6 +4036,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 }
                             }
                         }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) {}
                 }
 
@@ -4021,6 +4045,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     updateMergedAttendance(visits = allVisits)
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
             }
 
