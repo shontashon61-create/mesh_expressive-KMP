@@ -4516,6 +4516,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             )
                         }
                     }.onFailure {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
                         ru.mesh.expressive.util.RegionDiagnosticsLog.log("HOMEWORK", "epgu completeHomework failed: ${it.message}")
                     }
                 }
