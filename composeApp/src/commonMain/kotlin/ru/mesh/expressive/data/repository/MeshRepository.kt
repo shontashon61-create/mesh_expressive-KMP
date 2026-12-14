@@ -13,6 +13,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.decodeURLPart
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -61,6 +62,7 @@ import ru.mesh.expressive.data.local.CookieRefresh
 import ru.mesh.expressive.data.local.SessionManager
 import ru.mesh.expressive.data.model.*
 import ru.mesh.expressive.data.remote.*
+import ru.mesh.expressive.util.DiagnosticEvent
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 import kotlin.concurrent.Volatile
 
@@ -656,13 +658,9 @@ object DemoMockDataProvider {
         emiasCertificates = listOf(
             EmiasRecord(
                 id = "3829104",
-                certificateNumber = "Справка 095/у №3829104",
-                clinicName = "Детская городская поликлиника №125 ДЗМ",
+                recommendationType = "SICK",
                 startDate = "2026-01-15",
-                endDate = "2026-01-22",
-                diagnosis = "ОРВИ, острый ринофарингит",
-                physicalCultureExemptionUntil = "2026-02-05",
-                status = "Действительна"
+                endDate = "2026-01-22"
             )
         ),
         visits = listOf(
@@ -928,6 +926,10 @@ class MeshRepository(val sessionManager: SessionManager) {
     private val _attendance = MutableStateFlow(AttendanceSummary())
     val attendance: StateFlow<AttendanceSummary> = _attendance.asStateFlow()
     private var rawAttendanceDto: AttendanceResponseDTO? = null
+    private val profileGeneration = MutableStateFlow(0L)
+    private fun profileRequest() = ProfileRequest(sessionManager, profileGeneration)
+    // Do not let an in-flight multi-request refresh merge two different pupils.
+    private val profileRefresh = ru.mesh.expressive.util.ProfileRefresh()
 
     private val _periodsSchedules = MutableStateFlow<List<PeriodScheduleItemDTO>>(emptyList())
     val periodsSchedules: StateFlow<List<PeriodScheduleItemDTO>> = _periodsSchedules.asStateFlow()
@@ -1277,6 +1279,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
     suspend fun refreshEventsFeed() = withContext(Dispatchers.IO) {
         if (RegionRegistry.currentRegion.isGosuslugiProvider) return@withContext
+        val request = profileRequest()
         val rawToken = sessionManager.authToken?.removePrefix("Bearer ")?.trim().orEmpty()
         if (rawToken.isBlank()) return@withContext
         val studentId = sessionManager.studentId.takeIf { it > 0L }
@@ -1284,7 +1287,17 @@ class MeshRepository(val sessionManager: SessionManager) {
             ?: return@withContext
         val profileId = sessionManager.profileId?.toLongOrNull()?.takeIf { it > 0L } ?: studentId
 
-        _isEventsFeedLoading.value = true
+        if (!request.commit { _isEventsFeedLoading.value = true }) return@withContext
+        fun restoreFallback() {
+            if (!request.current()) return
+            val fallback = buildLocalEventsFeedFallback()
+            request.commit {
+                if (fallback.isNotEmpty() && _eventsFeed.value.isEmpty()) {
+                    _eventsFeed.value = fallback
+                    sessionManager.cachedEventsFeed = fallback
+                }
+            }
+        }
         try {
             val resp = MeshNetworkClient.familyMobileApi.getNotificationsFeed(
                 token = "Bearer $rawToken",
@@ -1374,25 +1387,22 @@ class MeshRepository(val sessionManager: SessionManager) {
                             )
                         )
                     }
-                    _eventsFeed.value = list
-                    sessionManager.cachedEventsFeed = list
+                    request.commit {
+                        _eventsFeed.value = list
+                        sessionManager.cachedEventsFeed = list
+                    }
                 }
             } else {
-                val fallback = buildLocalEventsFeedFallback()
-                if (fallback.isNotEmpty() && _eventsFeed.value.isEmpty()) {
-                    _eventsFeed.value = fallback
-                    sessionManager.cachedEventsFeed = fallback
-                }
+                restoreFallback()
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
-            val fallback = buildLocalEventsFeedFallback()
-            if (fallback.isNotEmpty() && _eventsFeed.value.isEmpty()) {
-                _eventsFeed.value = fallback
-                sessionManager.cachedEventsFeed = fallback
-            }
+            restoreFallback()
         } finally {
-            _isEventsFeedLoading.value = false
+            request.commit { _isEventsFeedLoading.value = false }
         }
+        Unit
     }
 
     private fun buildLocalEventsFeedFallback(): List<FeedEventItem> {
@@ -1686,12 +1696,13 @@ class MeshRepository(val sessionManager: SessionManager) {
     private fun mergeScheduleWeekAndCache(
         eventMap: Map<String, List<LessonScheduleItem>>,
         todayStr: String,
-        tomorrowStr: String
+        tomorrowStr: String,
+        trimHistory: Boolean = true
     ) {
         if (eventMap.isEmpty()) return
         val cutoffStr = KmpDateHelpers.today().minus(21, DateTimeUnit.DAY).toString()
         val merged = _weekSchedule.value
-            .filterKeys { it >= cutoffStr }
+            .filterKeys { !trimHistory || it >= cutoffStr }
             .toMutableMap()
         eventMap.forEach { (dateKey, lessons) ->
             merged[dateKey] = deduplicateDayLessons(lessons)
@@ -1812,14 +1823,50 @@ class MeshRepository(val sessionManager: SessionManager) {
     }
 
     suspend fun saveAuthToken(token: String) {
-        sessionManager.clearCache()
-        launchUrlCache.clear()
-        sessionManager.authToken = token
+        // A queued UI save must not recreate a session after logout or account switch.
+        if (token.isBlank() || token != sessionManager.authToken) return
+        val version = sessionManager.sessionVersion
+        if (!sessionManager.withCurrentSession(version) {
+                if (token != sessionManager.authToken) return@withCurrentSession
+                sessionManager.clearCache()
+                sessionManager.cachedChildrenList = emptyList()
+                sessionManager.isParentAccount = false
+                clearAccountData()
+            } || token != sessionManager.authToken) return
+        fetchRemoteData(forceRefresh = true)
+    }
+
+    private fun clearAccountData() {
         clearToEmpty()
-        fetchRemoteData()
+        _childrenList.value = emptyList()
+        _isParentAccount.value = false
+        _epguRegions.value = emptyList()
     }
 
     private fun clearToEmpty() {
+        profileGeneration.update { it + 1 }
+        rawAttendanceDto = null
+        realCoinsCount = null
+        _aeGroups.value = emptyList()
+        _circleSearchResults.value = emptyList()
+        _circleSearchError.value = null
+        _isCircleSearching.value = false
+        _isOffline.value = false
+        _epguSyncError.value = null
+        _isClassmatesLoading.value = false
+        _isEventsFeedLoading.value = false
+        _isCollegeStudentCardLoading.value = false
+        _isCollegeAttestationLoading.value = false
+        _cachedSubjectRanksMap.clear()
+        _cachedLessonRanksMap.clear()
+        _academicClassRanks.value = emptyList()
+        personDataNameCache.clear()
+        _eventsFeed.value = emptyList()
+        _corePeriods.value = emptyList()
+        _periodsSchedules.value = emptyList()
+        _vacationPeriods.value = emptyList()
+        _upcomingVacation.value = null
+        _workbookState.value = WorkbookUiState()
         launchUrlCache.clear()
         _studentProfile.value = StudentProfile()
         _weekSchedule.value = emptyMap()
@@ -1859,7 +1906,11 @@ class MeshRepository(val sessionManager: SessionManager) {
     /**
      * Лёгкое фоновое обновление только оценок (отдельный поток раз в 2 мин).
      */
-    suspend fun refreshMarksOnly() = withContext(Dispatchers.IO) {
+    suspend fun refreshMarksOnly() = profileRefresh.read {
+        refreshMarksForCurrentProfile()
+    }
+
+    private suspend fun refreshMarksForCurrentProfile() = withContext(Dispatchers.IO) {
         if (isFetchingRemote || !sessionManager.isLoggedIn) return@withContext
         if (RegionRegistry.currentRegion.isGosuslugiProvider) {
             fetchGosuslugiRemoteDataInternal()
@@ -1973,10 +2024,12 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
         if (!shouldStart) return@withContext
         try {
-            fetchRemoteDataInternal(
-                forceRefresh = forceRefresh,
-                onCriticalDataReady = onCriticalDataReady
-            )
+            profileRefresh.read {
+                fetchRemoteDataInternal(
+                    forceRefresh = forceRefresh,
+                    onCriticalDataReady = onCriticalDataReady
+                )
+            }
             while (true) {
                 val hasPending = fetchStateMutex.withLock {
                     val pending = pendingForceRefresh
@@ -1984,7 +2037,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     pending
                 }
                 if (!hasPending) break
-                fetchRemoteDataInternal(forceRefresh = true)
+                profileRefresh.read { fetchRemoteDataInternal(forceRefresh = true) }
             }
             _isOffline.value = false
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -1992,10 +2045,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         } catch (failure: Exception) {
             _isOffline.value = shouldMarkOffline(failure)
             runCatching {
-                ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                    "REMOTE_REFRESH",
-                    failure::class.simpleName ?: "Exception"
-                )
+                RegionDiagnosticsLog.log(DiagnosticEvent.REFRESH_DATA_FAILED)
             }
         } finally {
             fetchStateMutex.withLock {
@@ -2069,6 +2119,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             fetchGosuslugiRemoteDataInternal()
             return@withContext
         }
+        val profileVersion = profileGeneration.value
         val rawToken = sessionManager.authToken
         if (rawToken.isNullOrBlank()) {
             return@withContext
@@ -2211,7 +2262,11 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     }
                 } catch (_: Exception) {}
-                if (dynamicProfileId == 0L && !RegionRegistry.currentRegion.isCollege) {
+                // On iOS, switching the service requires an explicit choice before sign-in.
+                if (dynamicProfileId == 0L && allowCollegeProbe(
+                        RegionRegistry.currentRegion.rgn, ru.mesh.expressive.data.remote.IosOriginPolicy.enforced
+                    )
+                ) {
                     try {
                         val fallbackInfoResp = MeshNetworkClient.profileInfoApi.getCollegeProfileInfo(initBearer, initRaw)
                         if (fallbackInfoResp.isSuccessful && !fallbackInfoResp.body().isNullOrEmpty()) {
@@ -2263,7 +2318,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             // Автодетект Колледжа МЭШ (СПО), если пользователь вошёл с дефолтным регионом Москва (77),
             // но школьный профиль не найден или пуст
-            if (RegionRegistry.currentRegion.rgn == RegionRegistry.REGION_MOSCOW &&
+            if (allowCollegeProbe(RegionRegistry.currentRegion.rgn, ru.mesh.expressive.data.remote.IosOriginPolicy.enforced) &&
                 (!mobileProfileResp.isSuccessful || mobileProfileResp.body()?.children.isNullOrEmpty())
             ) {
                 val prevRoleId = sessionManager.collegeRoleId
@@ -2302,10 +2357,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         if (collegeMobileResp != null) {
                             mobileProfileResp = collegeMobileResp
                         }
-                        ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                            "COLLEGE_AUTO",
-                            "Auto-switched region to MOSCOW_COLLEGE (profileId=$resolvedCollegeId, role=${RegionRegistry.collegeRoleId}, mobileOk=$hasCollegeMobileSuccess, ${ru.mesh.expressive.data.local.TokenUtils.describeJwtForDiagnostics(curRaw)})"
-                        )
+                        RegionDiagnosticsLog.log(DiagnosticEvent.COLLEGE_SELECTED)
                     } else {
                         sessionManager.collegeRoleId = prevRoleId
                         RegionRegistry.setActiveRegion(RegionRegistry.REGION_MOSCOW)
@@ -2324,13 +2376,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                     if (infoResp.isSuccessful && !infoResp.body().isNullOrEmpty()) {
                         collegeProfEduHealthy = true
                     }
-                    val infoSummary = infoResp.body()?.joinToString(",") { "${it.id}:${it.type}" } ?: "null"
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "AUTH_PROBE",
-                        "College profile_info -> HTTP ${infoResp.code()} [$infoSummary]"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.PROFILE, infoResp.code())
                 } catch (e: Exception) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log("AUTH_PROBE", "College profile_info err: ${e::class.simpleName}")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.PROFILE_FAILED)
                 }
 
                 try {
@@ -2339,13 +2387,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                         profileId = dynamicProfileId
                     )
                     if (ayResp.isSuccessful) collegeProfEduHealthy = true
-                    val aySnippet = ayResp.body()?.toString()?.take(80) ?: ayResp.errorBodyString()?.take(80) ?: ""
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "AUTH_PROBE",
-                        "College profeducation/academic_years -> HTTP ${ayResp.code()} $aySnippet"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.ACADEMIC_YEARS, ayResp.code())
                 } catch (e: Exception) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log("AUTH_PROBE", "College profeducation/academic_years err: ${e::class.simpleName}")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.ACADEMIC_YEARS_FAILED)
                 }
 
                 try {
@@ -2355,13 +2399,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                         studentProfileId = dynamicProfileId
                     )
                     if (psResp.isSuccessful) collegeProfEduHealthy = true
-                    val psCount = psResp.body()?.size ?: -1
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "AUTH_PROBE",
-                        "College profeducation/periods_schedules -> HTTP ${psResp.code()} size=$psCount"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.PERIODS, psResp.code())
                 } catch (e: Exception) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log("AUTH_PROBE", "College profeducation/periods_schedules err: ${e::class.simpleName}")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.PERIODS_FAILED)
                 }
 
                 val workarounds = listOf("1" to null, null to "familymp", "1" to "familymp")
@@ -2376,11 +2416,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         )
                         val body = probeResp.body()
                         val childrenCnt = body?.children?.size ?: 0
-                        val profId = body?.profile?.id
-                        ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                            "AUTH_PROBE",
-                            "College mobile probe (authToken=${tryAuthToken == "1"}, sub=${trySubsystem ?: "familypom"}, pid=$dynamicProfileId, role=${RegionRegistry.collegeRoleId}) -> HTTP ${probeResp.code()} children=$childrenCnt profId=$profId"
-                        )
+                        RegionDiagnosticsLog.log(DiagnosticEvent.PROFILE, probeResp.code())
                         if (probeResp.isSuccessful && childrenCnt > 0) {
                             RegionRegistry.collegeForceAuthToken = (tryAuthToken == "1")
                             RegionRegistry.collegeMobileSubsystemOverride = trySubsystem
@@ -2421,35 +2457,24 @@ class MeshRepository(val sessionManager: SessionManager) {
                         skipUnauthNotify = "1"
                     )
                     val webChildren = webProfileResp.body()?.children?.size ?: 0
-                    val webProfId = webProfileResp.body()?.profile?.id
                     if (webProfileResp.isSuccessful && webProfileResp.body() != null && (!RegionRegistry.currentRegion.isCollege || webChildren > 0)) {
                         if (mobileProfileResp.code() == 401) {
-                            ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                                "AUTH_PROBE",
-                                "mobile 401 while web 200 (rgn=${RegionRegistry.currentRegion.rgn}, college=${RegionRegistry.currentRegion.isCollege}, pid=$dynamicProfileId, webChildren=$webChildren, webProfId=$webProfId, role=${RegionRegistry.collegeRoleId}, ${ru.mesh.expressive.data.local.TokenUtils.describeJwtForDiagnostics(curRaw)})"
-                            )
+                            RegionDiagnosticsLog.log(DiagnosticEvent.PROFILE_FALLBACK, webProfileResp.code())
                         }
                         mobileProfileResp = webProfileResp
                     } else if ((mobileProfileResp.code() == 401 || webProfileResp.code() == 401) && !collegeProfEduHealthy) {
-                        val prefix = if (RegionRegistry.currentRegion.isCollege) "College profile 401" else "Profile 401"
-                        ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                            "AUTH_PROBE",
-                            "$prefix (rgn=${RegionRegistry.currentRegion.rgn}, pid=$dynamicProfileId, webHttp=${webProfileResp.code()}, webChildren=$webChildren, webProfId=$webProfId, role=${RegionRegistry.collegeRoleId}, ${ru.mesh.expressive.data.local.TokenUtils.describeJwtForDiagnostics(curRaw)})"
-                        )
+                        RegionDiagnosticsLog.log(DiagnosticEvent.PROFILE_FAILED, webProfileResp.code())
                         notifyUnauthorized()
                     }
                 } catch (_: Exception) {
                     if (mobileProfileResp.code() == 401 && !collegeProfEduHealthy) {
-                        val prefix = if (RegionRegistry.currentRegion.isCollege) "College profile 401" else "Profile 401"
-                        ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                            "AUTH_PROBE",
-                            "$prefix (rgn=${RegionRegistry.currentRegion.rgn}, pid=$dynamicProfileId, role=${RegionRegistry.collegeRoleId}, ${ru.mesh.expressive.data.local.TokenUtils.describeJwtForDiagnostics(curRaw)})"
-                        )
+                        RegionDiagnosticsLog.log(DiagnosticEvent.PROFILE_FAILED, mobileProfileResp.code())
                         notifyUnauthorized()
                     }
                 }
             }
 
+            if (profileVersion != profileGeneration.value) return@withContext
             val profileResp = mobileProfileResp
 
             if (profileResp.isSuccessful && profileResp.body() != null) {
@@ -2737,16 +2762,10 @@ class MeshRepository(val sessionManager: SessionManager) {
                                     }
                                 }
                             } else {
-                                ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                                    "HOMEWORK",
-                                    "College eventcalendar HTTP ${evResp.code()}"
-                                )
+                                RegionDiagnosticsLog.log(DiagnosticEvent.CALENDAR, evResp.code())
                             }
                         } catch (e: Exception) {
-                            ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                                "HOMEWORK",
-                                "College eventcalendar err: ${e::class.simpleName}"
-                            )
+                            RegionDiagnosticsLog.log(DiagnosticEvent.CALENDAR_FAILED)
                         }
                     }
                     if (eventMap.isNotEmpty()) {
@@ -2762,12 +2781,14 @@ class MeshRepository(val sessionManager: SessionManager) {
                     endDate = twoWeeksSundayStr
                 )
                 if (evResp.isSuccessful && evResp.body()?.response != null) {
-                    val eventsList = evResp.body()!!.response.orEmpty()
+                    val calendar = evResp.body()!!
+                    val eventsList = calendar.response.orEmpty()
                     val eventMap = mutableMapOf<String, MutableList<LessonScheduleItem>>()
 
                     eventsList.sortedBy { it.startAt }.forEach { ev ->
                         val startIso = ev.startAt ?: ""
-                        val dateKey = if (startIso.length >= 10) startIso.substring(0, 10) else todayStr
+                        val dateKey = startIso.take(10)
+                        if (dateKey !in mondayStr..twoWeeksSundayStr || runCatching { LocalDate.parse(dateKey) }.isFailure) return@forEach
                         val startTime = if (startIso.length >= 16) startIso.substring(11, 16) else ""
                         val finishIso = ev.finishAt ?: ""
                         val endTime = if (finishIso.length >= 16) finishIso.substring(11, 16) else ""
@@ -2863,11 +2884,18 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     }
 
-                    if (eventMap.isNotEmpty()) {
-                        mergeScheduleWeekAndCache(eventMap, todayStr, tomorrowStr)
+                    if (profileVersion == profileGeneration.value) {
+                        val snapshot = if (calendar.isCompleteCalendar(mondayStr, twoWeeksSundayStr)) {
+                            scheduleSnapshot(eventMap, mondayStr, twoWeeksSundayStr).orEmpty()
+                        } else {
+                            eventMap.filterKeys { it !in _weekSchedule.value }
+                        }
+                        mergeScheduleWeekAndCache(snapshot, todayStr, tomorrowStr)
                     }
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         // 3. Домашние задания (Mobile API + Web fallback + EventCalendar)
@@ -2897,10 +2925,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 )
                 if (!hwResp.isSuccessful) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "HOMEWORK",
-                        "homeworks/short HTTP ${hwResp.code()} college=${RegionRegistry.currentRegion.isCollege} sid=$dynamicStudentId pid=$dynamicProfileId"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.HOMEWORK, hwResp.code())
                 }
                 val primaryHwList = if (hwResp.isSuccessful && hwResp.body() != null) {
                     val payload = hwResp.body()!!.payload.orEmpty()
@@ -3592,10 +3617,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         sessionManager.cachedMealsBalance = updated
                     }
                 } else if (!mealsResp.isSuccessful) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "MEALS",
-                        "getBalance failed: HTTP ${mealsResp.code()}"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.MEALS_FAILED, mealsResp.code())
                 }
 
                 val ordersResp = MeshNetworkClient.mealsApi.getOrders(
@@ -3755,7 +3777,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
                     _academicClassRanks.value = reconciledAcademicItems
                     sessionManager.cachedAcademicClassRanks = reconciledAcademicItems
-                    RegionDiagnosticsLog.log("MeshRating", "Successfully loaded and resolved ${reconciledAcademicItems.size} academic ranks!")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.RATING_READY)
 
                     val myItemInReconciled = reconciledAcademicItems.find { it.isCurrentUser }
                     val finalClassRank = myItemInReconciled?.rankPlace?.takeIf { it > 0 } ?: classRank
@@ -3835,6 +3857,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             val attendanceJob = launch {
         scheduleHomeworkJob.join()
+        if (profileVersion != profileGeneration.value) return@launch
         // 8. Посещаемость (Mobile API: GET /api/family/mobile/v1/attendance)
         try {
             if (dynamicStudentId > 0) {
@@ -3863,7 +3886,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         )
                     }
                 )
-                if (attResp.isSuccessful && attResp.body() != null) {
+                if (profileVersion == profileGeneration.value && attResp.isSuccessful && attResp.body() != null) {
                     val attDto = attResp.body()!!
                     rawAttendanceDto = attDto
                     updateMergedAttendance(attDto = rawAttendanceDto)
@@ -3882,59 +3905,18 @@ class MeshRepository(val sessionManager: SessionManager) {
                 personIds = emiasPersonId,
                 classUnitId = if (_studentProfile.value.classUnitId > 0) _studentProfile.value.classUnitId else null,
                 studentProfileId = if (dynamicProfileId > 0) dynamicProfileId else null,
-                startDate = "2025-09-01",
+                startDate = ru.mesh.expressive.util.DateUtils.getAcademicYearStart(),
                 endDate = todayStr,
                 page = 1,
                 perPage = 100
             )
             if (emiasResp.isSuccessful && emiasResp.body() != null) {
-                val recommendations = emiasResp.body()!!
-                val sickDates = recommendations.filter { it.type == "SICK" }.mapNotNull { it.date.takeIf { d -> d.isNotBlank() } }.sorted()
-                val exemptDates = recommendations.filter { it.type == "EXEMPT" }.mapNotNull { it.date.takeIf { d -> d.isNotBlank() } }.sorted()
-
-                // Group illness dates with <= 3 day gap (handling weekends)
-                val sickIntervals = mutableListOf<Pair<String, String>>()
-                if (sickDates.isNotEmpty()) {
-                    var start = sickDates[0]
-                    var prev = sickDates[0]
-                    for (i in 1 until sickDates.size) {
-                        val curr = sickDates[i]
-                        val diffDays = KmpDateHelpers.daysBetween(prev, curr)?.toLong() ?: 10L
-
-                        if (diffDays <= 3) {
-                            prev = curr
-                        } else {
-                            sickIntervals.add(start to prev)
-                            start = curr
-                            prev = curr
-                        }
-                    }
-                    sickIntervals.add(start to prev)
-                }
-
-                val records = sickIntervals.mapIndexed { idx, (startD, endD) ->
-                    val linkedExempt = exemptDates.filter { ed -> ed >= startD }
-                    val exemptEnd = linkedExempt.maxOrNull()
-                    val isRecentOrActive = (KmpDateHelpers.daysBetween(todayStr, endD) ?: -1) >= 0
-
-                    val peExemptionText = if (exemptEnd != null) "до $exemptEnd" else "Не требуется"
-
-                    EmiasRecord(
-                        id = "emias_${startD}_$idx",
-                        certificateNumber = "Справка 095/у (ЕМИАС)",
-                        clinicName = "Детская городская поликлиника ДЗМ",
-                        startDate = startD,
-                        endDate = endD,
-                        diagnosis = "Освобождение по болезни (ОРВИ)",
-                        physicalCultureExemptionUntil = peExemptionText,
-                        status = if (isRecentOrActive) "Действительна" else "Закрыта"
-                    )
-                }
-
-                if (records.isNotEmpty()) {
-                    val currentYearRecords = records.filter { it.startDate >= ru.mesh.expressive.util.DateUtils.getAcademicYearStart() }
-                    updateMergedAttendance(emias = currentYearRecords)
-                }
+                val records = ru.mesh.expressive.util.emiasEvents(
+                    emiasResp.body().orEmpty(),
+                    ru.mesh.expressive.util.DateUtils.getAcademicYearStart(),
+                    todayStr
+                )
+                if (profileVersion == profileGeneration.value) updateMergedAttendance(emias = records)
             }
         } catch (_: Exception) {}
 
@@ -3943,6 +3925,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         try {
             if (activeGuid.isNotBlank()) {
                 val allVisits = mutableListOf<SchoolVisitRecord>()
+                var completeVisits = true
 
                 for (chunk in 0 until 4) {
                     val toDate = todayLocal.minus(chunk * 7, DateTimeUnit.DAY)
@@ -3990,11 +3973,17 @@ class MeshRepository(val sessionManager: SessionManager) {
                                     )
                                 }
                             }
+                        } else {
+                            completeVisits = false
                         }
-                    } catch (_: Exception) {}
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        completeVisits = false
+                    }
                 }
 
-                if (allVisits.isNotEmpty()) {
+                if (profileVersion == profileGeneration.value && (completeVisits || allVisits.isNotEmpty())) {
                     updateMergedAttendance(visits = allVisits)
                 }
             }
@@ -4405,7 +4394,61 @@ class MeshRepository(val sessionManager: SessionManager) {
         )
     }
 
+    fun requiresEpguConfirmation(): Boolean = RegionRegistry.currentRegion.isGosuslugiProvider
+
+    /** No optimistic write for ЕПГУ. null means the result no longer belongs to the active pupil. */
+    suspend fun confirmEpguHomework(id: String): Boolean? = withContext(Dispatchers.IO) {
+        val generation = profileGeneration.value
+        val sid = sessionManager.epguStudentId?.takeIf { it.isNotBlank() } ?: return@withContext false
+        val current = _homeworkList.value.singleOrNull { it.id == id } ?: return@withContext false
+        val date = current.rawTargetDate.ifBlank { current.rawDueDate }
+            .ifBlank { current.dueDate }.ifBlank { current.date }.take(10)
+        val parsed = runCatching { LocalDate.parse(date) }.getOrNull() ?: return@withContext false
+        val desired = !current.isDone
+        val interval = ru.mesh.expressive.data.remote.GosuslugiIntervalHelper.intervalIdForDate(parsed)
+        fun stillActive() = requiresEpguConfirmation() && profileGeneration.value == generation &&
+            sessionManager.epguStudentId == sid
+        val success = try {
+            executeGosuslugiWithRefresh {
+                check(stillActive())
+                gosuslugiApi.completeHomework(
+                    EpguHomeworkCompleteRequest(
+                        studentId = sid,
+                        homeworks = listOf(
+                            kotlinx.serialization.json.Json.encodeToJsonElement(
+                                EpguHomeworkCompleteItem.serializer(),
+                                EpguHomeworkCompleteItem(
+                                    homeworkId = current.homeworkEntryStudentId?.toString() ?: id,
+                                    intervalId = interval,
+                                    completed = desired,
+                                    completeDatetime = if (desired) KmpDateHelpers.nowIsoUtc() else null
+                                )
+                            )
+                        )
+                    )
+                )
+            }.isSuccessful
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        if (!stillActive()) return@withContext null
+        if (!success) {
+            RegionDiagnosticsLog.log(DiagnosticEvent.HOMEWORK_SAVE_FAILED)
+            return@withContext false
+        }
+        _homeworkList.update { list ->
+            if (!stillActive()) list else list.map { if (it.id == id) it.copy(isDone = desired) else it }
+        }
+        if (!stillActive()) return@withContext null
+        sessionManager.cachedHomeworkList = _homeworkList.value
+        true
+    }
+
     fun toggleHomework(id: String) {
+        if (requiresEpguConfirmation()) return
+        val version = profileGeneration.value
         val currentList = _homeworkList.value
         var targetHw: HomeworkItem? = null
         val updated = currentList.map {
@@ -4418,43 +4461,6 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
         _homeworkList.value = updated
         sessionManager.cachedHomeworkList = updated
-
-        if (RegionRegistry.currentRegion.isGosuslugiProvider) {
-            val epguSid = sessionManager.epguStudentId
-            val hwItem = targetHw
-            if (hwItem != null && !epguSid.isNullOrBlank()) {
-                val parsedDate = runCatching {
-                    LocalDate.parse(hwItem.dueDate.ifBlank { hwItem.date }.take(10))
-                }.getOrNull() ?: KmpDateHelpers.today()
-                val intervalId = ru.mesh.expressive.data.remote.GosuslugiIntervalHelper.intervalIdForDate(parsedDate)
-                val nowIso = KmpDateHelpers.nowIsoUtc()
-                CoroutineScope(Dispatchers.IO).launch {
-                    runCatching {
-                        executeGosuslugiWithRefresh {
-                            gosuslugiApi.completeHomework(
-                                EpguHomeworkCompleteRequest(
-                                    studentId = epguSid,
-                                    homeworks = listOf(
-                                        kotlinx.serialization.json.Json.encodeToJsonElement(
-                                            EpguHomeworkCompleteItem.serializer(),
-                                            EpguHomeworkCompleteItem(
-                                                homeworkId = hwItem.homeworkEntryStudentId?.toString() ?: id,
-                                                intervalId = intervalId,
-                                                completed = hwItem.isDone,
-                                                completeDatetime = if (hwItem.isDone) nowIso else null
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        }
-                    }.onFailure {
-                        ru.mesh.expressive.util.RegionDiagnosticsLog.log("HOMEWORK", "epgu completeHomework failed: ${it.message}")
-                    }
-                }
-            }
-            return
-        }
 
         val hwItem = targetHw
         val token = sessionManager.authToken
@@ -4475,6 +4481,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
 
             fun revertOptimisticToggle(desiredDone: Boolean) {
+                if (version != profileGeneration.value) return
                 val reverted = _homeworkList.value.map {
                     if (it.id == id) it.copy(isDone = !desiredDone) else it
                 }
@@ -4562,10 +4569,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             _homeworkList.value = patchedList
                             sessionManager.cachedHomeworkList = patchedList
                         } else {
-                            ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                                "HOMEWORK",
-                                "markHomework skipped: cannot resolve homeworkEntryStudentId for id=$id type=$hwType"
-                            )
+                            RegionDiagnosticsLog.log(DiagnosticEvent.HOMEWORK_UNRESOLVED)
                             revertOptimisticToggle(desiredDone)
                             return@launch
                         }
@@ -4587,14 +4591,11 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
 
                     if (!resp.isSuccessful) {
-                        ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                            "HOMEWORK",
-                            "markHomework(done=$desiredDone, id=$hId, type=$hwType, pid=$profileId) -> HTTP ${resp.code()}"
-                        )
+                        RegionDiagnosticsLog.log(DiagnosticEvent.HOMEWORK_SAVE, resp.code())
                         revertOptimisticToggle(desiredDone)
                     }
                 } catch (e: Exception) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log("HOMEWORK", "markHomework error: ${e.message}")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.HOMEWORK_SAVE_FAILED)
                     revertOptimisticToggle(desiredDone)
                 }
             }
@@ -4850,33 +4851,39 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
     }
 
-    private fun extractAvatarApiError(code: Int, rawBody: String?): String {
-        val text = rawBody?.trim().orEmpty()
-        if (text.isNotBlank()) {
-            val parsed = runCatching {
-                val obj = Json.parseToJsonElement(text).jsonObject
-                obj.str("message")?.takeIf { it.isNotBlank() }
-                    ?: obj.str("error")?.takeIf { it.isNotBlank() }
-                    ?: obj.str("detail")?.takeIf { it.isNotBlank() }
-            }.getOrNull()
-            if (!parsed.isNullOrBlank()) return parsed
-            if (text.length <= 160 && !text.startsWith("<")) return text
-        }
-        return "Ошибка сервера МЭШ (HTTP $code)"
+    private fun applyAvatar(
+        request: ProfileRequest,
+        previous: StudentProfile,
+        url: String?,
+        id: Long
+    ): Pair<Boolean, String?> {
+        var updated = false
+        if (request.commit {
+                val current = _studentProfile.value
+                if (current.id == previous.id && current.contingentGuid == previous.contingentGuid &&
+                    current.avatarId == previous.avatarId
+                ) {
+                    val next = current.copy(avatarUrl = url, avatarId = id)
+                    sessionManager.cachedProfile = next
+                    _studentProfile.value = next
+                    updated = true
+                }
+            } && updated) return true to null
+        return false to "Профиль или фото изменились. Обновите данные."
     }
 
     suspend fun uploadAvatar(fileBytes: ByteArray, fileName: String): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
-        val activeGuid = _studentProfile.value.contingentGuid
+        if (RegionRegistry.currentRegion.isGosuslugiProvider) {
+            return@withContext false to "Смена фото для этого сервиса недоступна"
+        }
+        val request = profileRequest()
+        val previous = _studentProfile.value
+        val activeGuid = previous.contingentGuid
         val token = sessionManager.authToken
         if (token.isNullOrBlank() || activeGuid.isBlank()) {
-            val updated = _studentProfile.value.copy(
-                avatarUrl = "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=400",
-                avatarId = 777L
-            )
-            _studentProfile.value = updated
-            sessionManager.cachedProfile = updated
-            return@withContext true to null
+            return@withContext false to "Не удалось подтвердить профиль. Обновите данные перед загрузкой фото."
         }
+        if (fileBytes.isEmpty()) return@withContext false to "В файле нет данных"
 
         val bearerToken = if (token.startsWith("Bearer ", ignoreCase = true)) token else "Bearer $token"
         val cleanToken = token.removePrefix("Bearer ").removePrefix("bearer ").trim()
@@ -4893,52 +4900,48 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
             if (resp.isSuccessful && resp.body() != null) {
                 val newAvatar = resp.body()!!
-                if (!newAvatar.isDefault && newAvatar.id > 0L) {
-                    val patchResp = runCatching {
-                        MeshNetworkClient.avatarApi.setDefaultAvatar(
-                            token = bearerToken,
-                            authToken = cleanToken,
-                            subsystem = "familymp",
-                            clientType = "diary-mobile",
-                            userUuid = activeGuid,
-                            avatarId = newAvatar.id,
-                            isDefault = true
-                        )
-                    }.getOrNull()
-                    if (patchResp != null && !patchResp.isSuccessful) {
-                        val err = extractAvatarApiError(patchResp.code(), patchResp.errorBodyString())
-                        return@withContext false to err
+                if (!request.current() || previous.avatarId != _studentProfile.value.avatarId) {
+                    return@withContext false to "Профиль или фото изменились"
+                }
+                if (newAvatar.id <= 0L || newAvatar.url.isNullOrBlank()) {
+                    return@withContext false to "Сервис не подтвердил загрузку фото"
+                }
+                if (!newAvatar.isDefault) {
+                    val patchResp = MeshNetworkClient.avatarApi.setDefaultAvatar(
+                        token = bearerToken,
+                        authToken = cleanToken,
+                        subsystem = "familymp",
+                        clientType = "diary-mobile",
+                        userUuid = activeGuid,
+                        avatarId = newAvatar.id,
+                        isDefault = true
+                    )
+                    if (!patchResp.isSuccessful) {
+                        return@withContext false to "Не удалось выбрать фото (HTTP ${patchResp.code()})"
                     }
                 }
-                val updated = _studentProfile.value.copy(
-                    avatarUrl = newAvatar.url,
-                    avatarId = newAvatar.id
-                )
-                _studentProfile.value = updated
-                sessionManager.cachedProfile = updated
-                true to null
+                applyAvatar(request, previous, newAvatar.url, newAvatar.id)
             } else {
-                val err = extractAvatarApiError(resp.code(), resp.errorBodyString())
-                false to err
+                false to "Не удалось загрузить фото (HTTP ${resp.code()})"
             }
-        } catch (e: Exception) {
-            false to (e.message ?: "Ошибка сети при загрузке аватара")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false to "Ошибка сети при загрузке фото"
         }
     }
 
     suspend fun deleteAvatar(): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
-        val activeGuid = _studentProfile.value.contingentGuid
-        val currentAvatarId = _studentProfile.value.avatarId
+        if (RegionRegistry.currentRegion.isGosuslugiProvider) {
+            return@withContext false to "Смена фото для этого сервиса недоступна"
+        }
+        val request = profileRequest()
+        val previous = _studentProfile.value
+        val activeGuid = previous.contingentGuid
+        val currentAvatarId = previous.avatarId
         val token = sessionManager.authToken
-
-        if (token.isNullOrBlank() || activeGuid.isBlank() || currentAvatarId == 0L) {
-            val updated = _studentProfile.value.copy(
-                avatarUrl = null,
-                avatarId = 0L
-            )
-            _studentProfile.value = updated
-            sessionManager.cachedProfile = updated
-            return@withContext true to null
+        if (token.isNullOrBlank() || activeGuid.isBlank() || currentAvatarId <= 0L) {
+            return@withContext false to "Не удалось подтвердить профиль или фото. Обновите данные."
         }
 
         val bearerToken = if (token.startsWith("Bearer ", ignoreCase = true)) token else "Bearer $token"
@@ -4954,19 +4957,14 @@ class MeshRepository(val sessionManager: SessionManager) {
                 avatarId = currentAvatarId
             )
             if (resp.isSuccessful) {
-                val updated = _studentProfile.value.copy(
-                    avatarUrl = null,
-                    avatarId = 0L
-                )
-                _studentProfile.value = updated
-                sessionManager.cachedProfile = updated
-                true to null
+                applyAvatar(request, previous, null, 0L)
             } else {
-                val err = extractAvatarApiError(resp.code(), resp.errorBodyString())
-                false to err
+                false to "Не удалось удалить фото (HTTP ${resp.code()})"
             }
-        } catch (e: Exception) {
-            false to (e.message ?: "Ошибка сети при удалении аватара")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false to "Ошибка сети при удалении фото"
         }
     }
 
@@ -6081,7 +6079,6 @@ class MeshRepository(val sessionManager: SessionManager) {
             ).distinct().ifEmpty { listOf(profileId.toString()) }
 
             var lastCode = 0
-            var lastBody = ""
             for (pid in pidCandidates) {
                 val response = MeshNetworkClient.noRedirectHttpClient.get(url) {
                     header("Authorization", "Bearer $rawToken")
@@ -6095,7 +6092,6 @@ class MeshRepository(val sessionManager: SessionManager) {
                 lastCode = response.status.value
                 val location = response.headers["Location"]?.trim()
                 val rawBody = response.bodyAsText().trim()
-                lastBody = rawBody
                 val jsonUrl = if (rawBody.startsWith("{")) {
                     runCatching {
                         val obj = meshJson.parseToJsonElement(rawBody).jsonObject
@@ -6115,18 +6111,12 @@ class MeshRepository(val sessionManager: SessionManager) {
                     response.status.value == 403 ||
                     rawBody.contains("access_denied", ignoreCase = true)
                 if (!isAuthRetryable) {
-                    RegionDiagnosticsLog.log(
-                        "CDZ_LAUNCH",
-                        "HTTP ${response.status.value} for homework_entry_id=$homeworkEntryId (${rawBody.take(160)})"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.TASK_LAUNCH_FAILED, response.status.value)
                     return null
                 }
             }
 
-            ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                "CDZ_LAUNCH",
-                "HTTP $lastCode for homework_entry_id=$homeworkEntryId (${lastBody.take(160)})"
-            )
+            RegionDiagnosticsLog.log(DiagnosticEvent.TASK_LAUNCH_FAILED, lastCode)
             if (lastCode == 401) {
                 notifyUnauthorized()
             }
@@ -6173,8 +6163,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             studentOid = studentOid,
                             kidId = kidId,
                             mdmId = mdmId,
-                            externalLink = rawUrl,
-                            hasAgreement = true
+                            externalLink = rawUrl
                         )
                     )
                 }
@@ -6355,6 +6344,7 @@ class MeshRepository(val sessionManager: SessionManager) {
     }
 
     private suspend fun fetchGosuslugiRemoteDataInternal() = withContext(Dispatchers.IO) {
+        val profileVersion = profileGeneration.value
         try {
             _epguSyncError.value = null
             if ((sessionManager.epguSessionId?.trim()?.length ?: 0) < 8 || sessionManager.epguAccessToken.isNullOrBlank()) {
@@ -6369,32 +6359,24 @@ class MeshRepository(val sessionManager: SessionManager) {
             var detectedRole = sessionManager.epguRole?.takeIf { it == "STUDENT" || it == "PARENT" } ?: "STUDENT"
             var studentsResp = executeGosuslugiWithRefresh { gosuslugiApi.getStudents(detectedRole) }
             if (!studentsResp.isSuccessful || studentsResp.body().isNullOrEmpty()) {
-                ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                    "EPGU_SYNC",
-                    "getStudents($detectedRole) -> code=${studentsResp.code()}, count=${studentsResp.body()?.size ?: -1}"
-                )
+                RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_STUDENTS, studentsResp.code())
                 val altRole = if (detectedRole == "STUDENT") "PARENT" else "STUDENT"
                 val altResp = executeGosuslugiWithRefresh { gosuslugiApi.getStudents(altRole) }
                 if (altResp.isSuccessful && !altResp.body().isNullOrEmpty()) {
                     detectedRole = altRole
                     studentsResp = altResp
                 } else {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "EPGU_SYNC",
-                        "getStudents($altRole) -> code=${altResp.code()}, count=${altResp.body()?.size ?: -1}"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_STUDENTS, altResp.code())
                 }
             }
             if (!studentsResp.isSuccessful) {
-                ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                    "EPGU_SYNC",
-                    "getStudents failed: HTTP ${studentsResp.code()}"
-                )
+                RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_STUDENTS_FAILED, studentsResp.code())
                 _epguSyncError.value = "Ошибка ЕПГУ v2/auth/student: HTTP ${studentsResp.code()}"
                 if (studentsResp.code() == 401) notifyUnauthorized()
                 return@withContext
             }
 
+            if (profileVersion != profileGeneration.value) return@withContext
             sessionManager.epguRole = detectedRole
             val students = studentsResp.body().orEmpty()
             val epguChildren = students.mapNotNull { s ->
@@ -6430,25 +6412,14 @@ class MeshRepository(val sessionManager: SessionManager) {
             sessionManager.studentId = studentId.toLongOrNull() ?: 0L
 
             if (activeStudent.permissionMark == false) {
-                runCatching {
-                    executeGosuslugiWithRefresh {
-                        gosuslugiApi.agreeParticipation(
-                            ru.mesh.expressive.data.remote.EpguAgreeParticipationRequest(
-                                studentId = studentId,
-                                prnMark = true
-                            )
-                        )
-                    }
-                }
+                _epguSyncError.value = "Согласие на участие не подтверждено. Проверьте выбор на Госуслугах."
+                return@withContext
             }
 
             val schoolRegionActive = activeStudent.regionActive == true
             val collegeRegionActive = activeStudent.collegeRegionActive == true
             if (!schoolRegionActive && !collegeRegionActive) {
-                ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                    "EPGU_SYNC",
-                    "Region flag inactive for student=$studentId: region=${activeStudent.region}, regionActive=${activeStudent.regionActive}, collegeRegionActive=${activeStudent.collegeRegionActive}; continuing anyway"
-                )
+                RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_INACTIVE)
             }
 
             var isCollege = !schoolRegionActive && collegeRegionActive
@@ -6542,17 +6513,11 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     }
                     if (mdmId.isNullOrBlank()) {
-                        ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                            "EPGU_SYNC",
-                            "welcome fallback college failed for candidates=$collegeCandidates, trying datamart anyway"
-                        )
+                        RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_WELCOME_FAILED)
                     }
                 } else if (mdmId.isNullOrBlank() && lastWelcomeHttpCode != 200) {
                     if (lastWelcomeHttpCode == 404) welcomeNotFound = true
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "EPGU_SYNC",
-                        "welcome returned HTTP $lastWelcomeHttpCode for candidates=$schoolCandidates, trying datamart anyway"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_WELCOME_FAILED, lastWelcomeHttpCode)
                 }
             }
 
@@ -6629,20 +6594,14 @@ class MeshRepository(val sessionManager: SessionManager) {
             for (chunk in coreRequests.chunked(25)) {
                 val dmResp = fetchDatamartChunkWithPolling(chunk)
                 if (!dmResp.isSuccessful) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "EPGU_SYNC",
-                        "fetchDatamart core failed: HTTP ${dmResp.code()}"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_DATA_FAILED, dmResp.code())
                     if (dmResp.code() == 401) {
                         notifyUnauthorized()
                         return@withContext
                     }
                     lastCoreError = "Ошибка витрины данных ЕПГУ: HTTP ${dmResp.code()}"
                 } else if (dmResp.code() == 202) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "EPGU_SYNC",
-                        "fetchDatamart core polling timed out on HTTP 202 for chunk(${chunk.size})"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_DATA_TIMEOUT, 202)
                     lastCoreError = "Витрина данных ЕПГУ не ответила вовремя (202)"
                 } else {
                     dmList.addAll(dmResp.body().orEmpty())
@@ -6660,15 +6619,9 @@ class MeshRepository(val sessionManager: SessionManager) {
             for (chunk in optionalRequests.chunked(25)) {
                 val dmResp = fetchDatamartChunkWithPolling(chunk)
                 if (!dmResp.isSuccessful) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "EPGU_SYNC",
-                        "fetchDatamart optional failed: HTTP ${dmResp.code()}"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_OPTIONAL_FAILED, dmResp.code())
                 } else if (dmResp.code() == 202) {
-                    ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                        "EPGU_SYNC",
-                        "fetchDatamart optional polling timed out on HTTP 202 for chunk(${chunk.size})"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_OPTIONAL_TIMEOUT, 202)
                 } else {
                     dmList.addAll(dmResp.body().orEmpty())
                 }
@@ -6685,10 +6638,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             val validDmResponses = dmList.filter { !it.dataStatus.equals("error", ignoreCase = true) }
             if (validDmResponses.isEmpty()) {
-                ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                    "EPGU_SYNC",
-                    "All ${dmList.size} datamart responses returned error status (region=$regionCode, welcomeNotFound=$welcomeNotFound)"
-                )
+                RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_DATA_FAILED)
                 _epguSyncError.value = if (welcomeNotFound) {
                     "Ученик не найден в витрине Госуслуг (регион $regionCode). Проверьте привязку дневника на gosuslugi.ru"
                 } else {
@@ -6698,7 +6648,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
 
             val hasClasses = validDmResponses.any { it.objType == classesObjType }
-            val hasLessons = validDmResponses.any { it.objType == lessonsObjType }
+            val hasLessons = coversLessonWeeks(dmList, lessonsObjType, studentId, weekIntervalIds)
             val hasMarks = validDmResponses.any { it.objType == marksObjType }
             val hasHomeworks = validDmResponses.any { it.objType == hwObjType }
 
@@ -6744,20 +6694,12 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
             } else emptyList()
 
-            val sampleMark = marks.firstOrNull()
-            val dmMarksInfo = dmList.filter { it.objType == marksObjType }
-                .joinToString(",") { "${it.intervalId}:${it.dataStatus}:${it.data?.size ?: 0}" }
-            ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                "EPGU_MARKS",
-                "raw=${marks.size}, pMarks=${periodMarks.size}, sum=${summaries.size}, mapped=${summaries.sumOf { it.marks.size }}, dm=[$dmMarksInfo]" +
-                    if (sampleMark != null) {
-                        ", sample(subj=${sampleMark.subjectName}, date=${sampleMark.markDate}, pid=${sampleMark.periodId}, lid=${sampleMark.lessonId}, v1=${sampleMark.markValue1}, tests=${sampleMark.studentsTest?.size ?: 0}, sidOk=${sampleMark.studentId.isNullOrBlank() || sampleMark.studentId.equals(studentId, ignoreCase = true)})"
-                    } else ""
-            )
+            RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_MARKS_MAPPED)
 
             val validAvgs = summaries.map { it.averageMark }.filter { it > 0.0 }
             val overallGpa = if (validAvgs.isNotEmpty()) validAvgs.average() else _studentProfile.value.gpa
 
+            if (profileVersion != profileGeneration.value) return@withContext
             if (hasClasses || _studentProfile.value.id.isBlank()) {
                 val profileObj = GosuslugiMapper.mapStudentProfile(
                     student = activeStudent,
@@ -6770,28 +6712,16 @@ class MeshRepository(val sessionManager: SessionManager) {
                 sessionManager.cachedProfile = profileObj
             }
 
-            if (hasLessons || lessons.isNotEmpty()) {
+            if (hasLessons) {
                 val mappedLessons = GosuslugiMapper.mapLessons(lessons, marks, homeworks)
-                val weekMap = mappedLessons.groupBy { it.date }.toMutableMap()
-                var cursor = rangeStart
-                while (cursor <= rangeEnd) {
-                    val dStr = cursor.toString()
-                    if (!weekMap.containsKey(dStr)) {
-                        weekMap[dStr] = emptyList()
-                    }
-                    cursor = cursor.plus(1, DateTimeUnit.DAY)
+                val byDate = mappedLessons.groupBy { it.date }
+                val snapshot = scheduleSnapshot(byDate, rangeStart.toString(), rangeEnd.toString())
+                if (snapshot != null && profileVersion == profileGeneration.value) {
+                    mergeScheduleWeekAndCache(snapshot, todayStr, tomorrowStr)
+                    val attendanceSummary = GosuslugiMapper.mapAttendance(lessons)
+                    _attendance.value = attendanceSummary
+                    sessionManager.cachedAttendance = attendanceSummary
                 }
-                _weekSchedule.value = weekMap
-                sessionManager.cachedWeekSchedule = weekMap
-
-                _scheduleToday.value = weekMap[todayStr].orEmpty()
-                _scheduleTomorrow.value = weekMap[tomorrowStr].orEmpty()
-                sessionManager.cachedScheduleToday = _scheduleToday.value
-                sessionManager.cachedScheduleTomorrow = _scheduleTomorrow.value
-
-                val attendanceSummary = GosuslugiMapper.mapAttendance(lessons)
-                _attendance.value = attendanceSummary
-                sessionManager.cachedAttendance = attendanceSummary
             }
 
             if (hasHomeworks || homeworks.isNotEmpty()) {
@@ -6847,10 +6777,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (t: Throwable) {
-            ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                "EPGU_SYNC",
-                "Throwable: ${t::class.simpleName}: ${t.message}"
-            )
+            RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_SYNC_FAILED)
             val isNetError = shouldMarkOffline(t)
             _epguSyncError.value = if (isNetError) {
                 "Нет связи с gosuslugi.ru. При включённом VPN добавьте приложение в исключения"
@@ -6972,6 +6899,7 @@ class MeshRepository(val sessionManager: SessionManager) {
     }
 
     suspend fun loadScheduleForDateRange(beginDate: String, endDate: String): Boolean = withContext(Dispatchers.IO) {
+        val version = profileGeneration.value
         if (ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.isGosuslugiProvider) {
             return@withContext loadGosuslugiScheduleForDateRange(beginDate, endDate)
         }
@@ -6990,12 +6918,14 @@ class MeshRepository(val sessionManager: SessionManager) {
                 endDate = endDate
             )
             if (evResp.isSuccessful && evResp.body()?.response != null) {
-                val eventsList = evResp.body()!!.response.orEmpty()
+                val calendar = evResp.body()!!
+                val eventsList = calendar.response.orEmpty()
                 val eventMap = mutableMapOf<String, MutableList<LessonScheduleItem>>()
 
                 eventsList.sortedBy { it.startAt }.forEach { ev ->
                     val startIso = ev.startAt ?: ""
-                    val dateKey = if (startIso.length >= 10) startIso.substring(0, 10) else beginDate
+                    val dateKey = startIso.take(10)
+                    if (dateKey !in beginDate..endDate || runCatching { LocalDate.parse(dateKey) }.isFailure) return@forEach
                     val startTime = if (startIso.length >= 16) startIso.substring(11, 16) else ""
                     val finishIso = ev.finishAt ?: ""
                     val endTime = if (finishIso.length >= 16) finishIso.substring(11, 16) else ""
@@ -7063,29 +6993,27 @@ class MeshRepository(val sessionManager: SessionManager) {
                     currentDayLessons.add(lessonItem)
                 }
 
-                val updated = _weekSchedule.value.toMutableMap()
-                try {
-                    var walkDate = LocalDate.parse(beginDate)
-                    val endLocalDate = LocalDate.parse(endDate)
-                    while (walkDate <= endLocalDate) {
-                        val dStr = walkDate.toString()
-                        if (!eventMap.containsKey(dStr) && !updated.containsKey(dStr)) {
-                            updated[dStr] = emptyList()
-                        }
-                        walkDate = walkDate.plus(1, DateTimeUnit.DAY)
-                    }
-                } catch (_: Exception) {}
-
-                updated.putAll(eventMap)
-                _weekSchedule.value = updated
-                sessionManager.cachedWeekSchedule = updated
-                return@withContext true
+                if (version != profileGeneration.value) return@withContext false
+                val complete = calendar.isCompleteCalendar(beginDate, endDate)
+                val snapshot = if (complete) {
+                    scheduleSnapshot(eventMap, beginDate, endDate) ?: return@withContext false
+                } else {
+                    eventMap.filterKeys { it !in _weekSchedule.value }
+                }
+                val today = KmpDateHelpers.today()
+                mergeScheduleWeekAndCache(
+                    snapshot, today.toString(), today.plus(1, DateTimeUnit.DAY).toString(), trimHistory = false
+                )
+                return@withContext complete
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
         false
     }
 
     private suspend fun loadGosuslugiScheduleForDateRange(beginDate: String, endDate: String): Boolean = withContext(Dispatchers.IO) {
+        val version = profileGeneration.value
         try {
             val studentId = sessionManager.epguStudentId?.takeIf { it.isNotBlank() }
                 ?: _studentProfile.value.id.takeIf { it.isNotBlank() }
@@ -7129,7 +7057,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     dmList.addAll(dmResp.body().orEmpty())
                 }
             }
-            if (dmList.isEmpty()) return@withContext false
+            if (!coversLessonWeeks(dmList, lessonsObjType, studentId, intervalIds)) return@withContext false
             val lessons = if (isCollege) {
                 GosuslugiMapper.convertCollegeLessons(
                     GosuslugiMapper.extractItems<EpguCollegeLessonDto>(dmList, lessonsObjType)
@@ -7155,28 +7083,34 @@ class MeshRepository(val sessionManager: SessionManager) {
             val mapped = GosuslugiMapper.mapLessons(lessons, marks, homeworks)
             val eventMap = mapped.groupBy { it.date }
 
-            val updated = _weekSchedule.value.toMutableMap()
-            var cursor = startLocal
-            while (cursor <= endLocal) {
-                val dStr = cursor.toString()
-                if (!eventMap.containsKey(dStr) && !updated.containsKey(dStr)) {
-                    updated[dStr] = emptyList()
-                }
-                cursor = cursor.plus(1, DateTimeUnit.DAY)
-            }
-            updated.putAll(eventMap)
-            _weekSchedule.value = updated
-            sessionManager.cachedWeekSchedule = updated
+            val snapshot = scheduleSnapshot(eventMap, beginDate, endDate) ?: return@withContext false
+            if (version != profileGeneration.value) return@withContext false
+            val today = KmpDateHelpers.today()
+            mergeScheduleWeekAndCache(
+                snapshot, today.toString(), today.plus(1, DateTimeUnit.DAY).toString(), trimHistory = false
+            )
             return@withContext true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             false
         }
     }
 
     suspend fun selectChild(childId: String) {
-        if (childId.isBlank()) return
+        if (childId.isBlank() || _childrenList.value.none { it.id == childId }) return
+        val version = sessionManager.sessionVersion
+        val switched = profileRefresh.change {
+            var changed = false
+            sessionManager.withCurrentSession(version) { changed = switchToKnownChild(childId) } && changed
+        }
+        if (switched) fetchRemoteData(forceRefresh = true)
+    }
+
+    private fun switchToKnownChild(childId: String): Boolean {
         val currentChildren = _childrenList.value
-        val selected = currentChildren.firstOrNull { it.id == childId }
+        val selected = currentChildren.firstOrNull { it.id == childId } ?: return false
+        RegionDiagnosticsLog.clear()
         sessionManager.selectedChildId = childId
         if (RegionRegistry.currentRegion.isGosuslugiProvider) {
             sessionManager.epguStudentId = childId
@@ -7193,31 +7127,25 @@ class MeshRepository(val sessionManager: SessionManager) {
         sessionManager.clearCache()
         sessionManager.cachedChildrenList = savedChildren
         sessionManager.isParentAccount = savedParentFlag
-        if (selected != null) {
-            _studentProfile.value = _studentProfile.value.copy(
-                id = selected.id,
-                firstName = selected.firstName,
-                lastName = selected.lastName,
-                middleName = selected.middleName,
-                className = selected.className,
-                schoolName = selected.schoolName
-            )
-        }
-        _weekSchedule.value = emptyMap()
-        _homeworkList.value = emptyList()
-        _subjectSummaries.value = emptyList()
-        fetchRemoteData()
+        clearToEmpty()
+        sessionManager.classUid = ""
+        sessionManager.classUnitId = 0L
+        _studentProfile.value = StudentProfile(
+            id = selected.id,
+            firstName = selected.firstName,
+            lastName = selected.lastName,
+            middleName = selected.middleName,
+            className = selected.className,
+            schoolName = selected.schoolName
+        )
+        return true
     }
 
     fun logout() {
-        _childrenList.value = emptyList()
-        _isParentAccount.value = false
+        profileRefresh.invalidate()
+        RegionDiagnosticsLog.clear()
         sessionManager.logout()
-        _corePeriods.value = emptyList()
-        _epguRegions.value = emptyList()
-        _epguSyncError.value = null
-        _workbookState.value = WorkbookUiState()
-        _cachedLessonRanksMap.clear()
+        clearAccountData()
         loadDemoData()
     }
 
@@ -7270,8 +7198,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                         isPlanned = true
                     )
                 }
-                val cnt = if (missed.isNotEmpty()) missed.size else 1
+                val cnt = missed.size
                 val cntFormatted = when {
+                    cnt == 0 -> "Количество уроков неизвестно"
                     cnt % 10 == 1 && cnt % 100 != 11 -> "$cnt урок"
                     cnt % 10 in 2..4 && (cnt % 100 < 10 || cnt % 100 >= 20) -> "$cnt урока"
                     else -> "$cnt уроков"
@@ -7347,35 +7276,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
         }
 
-        // Real attendance stats (up to today)
-        var totalMissed = 0
-        var excused = 0
-        var unexcused = 0
-        var illness = 0
-        attDays.filter { it.date <= todayStr }.forEach { day ->
-            if (day.lessons.isNotEmpty()) {
-                day.lessons.forEach { l ->
-                    totalMissed++
-                    val isEx = isAttendanceExcused(l.reasonId ?: day.reasonId, l.healthStatus, l.notified ?: day.notified)
-                    if (isEx) excused++ else unexcused++
-                    if (l.healthStatus != null || l.reasonId == 1 || l.reasonId == 5) illness++
-                }
-            } else if (day.reasonId != null || day.notified == true) {
-                totalMissed += 6
-                val isEx = isAttendanceExcused(day.reasonId, null, day.notified)
-                if (isEx) excused += 6 else unexcused += 6
-                if (day.reasonId == 1 || day.reasonId == 5) illness += 6
-            }
-        }
-
-        val updated = AttendanceSummary(
-            totalLessons = totalMissed,
-            attendedLessons = if (totalMissed > 0) 100 else 0,
-            excusedAbsences = excused,
-            unexcusedAbsences = unexcused,
-            percentage = 100.0,
-            totalAbsenceLessons = totalMissed,
-            illnessAbsences = illness,
+        val updated = ru.mesh.expressive.util.confirmedAbsences(attDays, todayLocal).copy(
             plannedAbsencesCount = sortedPlanned.size,
             plannedAbsences = sortedPlanned,
             days = timelineDays,
@@ -7477,14 +7378,8 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
     }
 
-    private fun isAttendanceExcused(reasonId: Int?, healthStatus: String?, notified: Boolean?): Boolean {
-        if (healthStatus != null) return true
-        if (notified == true) return true
-        return when (reasonId) {
-            1, 2, 3, 5, 6, 7, 9, 10, 11, 12 -> true
-            else -> false
-        }
-    }
+    private fun isAttendanceExcused(reasonId: Int?, healthStatus: String?, notified: Boolean?) =
+        ru.mesh.expressive.util.excusedAbsence(reasonId, healthStatus, notified)
 
     private fun formatShortAbsenceDate(isoDate: String): String {
         return KmpDateHelpers.formatDayMonthShortRu(isoDate)
@@ -7600,7 +7495,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     setBody(createJson)
                 }
                 val createBody = createResp.bodyAsText()
-                RegionDiagnosticsLog.log("MeshWorkPhoto", "POST student_work HTTP ${createResp.status.value}: $createBody")
+                RegionDiagnosticsLog.log(DiagnosticEvent.WORK_PHOTO, createResp.status.value)
                 if (createResp.status.isSuccess()) {
                     val parsedCreate = meshJson.parseToJsonElement(createBody).jsonObject
                     workId = parsedCreate["id"]?.asPrimOrNull()?.longOrNull
@@ -7711,6 +7606,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         profileId: Long,
         contingentGuid: String
     ) = kotlinx.coroutines.coroutineScope {
+        val request = profileRequest()
         val activeGuid = contingentGuid.trim()
         val mandatorySubjects = setOf(
             "русский язык",
@@ -7729,7 +7625,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     profileId = profileId,
                     personGuid = activeGuid
                 )
-                RegionDiagnosticsLog.log("MeshExams", "govexams/list code=${govResp.code()} guid=$activeGuid size=${govResp.body()?.data?.size}")
+                RegionDiagnosticsLog.log(DiagnosticEvent.EXAMS, govResp.code())
                 if (govResp.isSuccessful && govResp.body() != null) {
                     val list = govResp.body()!!.data.orEmpty().map { dto ->
                         val subjLower = dto.name.trim().lowercase()
@@ -7757,21 +7653,23 @@ class MeshRepository(val sessionManager: SessionManager) {
                             isMandatory = mandatorySubjects.any { subjLower.contains(it) }
                         )
                     }.sortedByDescending { it.date }
-                    _govExams.value = list
-                    sessionManager.cachedGovExams = list
+                    request.commit {
+                        _govExams.value = list
+                        sessionManager.cachedGovExams = list
+                    }
                 }
             } catch (e: Exception) {
-                RegionDiagnosticsLog.log("MeshExams", "govexams/list error" + ": " + (e).message)
+                RegionDiagnosticsLog.log(DiagnosticEvent.EXAMS_FAILED)
             }
         } else null
 
         val prepJob = launch {
             try {
                 var egeOgeResp = MeshNetworkClient.uchebnikExamsApi.getEgeOgeList(token = bearerToken)
-                RegionDiagnosticsLog.log("MeshExams", "uchebnik egeoge code=${egeOgeResp.code()}")
+                RegionDiagnosticsLog.log(DiagnosticEvent.EXAMS, egeOgeResp.code())
                 if (!egeOgeResp.isSuccessful) {
                     egeOgeResp = MeshNetworkClient.examsApi.getEgeOgeList(token = bearerToken)
-                    RegionDiagnosticsLog.log("MeshExams", "school egeoge code=${egeOgeResp.code()}")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EXAMS, egeOgeResp.code())
                 }
                 if (egeOgeResp.isSuccessful && egeOgeResp.body() != null) {
                     val root = egeOgeResp.body()!!
@@ -7792,14 +7690,16 @@ class MeshRepository(val sessionManager: SessionManager) {
                             } else ex
                         }
                     }
-                    RegionDiagnosticsLog.log("MeshExams", "egeoge parsed count=${flattened.size}")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EXAMS_READY)
                     if (flattened.isNotEmpty()) {
-                        _egeOgeExams.value = flattened
-                        sessionManager.cachedEgeOgeExams = flattened
+                        request.commit {
+                            _egeOgeExams.value = flattened
+                            sessionManager.cachedEgeOgeExams = flattened
+                        }
                     }
                 }
             } catch (e: Exception) {
-                RegionDiagnosticsLog.log("MeshExams", "egeoge error" + ": " + (e).message)
+                RegionDiagnosticsLog.log(DiagnosticEvent.EXAMS_FAILED)
             }
         }
 
@@ -7856,6 +7756,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         profileId: Long,
         contingentGuid: String
     ) = kotlinx.coroutines.coroutineScope {
+        val request = profileRequest()
         if (RegionRegistry.currentRegion.isCollege) {
             return@coroutineScope
         }
@@ -7893,7 +7794,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     profileId = profileId,
                     personGuid = activeGuid
                 )
-                RegionDiagnosticsLog.log("MeshPortfolio", "diagRating code=${resp.code()} years=${resp.body()?.data?.size}")
+                RegionDiagnosticsLog.log(DiagnosticEvent.PORTFOLIO, resp.code())
                 resp.body()?.data.orEmpty()
             } catch (_: Exception) { emptyList() }
         }
@@ -7997,8 +7898,10 @@ class MeshRepository(val sessionManager: SessionManager) {
 
         if (achievements.isNotEmpty()) {
             val sorted = achievements.sortedByDescending { it.date }
-            _portfolioAchievements.value = sorted
-            sessionManager.cachedPortfolioAchievements = sorted
+            request.commit {
+                _portfolioAchievements.value = sorted
+                sessionManager.cachedPortfolioAchievements = sorted
+            }
         }
 
         val diags = diagYears.flatMap { y ->
@@ -8029,8 +7932,10 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         }.filter { it.subject.isNotBlank() && (it.id > 0L || it.percent > 0.0 || it.resultMark > 0) }
         if (diags.isNotEmpty()) {
-            _portfolioDiagnostics.value = diags
-            sessionManager.cachedPortfolioDiagnostics = diags
+            request.commit {
+                _portfolioDiagnostics.value = diags
+                sessionManager.cachedPortfolioDiagnostics = diags
+            }
         }
     }
 
@@ -8065,15 +7970,18 @@ class MeshRepository(val sessionManager: SessionManager) {
 
     suspend fun fetchCollegeStudentCard(forceRefresh: Boolean = true): StudentCardDTO? = withContext(Dispatchers.IO) {
         if (!RegionRegistry.currentRegion.isCollege) return@withContext null
-        val token = sessionManager.authToken ?: return@withContext null
+        val request = profileRequest()
+        val token = sessionManager.authToken?.takeIf { it.isNotBlank() } ?: return@withContext null
         val bearer = if (token.startsWith("Bearer ")) token else "Bearer $token"
         val profileId = sessionManager.profileId.toLongOrNull() ?: 0L
         val studentId = sessionManager.studentId.takeIf { it > 0L } ?: return@withContext null
         if (!forceRefresh && _collegeStudentCard.value != null) {
             return@withContext _collegeStudentCard.value
         }
-        _isCollegeStudentCardLoading.value = true
-        _collegeStudentCardError.value = null
+        if (!request.commit {
+                _isCollegeStudentCardLoading.value = true
+                _collegeStudentCardError.value = null
+            }) return@withContext null
         try {
             val resp = MeshNetworkClient.familyMobileApi.getStudentCard(
                 token = bearer,
@@ -8081,36 +7989,38 @@ class MeshRepository(val sessionManager: SessionManager) {
                 subsystem = RegionRegistry.currentRegion.mesSubsystem,
                 studentId = studentId
             )
-            when {
-                resp.isSuccessful && resp.body() != null -> {
-                    val card = resp.body()!!
-                    _collegeStudentCardNotFound.value = false
-                    _collegeStudentCard.value = card
-                    sessionManager.cachedCollegeStudentCard = card
-                    card
-                }
-                resp.code() == 404 -> {
-                    _collegeStudentCardNotFound.value = true
-                    _collegeStudentCard.value = null
-                    sessionManager.cachedCollegeStudentCard = null
-                    null
-                }
-                else -> {
-                    _collegeStudentCardError.value = "Ошибка загрузки билета (HTTP ${resp.code()})"
-                    _collegeStudentCard.value
+            val accepted = request.commit {
+                when {
+                    resp.isSuccessful && resp.body() != null -> {
+                        val card = resp.body()!!
+                        _collegeStudentCardNotFound.value = false
+                        _collegeStudentCard.value = card
+                        sessionManager.cachedCollegeStudentCard = card
+                    }
+                    resp.code() == 404 -> {
+                        _collegeStudentCardNotFound.value = true
+                        _collegeStudentCard.value = null
+                        sessionManager.cachedCollegeStudentCard = null
+                        _collegeStudentCardQr.value = null
+                        sessionManager.cachedCollegeStudentCardQr = null
+                    }
+                    else -> _collegeStudentCardError.value = "Ошибка загрузки билета (HTTP ${resp.code()})"
                 }
             }
-        } catch (e: Exception) {
-            _collegeStudentCardError.value = e.message ?: "Сетевая ошибка"
-            _collegeStudentCard.value
+            if (accepted && request.current()) _collegeStudentCard.value else null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (request.commit { _collegeStudentCardError.value = "Сетевая ошибка" }) _collegeStudentCard.value else null
         } finally {
-            _isCollegeStudentCardLoading.value = false
+            request.commit { _isCollegeStudentCardLoading.value = false }
         }
     }
 
     suspend fun createCollegeStudentCardQr(): StudentCardQrDTO? = withContext(Dispatchers.IO) {
         if (!RegionRegistry.currentRegion.isCollege) return@withContext null
-        val token = sessionManager.authToken ?: return@withContext null
+        val request = profileRequest()
+        val token = sessionManager.authToken?.takeIf { it.isNotBlank() } ?: return@withContext null
         val bearer = if (token.startsWith("Bearer ")) token else "Bearer $token"
         val profileId = sessionManager.profileId.toLongOrNull() ?: 0L
         val studentId = sessionManager.studentId.takeIf { it > 0L } ?: return@withContext null
@@ -8123,12 +8033,12 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
             if (resp.isSuccessful && resp.body() != null) {
                 val qr = resp.body()!!
-                _collegeStudentCardQr.value = qr
-                sessionManager.cachedCollegeStudentCardQr = qr
-                qr
+                if (request.publishQr(qr) { _collegeStudentCardQr.value = it }) qr else null
             } else {
                 null
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
@@ -8142,7 +8052,8 @@ class MeshRepository(val sessionManager: SessionManager) {
         forceRefresh: Boolean = true
     ): AttestationResponseDTO? = withContext(Dispatchers.IO) {
         if (!RegionRegistry.currentRegion.isCollege) return@withContext null
-        val token = sessionManager.authToken ?: return@withContext null
+        val request = profileRequest()
+        val token = sessionManager.authToken?.takeIf { it.isNotBlank() } ?: return@withContext null
         val bearer = if (token.startsWith("Bearer ")) token else "Bearer $token"
         val profileId = sessionManager.profileId.toLongOrNull() ?: 0L
         val studentId = sessionManager.studentId.takeIf { it > 0L } ?: return@withContext null
@@ -8150,8 +8061,10 @@ class MeshRepository(val sessionManager: SessionManager) {
         if (!forceRefresh && existing != null) {
             return@withContext existing
         }
-        _isCollegeAttestationLoading.value = true
-        _collegeAttestationError.value = null
+        if (!request.commit {
+                _isCollegeAttestationLoading.value = true
+                _collegeAttestationError.value = null
+            }) return@withContext null
         try {
             val resp = MeshNetworkClient.familyMobileApi.getAttestation(
                 token = bearer,
@@ -8164,21 +8077,24 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
             if (resp.isSuccessful && resp.body() != null) {
                 val body = resp.body()!!
-                val updated = _collegeAttestations.value.toMutableMap().apply {
-                    put(cacheKey, body)
+                val accepted = request.commit {
+                    val updated = _collegeAttestations.value + (cacheKey to body)
+                    _collegeAttestations.value = updated
+                    sessionManager.cachedCollegeAttestations = updated
                 }
-                _collegeAttestations.value = updated
-                sessionManager.cachedCollegeAttestations = updated
-                body
+                if (accepted) body else null
             } else {
-                _collegeAttestationError.value = "Ошибка загрузки зачетной книжки (HTTP ${resp.code()})"
-                existing
+                val accepted = request.commit {
+                    _collegeAttestationError.value = "Ошибка загрузки зачётной книжки (HTTP ${resp.code()})"
+                }
+                if (accepted) existing else null
             }
-        } catch (e: Exception) {
-            _collegeAttestationError.value = e.message ?: "Сетевая ошибка"
-            existing
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (request.commit { _collegeAttestationError.value = "Сетевая ошибка" }) existing else null
         } finally {
-            _isCollegeAttestationLoading.value = false
+            request.commit { _isCollegeAttestationLoading.value = false }
         }
     }
 

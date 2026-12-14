@@ -121,10 +121,11 @@ class GosuslugiAuthManager(
     )
 
     suspend fun buildAuthUrl(attemptGeneration: Long? = null): Result<String> = withContext(Dispatchers.IO) {
+        val version = sessionManager.sessionVersion
         try {
             val deviceId = withContext(Dispatchers.Main) {
                 sessionManager.epguDeviceId?.takeIf { it.isNotBlank() }
-                    ?: Uuid.random().toString().also { sessionManager.epguDeviceId = it }
+                    ?: Uuid.random().toString().also { value -> check(sessionManager.withCurrentSession(version) { sessionManager.epguDeviceId = value }) }
             }
 
             val entToken = buildEntToken(deviceId)
@@ -177,11 +178,13 @@ class GosuslugiAuthManager(
                 if (attemptGeneration != null && sessionManager.oauthAttemptGeneration != attemptGeneration) {
                     throw CancellationException("OAuth attempt superseded")
                 }
-                sessionManager.epguEntToken = entToken
-                sessionManager.epguClientSecret = signData.secret
-                sessionManager.epguTimeMarker = signData.time
-                sessionManager.oauthCodeVerifier = codeVerifier
-                sessionManager.oauthState = signData.stateMarker
+                if (!sessionManager.withCurrentSession(version) {
+                    sessionManager.epguEntToken = entToken
+                    sessionManager.epguClientSecret = signData.secret
+                    sessionManager.epguTimeMarker = signData.time
+                    sessionManager.oauthCodeVerifier = codeVerifier
+                    sessionManager.oauthState = signData.stateMarker
+                }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
             }
             Result.success(authUriString)
         } catch (e: CancellationException) {
@@ -201,6 +204,7 @@ class GosuslugiAuthManager(
         uriString: String,
         attemptGeneration: Long? = null
     ): Result<String> = withContext(Dispatchers.IO) {
+        val version = sessionManager.sessionVersion
         try {
             val uri = ParsedUrl.parse(uriString)
             val state = uri.getQueryParameter("state")?.takeIf { it.isNotBlank() }
@@ -213,9 +217,9 @@ class GosuslugiAuthManager(
                     null
                 } else {
                     val deviceId = sessionManager.epguDeviceId?.takeIf { it.isNotBlank() }
-                        ?: Uuid.random().toString().also { sessionManager.epguDeviceId = it }
+                        ?: Uuid.random().toString().also { value -> check(sessionManager.withCurrentSession(version) { sessionManager.epguDeviceId = value }) }
                     val entToken = sessionManager.epguEntToken?.takeIf { it.isNotBlank() }
-                        ?: buildEntToken(deviceId).also { sessionManager.epguEntToken = it }
+                        ?: buildEntToken(deviceId).also { value -> check(sessionManager.withCurrentSession(version) { sessionManager.epguEntToken = value }) }
                     RedirectAttempt(
                         state = savedState,
                         codeVerifier = sessionManager.oauthCodeVerifier,
@@ -317,7 +321,7 @@ class GosuslugiAuthManager(
 
             val sessionResp = meshJson.decodeFromString<EpguSessionResponse>(saveJson)
             val sessionId = sessionResp.sessionId
-                ?: return@withContext Result.failure(IllegalStateException("Сервер не вернул sessionId: $saveJson"))
+                ?: return@withContext Result.failure(IllegalStateException("Сервер не подтвердил создание сессии"))
             val effectiveAccessToken = sessionResp.accessToken?.takeIf { it.isNotBlank() }
                 ?: esiaTokens.accessToken
 
@@ -325,12 +329,14 @@ class GosuslugiAuthManager(
                 if (attemptGeneration != null && sessionManager.oauthAttemptGeneration != attemptGeneration) {
                     throw CancellationException("OAuth attempt superseded")
                 }
-                sessionManager.epguUserId = oid
-                sessionManager.epguSessionId = sessionId
-                sessionManager.epguAccessToken = effectiveAccessToken
-                sessionManager.epguRefreshToken = esiaTokens.refreshToken
-                sessionManager.epguRefreshState = attempt.state
-                sessionManager.authToken = effectiveAccessToken
+                if (!sessionManager.withCurrentSession(version) {
+                    sessionManager.epguUserId = oid
+                    sessionManager.epguSessionId = sessionId
+                    sessionManager.epguAccessToken = effectiveAccessToken
+                    sessionManager.epguRefreshToken = esiaTokens.refreshToken
+                    sessionManager.epguRefreshState = attempt.state
+                    sessionManager.authToken = effectiveAccessToken
+                }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
             }
 
             Result.success(effectiveAccessToken)
@@ -342,20 +348,21 @@ class GosuslugiAuthManager(
     }
 
     suspend fun refreshSession(forceEsiaRefresh: Boolean = false): Result<String> = withContext(Dispatchers.IO) {
+        val version = sessionManager.sessionVersion
         try {
             val accessToken = sessionManager.epguAccessToken?.takeIf { it.isNotBlank() }
                 ?: return@withContext Result.failure(IllegalStateException("Отсутствует epguAccessToken для обновления сессии"))
             val userId = sessionManager.epguUserId?.takeIf { it.isNotBlank() }
-                ?: extractOidFromJwt(accessToken)?.also { sessionManager.epguUserId = it }
+                ?: extractOidFromJwt(accessToken)?.also { value -> check(sessionManager.withCurrentSession(version) { sessionManager.epguUserId = value }) }
                 ?: return@withContext Result.failure(IllegalStateException("Отсутствует epguUserId для обновления сессии"))
             val deviceId = sessionManager.epguDeviceId?.takeIf { it.isNotBlank() }
-                ?: Uuid.random().toString().also { sessionManager.epguDeviceId = it }
+                ?: Uuid.random().toString().also { value -> check(sessionManager.withCurrentSession(version) { sessionManager.epguDeviceId = value }) }
             val entToken = sessionManager.epguEntToken?.takeIf { it.isNotBlank() }
-                ?: buildEntToken(deviceId).also { sessionManager.epguEntToken = it }
+                ?: buildEntToken(deviceId).also { value -> check(sessionManager.withCurrentSession(version) { sessionManager.epguEntToken = value }) }
 
             val refreshToken = sessionManager.epguRefreshToken?.takeIf { it.isNotBlank() }
             if (forceEsiaRefresh && refreshToken != null) {
-                val refreshed = refreshEsiaAndCreateSession(userId, refreshToken, deviceId, entToken)
+                val refreshed = refreshEsiaAndCreateSession(userId, refreshToken, deviceId, entToken, version)
                 if (refreshed != null) {
                     return@withContext Result.success(refreshed)
                 }
@@ -382,16 +389,18 @@ class GosuslugiAuthManager(
                     ?: return@withContext Result.failure(IllegalStateException("Сервер не вернул новый sessionId"))
                 val newAccessToken = parsed.accessToken?.takeIf { it.isNotBlank() } ?: accessToken
 
-                sessionManager.epguSessionId = newSessionId
-                sessionManager.epguAccessToken = newAccessToken
-                sessionManager.authToken = newAccessToken
+                if (!sessionManager.withCurrentSession(version) {
+                    sessionManager.epguSessionId = newSessionId
+                    sessionManager.epguAccessToken = newAccessToken
+                    sessionManager.authToken = newAccessToken
+                }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
 
                 return@withContext Result.success(newAccessToken)
             }
 
             val errCode = response.status.value
             if ((errCode == 401 || errCode == 403 || errCode == 400) && refreshToken != null) {
-                val refreshed = refreshEsiaAndCreateSession(userId, refreshToken, deviceId, entToken)
+                val refreshed = refreshEsiaAndCreateSession(userId, refreshToken, deviceId, entToken, version)
                 if (refreshed != null) {
                     return@withContext Result.success(refreshed)
                 }
@@ -409,7 +418,8 @@ class GosuslugiAuthManager(
         userId: String,
         refreshToken: String,
         deviceId: String,
-        entToken: String
+        entToken: String,
+        version: Long
     ): String? {
         return try {
             val clientSecret = sessionManager.epguClientSecret ?: return null
@@ -454,13 +464,15 @@ class GosuslugiAuthManager(
             val parsed = meshJson.decodeFromString<EpguSessionResponse>(saveResp.bodyAsText())
             val newSessionId = parsed.sessionId ?: return null
             val newAccess = parsed.accessToken?.takeIf { it.isNotBlank() } ?: esiaTokens.accessToken
-            sessionManager.epguSessionId = newSessionId
-            sessionManager.epguAccessToken = newAccess
-            if (!esiaTokens.refreshToken.isNullOrBlank()) {
-                sessionManager.epguRefreshToken = esiaTokens.refreshToken
-            }
-            sessionManager.epguRefreshState = state
-            sessionManager.authToken = newAccess
+            if (!sessionManager.withCurrentSession(version) {
+                sessionManager.epguSessionId = newSessionId
+                sessionManager.epguAccessToken = newAccess
+                if (!esiaTokens.refreshToken.isNullOrBlank()) {
+                    sessionManager.epguRefreshToken = esiaTokens.refreshToken
+                }
+                sessionManager.epguRefreshState = state
+                sessionManager.authToken = newAccess
+            }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
             newAccess
         } catch (_: Exception) {
             null

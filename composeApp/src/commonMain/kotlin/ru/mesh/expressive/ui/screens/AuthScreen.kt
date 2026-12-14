@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.screens
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import ru.mesh.expressive.ui.components.PlatformModalBottomSheet
 import ru.mesh.expressive.ui.components.ExpressiveIconButton
 
@@ -39,14 +40,15 @@ import androidx.compose.ui.text.style.TextAlign
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import io.ktor.http.Url
-import kotlinx.coroutines.launch
+import ru.mesh.expressive.data.remote.SystemLoginStage
 import ru.mesh.expressive.ui.components.M3CircularWavyLoader
 import ru.mesh.expressive.ui.platform.PlatformAuthWebView
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
+import ru.mesh.expressive.ui.viewmodel.RegionChoice
 
 enum class AuthScreenState {
-    WELCOME_LANDING, WEBVIEW_LOGIN, OAUTH_WAITING, MANUAL_TOKEN, QR_LOGIN
+    WELCOME_LANDING, WEBVIEW_LOGIN, OAUTH_WAITING, QR_LOGIN
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -56,7 +58,6 @@ fun AuthScreen(
     onAuthSuccess: () -> Unit
 ) {
     var screenState by rememberSaveable { mutableStateOf(AuthScreenState.WELCOME_LANDING) }
-    var manualToken by remember { mutableStateOf("") }
     var showHowItWorksDialog by remember { mutableStateOf(false) }
 
     val isOAuthLoading by viewModel.isOAuthLoading.collectAsState()
@@ -66,7 +67,8 @@ fun AuthScreen(
     val pendingAuthQrLogin by viewModel.pendingAuthQrLogin.collectAsState()
     var lastUseEsia by rememberSaveable { mutableStateOf(true) }
     var showRegionPicker by remember { mutableStateOf(false) }
-    val coroutineScope = rememberCoroutineScope()
+    var signOutFirst by remember { mutableStateOf(false) }
+    val systemStage by viewModel.systemLoginStage.collectAsState()
 
     DisposableEffect(Unit) {
         onDispose {
@@ -92,7 +94,6 @@ fun AuthScreen(
                             text = when (screenState) {
                                 AuthScreenState.WEBVIEW_LOGIN,
                                 AuthScreenState.OAUTH_WAITING -> if (selectedRegion.usesMosRuOAuth) "Вход через mos.ru" else "Вход: ${selectedRegion.shortName}"
-                                AuthScreenState.MANUAL_TOKEN -> "Импорт токена"
                                 AuthScreenState.QR_LOGIN -> "Вход по QR-ссылке"
                                 else -> "Вход в МЭШ"
                             },
@@ -150,7 +151,7 @@ fun AuthScreen(
                             onSelectRegionClick = { showRegionPicker = true },
                             onLoginPrimaryClick = {
                                 lastUseEsia = true
-                                if (selectedRegion.isGosuslugiProvider) {
+                                if (selectedRegion.isGosuslugiProvider && !IosOriginPolicy.enforced) {
                                     screenState = AuthScreenState.WEBVIEW_LOGIN
                                     viewModel.prepareAuthWebViewUrl(useEsia = true)
                                 } else {
@@ -188,7 +189,16 @@ fun AuthScreen(
                     }
 
                     AuthScreenState.OAUTH_WAITING -> {
-                        OAuthWaitingView(
+                        if (IosOriginPolicy.enforced) {
+                            SystemLoginView(
+                                stage = systemStage,
+                                onRetry = { viewModel.startOAuthLogin(useEsia = lastUseEsia) },
+                                onCancel = {
+                                    viewModel.resetOAuthState()
+                                    screenState = AuthScreenState.WELCOME_LANDING
+                                }
+                            )
+                        } else OAuthWaitingView(
                             isLoading = isOAuthLoading,
                             error = oAuthError,
                             showInAppWebViewOption = selectedRegion.usesMosRuOAuth || selectedRegion.isGosuslugiProvider,
@@ -205,68 +215,6 @@ fun AuthScreen(
                         )
                     }
 
-                    AuthScreenState.MANUAL_TOKEN -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            // Manual Input Section
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = ExpressiveCardShape,
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                                )
-                            ) {
-                                Column(modifier = Modifier.padding(16.dp)) {
-                                    Text(
-                                        text = "Ручной ввод токена",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "Вставьте JWT токен (Bearer eyJ...) или auth_token вручную.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-
-                                    Spacer(modifier = Modifier.height(12.dp))
-
-                                    OutlinedTextField(
-                                        value = manualToken,
-                                        onValueChange = { manualToken = it },
-                                        label = { Text("Токен МЭШ (Bearer / JWT)") },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        minLines = 2,
-                                        maxLines = 4
-                                    )
-
-                                    Spacer(modifier = Modifier.height(12.dp))
-
-                                    Button(
-                                        onClick = {
-                                            if (manualToken.isNotBlank()) {
-                                                coroutineScope.launch {
-                                                    viewModel.saveAuthToken(manualToken.trim())
-                                                    onAuthSuccess()
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = PillShape,
-                                        enabled = manualToken.isNotBlank()
-                                    ) {
-                                        Text("Авторизоваться")
-                                    }
-                                }
-                            }
-                        }
-                    }
                     AuthScreenState.QR_LOGIN -> {
                         Column(
                             modifier = Modifier
@@ -317,23 +265,29 @@ fun AuthScreen(
                 ) {
                     HowItWorksInfoItem(
                         number = "1",
-                        title = "Официальный OAuth 2.0 PKCE",
-                        description = "Вход происходит через системный браузер (Chrome Custom Tabs). Ваши пароли вводятся только на защищенной странице mos.ru."
+                        title = if (IosOriginPolicy.enforced) "Вход через системное окно" else "Официальный OAuth 2.0 PKCE",
+                        description = if (IosOriginPolicy.enforced) {
+                            "Код и решение о доверии устройству вводите только на странице выбранной службы."
+                        } else "Вход происходит через системный браузер (Chrome Custom Tabs). Ваши пароли вводятся только на защищенной странице mos.ru."
                     )
                     HowItWorksInfoItem(
                         number = "2",
                         title = "Поддержка автозаполнения и биометрии",
-                        description = "В браузере работают все ваши сохраненные пароли Google Chrome, ключи доступа (Passkeys) и двухфакторная аутентификация."
+                        description = if (IosOriginPolicy.enforced) {
+                            "Доступные способы входа зависят от службы и настроек iOS."
+                        } else "В браузере работают все ваши сохраненные пароли Google Chrome, ключи доступа (Passkeys) и двухфакторная аутентификация."
                     )
                     HowItWorksInfoItem(
                         number = "3",
-                        title = "Мгновенный автоматический возврат",
-                        description = "После подтверждения входа браузер автоматически передает код приложению и возвращает вас в дневник."
+                        title = "Возврат в дневник",
+                        description = "После подтверждения дождитесь возврата в приложение. Если вы закрыли окно или время истекло, нажмите «Повторить»."
                     )
                     HowItWorksInfoItem(
                         number = "4",
-                        title = "0 трекеров и открытость",
-                        description = "Ключ сессии сохраняется строго локально на вашем устройстве. Никаких серверов-посредников, рекламы или слежки."
+                        title = "Данные для входа",
+                        description = if (IosOriginPolicy.enforced) {
+                            "Данные сессии сохраняются в Связке ключей iOS. Не отправляйте никому пароль, коды или ссылки возврата."
+                        } else "Не отправляйте никому пароль, коды или ссылки возврата."
                     )
                 }
             },
@@ -350,20 +304,90 @@ fun AuthScreen(
         )
     }
 
+    if (signOutFirst) {
+        AlertDialog(
+            onDismissRequest = { signOutFirst = false },
+            title = { Text("Сначала выйдите из аккаунта") },
+            text = {
+                Text(
+                    "Чтобы сменить регион, завершите текущий сеанс и выберите регион на экране входа." +
+                        if (IosOriginPolicy.enforced) " При выходе с iPhone удалятся и сохранённые ключи ИИ." else ""
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    signOutFirst = false
+                    viewModel.logout()
+                    showRegionPicker = !viewModel.sessionManager.storageError.value
+                }) { Text("Выйти") }
+            },
+            dismissButton = { TextButton(onClick = { signOutFirst = false }) { Text("Отмена") } }
+        )
+    }
+
     if (showRegionPicker) {
         RegionPickerModalSheet(
             selectedRegion = selectedRegion,
             initialCustomUrl = viewModel.sessionManager.customRegionUrl ?: "",
             onSelectPreset = { rgn ->
-                viewModel.selectRegion(rgn)
+                signOutFirst = viewModel.selectRegion(rgn) == RegionChoice.SIGN_OUT_FIRST
                 showRegionPicker = false
             },
             onSelectCustom = { customUrl ->
-                viewModel.selectRegion(ru.mesh.expressive.data.remote.RegionRegistry.REGION_CUSTOM, customUrl)
+                signOutFirst = viewModel.selectRegion(
+                    ru.mesh.expressive.data.remote.RegionRegistry.REGION_CUSTOM, customUrl
+                ) == RegionChoice.SIGN_OUT_FIRST
                 showRegionPicker = false
             },
             onDismiss = { showRegionPicker = false }
         )
+    }
+}
+
+@Composable
+private fun SystemLoginView(
+    stage: SystemLoginStage,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Card(
+            shape = ExpressiveCardShape,
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                val normal = stage.busy || stage == SystemLoginStage.CANCELLED
+                Icon(
+                    imageVector = if (normal) Icons.Rounded.Shield else Icons.Rounded.Info,
+                    contentDescription = null,
+                    tint = if (normal) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(40.dp)
+                )
+                Text(stage.title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+                Text(
+                    stage.detail, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center
+                )
+                if (!stage.busy) {
+                    Button(onClick = onRetry, shape = PillShape, modifier = Modifier.fillMaxWidth()) {
+                        Text("Повторить")
+                    }
+                }
+                if (stage != SystemLoginStage.FINISHED) {
+                    TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (stage.busy) "Отменить вход" else "Вернуться к выбору региона")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -535,13 +559,7 @@ private fun WelcomeLandingView(
     onQrLoginClick: () -> Unit,
     onContinueDemoClick: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
+    WelcomeColumn {
         // Top: expressive tonal region selector
         val regionInteraction = remember { MutableInteractionSource() }
         val isRegionPressed by regionInteraction.collectIsPressedAsState()
@@ -596,10 +614,13 @@ private fun WelcomeLandingView(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        maxLines = 1
+                        maxLines = 3,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
                     Text(
-                        text = selectedRegion.apiHost,
+                        text = if (IosOriginPolicy.enforced && !IosOriginPolicy.isPreset(selectedRegion)) {
+                            "Свой сервер на iOS не поддерживается"
+                        } else selectedRegion.apiHost,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.72f)
                     )
@@ -620,7 +641,13 @@ private fun WelcomeLandingView(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Box(
+            val season = LocalSeason.current
+            if (season != null && season.winter) {
+                WinterScene(
+                    Modifier.padding(top = 8.dp).widthIn(max = 480.dp).fillMaxWidth().height(88.dp),
+                    moving = season.animateWelcome(LocalSeasonReduceMotion.current)
+                )
+            } else Box(
                 modifier = Modifier
                     .size(88.dp)
                     .clip(M3Cookie7Shape(7))
@@ -648,24 +675,27 @@ private fun WelcomeLandingView(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Material 3 Expressive клиент без трекеров и телеметрии",
+                text = if (IosOriginPolicy.enforced) "Неофициальный клиент • вход в системном окне iOS"
+                    else "Material 3 Expressive клиент без трекеров и телеметрии",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
+            SeasonPicker(welcome = true)
         }
 
-        // Bottom: primary action buttons without scroll
+        val needsRegion = IosOriginPolicy.enforced && !IosOriginPolicy.isPreset(selectedRegion)
+        // Bottom: primary actions remain reachable even at large text sizes
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Button(
-                onClick = onLoginPrimaryClick,
+                onClick = if (needsRegion) onSelectRegionClick else onLoginPrimaryClick,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(54.dp),
+                    .heightIn(min = 54.dp),
                 shape = PillShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -675,36 +705,59 @@ private fun WelcomeLandingView(
                 Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (selectedRegion.usesMosRuOAuth) "Войти через mos.ru" else "Войти через Госуслуги (ЕСИА)",
+                    text = when {
+                        needsRegion -> "Выбрать регион из списка"
+                        selectedRegion.usesMosRuOAuth -> "Войти через mos.ru"
+                        IosOriginPolicy.enforced -> "Войти через Госуслуги"
+                        else -> "Войти через Госуслуги (ЕСИА)"
+                    },
+                    textAlign = TextAlign.Center,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
             }
 
-            if (!selectedRegion.usesMosRuOAuth && !selectedRegion.isGosuslugiProvider) {
+            if (!needsRegion && !selectedRegion.usesMosRuOAuth && !selectedRegion.isGosuslugiProvider) {
                 OutlinedButton(
                     onClick = onLoginKauthClick,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp),
+                        .heightIn(min = 50.dp),
                     shape = PillShape
                 ) {
                     Icon(Icons.Rounded.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "Логин региона (${selectedRegion.shortName})",
+                        textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.Medium
                     )
                 }
             }
 
+            if (IosOriginPolicy.enforced && !needsRegion) {
+                val origin = IosOriginPolicy.loginHost(selectedRegion)
+                Text(
+                    text = "В iOS откроется $origin. Пароль и код вводите только на странице службы входа." +
+                        when {
+                            selectedRegion.isCollege -> " Прямой QR-вход временно недоступен."
+                            selectedRegion.supportsMoscowExclusiveFeatures ->
+                                " Для колледжа выберите его в списке регионов до входа. Прямой QR-вход временно недоступен."
+                            else -> ""
+                        },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             if (selectedRegion.supportsQrLogin) {
                 TextButton(
                     onClick = onQrLoginClick,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(40.dp),
+                        .heightIn(min = 40.dp),
                     shape = PillShape,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                 ) {
@@ -827,9 +880,10 @@ private fun RegionPickerContent(
     onSelectCustom: (String) -> Unit,
     initialSearchQuery: String = ""
 ) {
+    val allowCustom = !IosOriginPolicy.enforced
     var searchQuery by remember { mutableStateOf(initialSearchQuery) }
     var showCustomInput by remember {
-        mutableStateOf(selectedRegion.rgn == ru.mesh.expressive.data.remote.RegionRegistry.REGION_CUSTOM)
+        mutableStateOf(allowCustom && selectedRegion.rgn == ru.mesh.expressive.data.remote.RegionRegistry.REGION_CUSTOM)
     }
     var customUrlText by remember { mutableStateOf(initialCustomUrl) }
 
@@ -837,7 +891,7 @@ private fun RegionPickerContent(
         ru.mesh.expressive.data.remote.RegionRegistry.searchRegions(searchQuery)
     }
     val detectedCustomUrl = remember(searchQuery) {
-        ru.mesh.expressive.data.remote.RegionRegistry.detectDomainFromQuery(searchQuery)
+        if (allowCustom) ru.mesh.expressive.data.remote.RegionRegistry.detectDomainFromQuery(searchQuery) else null
     }
     val detectedHost = remember(detectedCustomUrl) {
         detectedCustomUrl?.let { raw ->
@@ -1024,7 +1078,8 @@ private fun RegionPickerContent(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Введите домен сервера ФГИС (например myschool.yanao.ru) в поиск выше или укажите его вручную ниже.",
+                                text = if (!allowCustom) "На iOS доступны только проверенные серверы. Найдите регион по названию или коду."
+                                    else "Введите домен сервера ФГИС (например myschool.yanao.ru) в поиск выше или укажите его вручную ниже.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1033,7 +1088,7 @@ private fun RegionPickerContent(
                 }
             }
 
-            item(key = "custom_domain_toggle") {
+            if (allowCustom) item(key = "custom_domain_toggle") {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1068,7 +1123,7 @@ private fun RegionPickerContent(
                 }
             }
 
-            if (showCustomInput) {
+            if (allowCustom && showCustomInput) {
                 item(key = "custom_domain_input") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(

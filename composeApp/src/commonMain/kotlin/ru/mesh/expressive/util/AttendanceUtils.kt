@@ -1,5 +1,11 @@
 package ru.mesh.expressive.util
 
+import kotlinx.datetime.LocalDate
+import ru.mesh.expressive.data.model.AttendanceSummary
+import ru.mesh.expressive.data.remote.AttendanceDayItemDTO
+import kotlinx.datetime.daysUntil
+import ru.mesh.expressive.data.model.EmiasRecord
+import ru.mesh.expressive.data.remote.EmiasMedicalRecommendationDTO
 import ru.mesh.expressive.data.model.LessonScheduleItem
 import ru.mesh.expressive.data.model.SchoolVisitRecord
 import ru.mesh.expressive.data.remote.AttendanceLessonItemDTO
@@ -80,4 +86,62 @@ internal fun matchMissedLessonForScheduleItem(
 
         dayLessons.count { it.matchesSubject(missed) } == 1
     }
+}
+
+/** Only group dates actually returned. No diagnosis, clinic, certificate status or inferred gaps. */
+internal fun emiasEvents(
+    items: List<EmiasMedicalRecommendationDTO>,
+    from: String,
+    through: String
+): List<EmiasRecord> = items
+    .filter { it.type == "SICK" || it.type == "EXEMPT" }
+    .groupBy { it.type }
+    .flatMap { (type, records) ->
+        val dates = records.mapNotNull { row ->
+            runCatching { LocalDate.parse(row.date) }.getOrNull()
+        }.filter { it.toString() in from..through }.distinct().sorted()
+        val ranges = mutableListOf<EmiasRecord>()
+        var previous: LocalDate? = null
+        for (date in dates) {
+            if (previous?.daysUntil(date) == 1) {
+                ranges[ranges.lastIndex] = ranges.last().copy(endDate = date.toString())
+            } else {
+                ranges.add(EmiasRecord(
+                    id = "emias_${type}_$date",
+                    recommendationType = type,
+                    startDate = date.toString(),
+                    endDate = date.toString()
+                ))
+            }
+            previous = date
+        }
+        ranges
+    }.sortedByDescending { it.startDate }
+
+internal fun excusedAbsence(reasonId: Int?, healthStatus: String?, notified: Boolean?): Boolean =
+    !healthStatus.isNullOrBlank() || notified == true || reasonId in setOf(1, 2, 3, 5, 6, 7, 9, 10, 11, 12)
+
+internal fun confirmedAbsences(days: List<AttendanceDayItemDTO>, today: LocalDate): AttendanceSummary {
+    var total = 0
+    var excused = 0
+    var sick = 0
+    val unknownDays = mutableSetOf<String>()
+    for (day in days) {
+        val date = runCatching { LocalDate.parse(day.date) }.getOrNull() ?: continue
+        if (date > today) continue
+        if (day.lessons.isEmpty() && (day.reasonId != null || day.notified == true)) unknownDays += day.date
+        for (lesson in day.lessons) {
+            total++
+            val reason = lesson.reasonId ?: day.reasonId
+            if (excusedAbsence(reason, lesson.healthStatus, lesson.notified ?: day.notified)) excused++
+            if (lesson.healthStatus in setOf("SICK", "SICK_WITH_INFECTION") || reason == 1 || reason == 5) sick++
+        }
+    }
+    return AttendanceSummary(
+        totalAbsenceLessons = total,
+        illnessAbsences = sick,
+        excusedAbsences = excused,
+        unexcusedAbsences = total - excused,
+        absenceDaysWithoutLessonCount = unknownDays.size
+    )
 }

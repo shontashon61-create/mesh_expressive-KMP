@@ -31,21 +31,6 @@ actual fun createPlatformHttpClient(followRedirects: Boolean): HttpClient {
     }
 }
 
-private val logLock = Any()
-
-actual fun appendDiagnosticsLog(line: String) {
-    System.err.println(line)
-    runCatching {
-        synchronized(logLock) {
-            val logFile = File(getPlatformCacheDir(), "mesh_debug.log")
-            if (logFile.exists() && logFile.length() > 1_048_576L) {
-                logFile.writeText("")
-            }
-            logFile.appendText(line + "\n")
-        }
-    }
-}
-
 actual fun getDeviceTypeForOAuth(): String = "android_phone"
 
 actual fun getDeviceModelName(): String =

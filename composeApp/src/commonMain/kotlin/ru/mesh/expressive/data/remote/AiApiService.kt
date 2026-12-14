@@ -22,14 +22,21 @@ import ru.mesh.expressive.data.ai.normalizeAiBaseUrl
  */
 class AiApiService(private val client: HttpClient) {
 
+    private fun checkedBase(raw: String): String {
+        val normalized = normalizeAiBaseUrl(raw).trimEnd('/')
+        require(normalized.isNotEmpty()) { "Проверьте HTTPS-адрес сервиса ИИ" }
+        return normalized
+    }
+
     suspend fun listModels(
         baseUrl: String,
         authorization: String?,
     ): ApiResponse<JsonElement> = executeAiJsonRequest(
-        url = "${normalizeAiBaseUrl(baseUrl).trimEnd('/')}/models",
+        url = "${checkedBase(baseUrl)}/models",
         authorization = authorization,
     ) { url ->
         client.get(url) {
+            bindAiOrigin(baseUrl.trim())
             if (!authorization.isNullOrBlank()) header("Authorization", authorization)
         }
     }
@@ -39,10 +46,11 @@ class AiApiService(private val client: HttpClient) {
         authorization: String?,
         request: AiChatRequest,
     ): ApiResponse<AiChatResponse> = executeAiJsonRequest(
-        url = "${normalizeAiBaseUrl(baseUrl).trimEnd('/')}/chat/completions",
+        url = "${checkedBase(baseUrl)}/chat/completions",
         authorization = authorization,
     ) { url ->
         client.post(url) {
+            bindAiOrigin(baseUrl.trim())
             if (!authorization.isNullOrBlank()) header("Authorization", authorization)
             contentType(ContentType.Application.Json)
             setBody(meshJson.encodeToString(request))
@@ -59,8 +67,9 @@ class AiApiService(private val client: HttpClient) {
         accept: String?,
         request: AiChatRequest,
     ): HttpStatement {
-        val url = "${normalizeAiBaseUrl(baseUrl).trimEnd('/')}/chat/completions"
+        val url = "${checkedBase(baseUrl)}/chat/completions"
         return client.preparePost(url) {
+            bindAiOrigin(baseUrl.trim())
             if (!authorization.isNullOrBlank()) header("Authorization", authorization)
             if (!accept.isNullOrBlank()) header("Accept", accept)
             contentType(ContentType.Application.Json)

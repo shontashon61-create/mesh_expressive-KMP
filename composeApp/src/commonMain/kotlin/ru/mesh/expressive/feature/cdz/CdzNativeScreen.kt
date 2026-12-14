@@ -35,7 +35,6 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.Assignment
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -70,10 +69,8 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,7 +78,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -90,19 +86,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.datetime.Clock
+import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
-import ru.mesh.expressive.data.repository.AiRepository
 import ru.mesh.expressive.data.repository.CdzSolveClient
 import ru.mesh.expressive.ui.components.AiCopyTasksIcon
 import ru.mesh.expressive.ui.components.ExpressiveIconButton
 import ru.mesh.expressive.ui.components.M3CircularWavyLoader
 import ru.mesh.expressive.ui.components.M3ConnectedButtonGroup
 import ru.mesh.expressive.ui.platform.PlatformBackHandler
-import ru.mesh.expressive.ui.platform.showPlatformToast
 import ru.mesh.expressive.ui.theme.ExpressiveCardShape
 import ru.mesh.expressive.ui.theme.ExpressiveHeroShape
 import ru.mesh.expressive.ui.theme.PillShape
@@ -122,124 +116,15 @@ fun CdzNativeScreen(
     onOpenExternalBrowser: (() -> Unit)? = null,
 ) {
     val snackbar = remember { SnackbarHostState() }
-    val clipboardManager = LocalClipboardManager.current
-    val coroutineScope = rememberCoroutineScope()
-    var confirmFinish by remember { mutableStateOf(false) }
+    val questionId = viewModel.currentTask?.id
+    var confirmFinish by remember(viewModel.attemptId, viewModel.phase) { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
     var confirmStart by remember { mutableStateOf(false) }
-    var timerDialogVisible by remember { mutableStateOf(false) }
-    var aiSheetVisible by remember { mutableStateOf(false) }
-    var aiPreparedAssets by remember(viewModel.attemptId) { mutableStateOf<CdzAiPreparedState?>(null) }
-    var aiPreparingImages by remember { mutableStateOf(false) }
-    var aiImageCount by remember(viewModel.attemptId, viewModel.tasks) { mutableIntStateOf(0) }
-    var aiPromptMode by remember { mutableStateOf(CdzPromptMode.SCRIPT) }
-    var aiScriptText by remember(viewModel.attemptId) { mutableStateOf("") }
-    var aiApplyingScript by remember { mutableStateOf(false) }
-    var aiReport by remember(viewModel.attemptId) { mutableStateOf<CdzAiBatchSaveReport?>(null) }
-    var aiExportFeedback by remember { mutableStateOf<String?>(null) }
-    var aiOnlyUnsolved by remember(viewModel.attemptId) { mutableStateOf(false) }
-    val unsolvedTasks = remember(viewModel.tasks, viewModel.saved, viewModel.draft) {
-        viewModel.tasks.filterNot { viewModel.isDone(it.id) }
-    }
-    val hasPartialProgress = unsolvedTasks.isNotEmpty() && unsolvedTasks.size < viewModel.tasks.size
-    val activeAiTasks = if (hasPartialProgress && aiOnlyUnsolved) unsolvedTasks else viewModel.tasks
-
-    fun refreshAiAssetsFor(targetTasks: List<CdzTask>) {
-        val extracted = collectCdzImages(targetTasks)
-        aiImageCount = extracted.imagesArray.size
-        aiPreparedAssets = null
-        if (aiImageCount > 0 && !aiPreparingImages) {
-            aiPreparingImages = true
-            coroutineScope.launch {
-                try {
-                    aiPreparedAssets = prepareNativeCdzAiAssets(
-                        pageUrl = pageUrl,
-                        tasks = targetTasks,
-                    )
-                } finally {
-                    aiPreparingImages = false
-                }
-            }
-        }
-    }
-    val aiEndpoint = remember { viewModel.aiEndpoints.activeReadyEndpoint() }
-    val aiRepository = remember { AiRepository() }
-    var aiSolving by remember { mutableStateOf(false) }
-    var aiStreaming by remember { mutableStateOf(false) }
-    var hasCachedAiResponse by remember(viewModel.attemptId) { mutableStateOf(false) }
+    var timerDialogVisible by remember(viewModel.attemptId, viewModel.phase) { mutableStateOf(false) }
+    var aiSheetVisible by remember(viewModel.attemptId, viewModel.phase, questionId) { mutableStateOf(false) }
 
     fun resultUrl(attemptId: Long) =
         "${CdzSolveClient.BASE}/exam/challenge/${viewModel.challengeCode}/attempt/$attemptId"
-
-    fun solveWithAi(force: Boolean = false) {
-        val endpoint = aiEndpoint ?: return
-        if (aiSolving || viewModel.busy || viewModel.tasks.isEmpty()) return
-        if (!force && hasCachedAiResponse && aiScriptText.isNotBlank()) {
-            aiSheetVisible = true
-            return
-        }
-        aiSolving = true
-        aiStreaming = true
-        aiSheetVisible = true
-        aiScriptText = ""
-        aiReport = null
-        aiExportFeedback = null
-        hasCachedAiResponse = false
-        coroutineScope.launch {
-            try {
-                val tasks = activeAiTasks
-                val extracted = collectCdzImages(tasks)
-                val prompt = buildCdzPromptText(
-                    title = title,
-                    tasks = tasks,
-                    mode = CdzPromptMode.SCRIPT,
-                    copiedImagesCount = 0,
-                    failedImageLinks = emptyList(),
-                    imageTagsByTask = extracted.imageTagsByTask,
-                )
-                val aiResult = aiRepository.completeStreaming(endpoint, prompt) { delta ->
-                    aiScriptText += delta
-                }
-                aiStreaming = false
-                if (aiResult.isFailure) {
-                    val failure = aiResult.exceptionOrNull()
-                    val text = "ИИ: ${failure?.message ?: "ошибка запроса"}"
-                    aiReport = CdzAiBatchSaveReport(
-                        savedCount = 0,
-                        totalAttempted = 0,
-                        warnings = emptyList(),
-                        fatalError = text,
-                    )
-                    snackbar.showSnackbar(text)
-                    return@launch
-                }
-                val answer = aiResult.getOrThrow()
-                aiScriptText = answer
-                hasCachedAiResponse = true
-                aiApplyingScript = true
-                val report = viewModel.applyAndSaveAiScriptAnswers(answer, tasks)
-                aiReport = report
-                val message = report.fatalError
-                    ?: "ИИ сохранил ${report.savedCount} из ${report.totalAttempted}"
-                snackbar.showSnackbar(message)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                val text = "ИИ: ${failure.message ?: "ошибка запроса"}"
-                aiReport = CdzAiBatchSaveReport(
-                    savedCount = 0,
-                    totalAttempted = 0,
-                    warnings = emptyList(),
-                    fatalError = text,
-                )
-                snackbar.showSnackbar(text)
-            } finally {
-                aiStreaming = false
-                aiApplyingScript = false
-                aiSolving = false
-            }
-        }
-    }
 
     LaunchedEffect(viewModel.message) {
         val text = viewModel.message ?: return@LaunchedEffect
@@ -269,20 +154,10 @@ fun CdzNativeScreen(
                 CdzHeader(
                     title = title,
                     showHistory = viewModel.phase != CdzPhase.Loading,
-                    showCopyAi = viewModel.phase == CdzPhase.Game && viewModel.tasks.isNotEmpty(),
-                    exportingAi = aiPreparingImages && !aiSheetVisible,
-                    showAiSolve = aiEndpoint != null &&
-                        viewModel.phase == CdzPhase.Game &&
-                        viewModel.tasks.isNotEmpty(),
-                    solvingAi = aiSolving,
-                    onAiSolve = { solveWithAi(force = false) },
+                    showAssistant = viewModel.phase == CdzPhase.Game && questionId != null,
                     hasWallpaper = hasWallpaper,
                     onClose = ::requestClose,
-                    onCopyForAi = {
-                        aiExportFeedback = null
-                        aiSheetVisible = true
-                        refreshAiAssetsFor(activeAiTasks)
-                    },
+                    onAssistant = { aiSheetVisible = true },
                     onHistory = viewModel::showHistory,
                     onRefresh = viewModel::openChallenge,
                     onOpenInBrowser = onOpenInBrowser,
@@ -487,126 +362,24 @@ fun CdzNativeScreen(
             )
         }
 
-        ProvideOpaqueCdzSurfaces {
-            CdzAiAssistantSheet(
-                visible = aiSheetVisible,
-                taskCount = viewModel.tasks.size,
-                unsolvedCount = unsolvedTasks.size,
-                onlyUnsolved = aiOnlyUnsolved,
-                onOnlyUnsolvedChange = { enabled ->
-                    aiOnlyUnsolved = enabled
-                    aiExportFeedback = null
-                    val nextTasks = if (hasPartialProgress && enabled) unsolvedTasks else viewModel.tasks
-                    refreshAiAssetsFor(nextTasks)
-                },
-                imageCount = aiImageCount,
-                preparedImagesCount = aiPreparedAssets?.preparedImages?.size ?: 0,
-                preparingImages = aiPreparingImages,
-                promptMode = aiPromptMode,
-                onPromptModeChange = { aiPromptMode = it },
-                exportFeedback = aiExportFeedback,
-                onExport = { mode, destination ->
-                    coroutineScope.launch {
-                        val status = performCdzAiExport(
-                            title = title,
-                            tasks = activeAiTasks,
-                            mode = mode,
-                            assets = aiPreparedAssets,
-                            destination = destination,
-                        )
-                        aiExportFeedback = status
-                        showPlatformToast(status)
-                    }
-                },
-                scriptText = aiScriptText,
-                onScriptTextChange = {
-                    aiScriptText = it
-                    if (aiReport != null) aiReport = null
-                },
-                onPasteScript = {
-                    val pasted = clipboardManager.getText()?.text.orEmpty()
-                    if (pasted.isBlank()) {
-                        showPlatformToast("В буфере обмена нет текста")
-                    } else {
-                        aiScriptText = pasted
-                        aiReport = null
-                    }
-                },
-                onClearScript = {
-                    aiScriptText = ""
-                    aiReport = null
-                    hasCachedAiResponse = false
-                },
-                applyingScript = aiApplyingScript,
-                streaming = aiStreaming,
-                delayedSendStatus = viewModel.delayedSendStatus,
-                autoSolveDurationMinutes = viewModel.autoSolveDurationMinutes,
-                onAutoSolveDurationChange = viewModel::setAutoSolveDuration,
-                onRegenerateAi = if (aiEndpoint != null) {
-                    { solveWithAi(force = true) }
-                } else {
-                    null
-                },
-                onApplyScript = {
-                    if (aiApplyingScript || aiStreaming || aiScriptText.isBlank()) {
-                        return@CdzAiAssistantSheet
-                    }
-                    aiApplyingScript = true
-                    aiReport = null
-                    coroutineScope.launch {
-                        try {
-                            val res = viewModel.applyAndSaveAiScriptAnswers(aiScriptText, activeAiTasks)
-                            aiReport = res
-                            if (res.fatalError == null && res.savedCount > 0) {
-                                showPlatformToast("Сохранено ответов: ${res.savedCount} из ${res.totalAttempted}")
-                            }
-                        } finally {
-                            aiApplyingScript = false
-                        }
-                    }
-                },
-                onApplyScriptDelayed = {
-                    if (aiApplyingScript || aiStreaming || aiScriptText.isBlank()) {
-                        return@CdzAiAssistantSheet
-                    }
-                    aiApplyingScript = true
-                    aiReport = null
-                    coroutineScope.launch {
-                        try {
-                            val delaySec = if (viewModel.autoSolveDurationMinutes > 0) {
-                                ((viewModel.autoSolveDurationMinutes * 60) / activeAiTasks.size.coerceAtLeast(1)).coerceAtLeast(3)
-                            } else {
-                                15
-                            }
-                            val res = viewModel.applyAndSaveAiScriptAnswers(
-                                rawScript = aiScriptText,
-                                targetTasks = activeAiTasks,
-                                delayPerTaskSec = delaySec,
-                            )
-                            aiReport = res
-                            if (res.fatalError == null && res.savedCount > 0) {
-                                showPlatformToast("Сохранено ответов: ${res.savedCount} из ${res.totalAttempted}")
-                            }
-                        } finally {
-                            aiApplyingScript = false
-                        }
-                    }
-                },
-                report = aiReport,
-                onDismiss = { aiSheetVisible = false },
-            )
+        if (aiSheetVisible && viewModel.phase == CdzPhase.Game) {
+            viewModel.currentTask?.let { task ->
+                ProvideOpaqueCdzSurfaces {
+                    CdzAiAssistantSheet(
+                        task = task,
+                        viewModel = viewModel,
+                        onDismiss = { aiSheetVisible = false },
+                    )
+                }
+            }
         }
 
         if (timerDialogVisible) {
             CdzAutoFinishTimerDialog(
                 isActive = viewModel.autoFinishActive,
                 remainingSec = viewModel.autoFinishRemainingSec,
-                onStartInterval = { h, m, s ->
-                    viewModel.startAutoFinishIn(h, m, s)
-                    timerDialogVisible = false
-                },
-                onStartAtTime = { h, m, s ->
-                    viewModel.startAutoFinishAtTime(h, m, s)
+                onStart = { target ->
+                    viewModel.startReminder(target)
                     timerDialogVisible = false
                 },
                 onCancelTimer = {
@@ -623,15 +396,11 @@ fun CdzNativeScreen(
 internal fun CdzHeader(
     title: String,
     showHistory: Boolean,
-    showCopyAi: Boolean,
-    exportingAi: Boolean = false,
-    showAiSolve: Boolean = false,
-    solvingAi: Boolean = false,
-    onAiSolve: () -> Unit = {},
+    showAssistant: Boolean,
     applyStatusBarPadding: Boolean = true,
     hasWallpaper: Boolean = false,
     onClose: () -> Unit,
-    onCopyForAi: () -> Unit,
+    onAssistant: () -> Unit,
     onHistory: () -> Unit,
     onRefresh: () -> Unit,
     onOpenInBrowser: (() -> Unit)? = null,
@@ -678,30 +447,12 @@ internal fun CdzHeader(
                     }
                 },
                 actions = {
-                    if (showAiSolve) {
+                    if (showAssistant) {
                         ExpressiveIconButton(
-                            tooltipText = "Решить через ИИ",
-                            enabled = !solvingAi,
-                            onClick = onAiSolve,
+                            tooltipText = "Проверить текст для ИИ",
+                            onClick = onAssistant,
                         ) {
-                            if (solvingAi) {
-                                M3CircularWavyLoader(size = 20.dp)
-                            } else {
-                                Icon(Icons.Rounded.Bolt, contentDescription = "Решить через ИИ")
-                            }
-                        }
-                    }
-                    if (showCopyAi) {
-                        ExpressiveIconButton(
-                            tooltipText = "Копировать задания для ИИ",
-                            enabled = !exportingAi,
-                            onClick = onCopyForAi,
-                        ) {
-                            if (exportingAi) {
-                                M3CircularWavyLoader(size = 20.dp)
-                            } else {
-                                AiCopyTasksIcon()
-                            }
+                            AiCopyTasksIcon()
                         }
                     }
                     if (showHistory) {
@@ -1186,6 +937,25 @@ private fun GamePanel(
             onTimerClick = onTimerClick,
             onFinish = onFinish,
         )
+        if (viewModel.reminderElapsed) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                shape = ExpressiveCardShape,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Время вышло. Таймер ничего не отправил. Проверьте ответы и нажмите «Сдать».",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    TextButton(onClick = viewModel::cancelAutoFinish) { Text("Скрыть") }
+                }
+            }
+        }
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -1390,7 +1160,7 @@ internal fun CdzGameTopStrip(
         ) {
             Icon(
                 imageVector = Icons.Rounded.Timer,
-                contentDescription = "Таймер завершения",
+                contentDescription = "Напоминание о сдаче",
                 modifier = Modifier.size(16.dp),
             )
             if (autoFinishActive) {
@@ -1441,26 +1211,37 @@ private fun formatCdzTimer(totalSec: Long): String {
 internal fun CdzAutoFinishTimerDialog(
     isActive: Boolean,
     remainingSec: Long,
-    onStartInterval: (Int, Int, Int) -> Unit,
-    onStartAtTime: (Int, Int, Int) -> Unit,
+    onStart: (Instant) -> Unit,
     onCancelTimer: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var mode by remember { mutableStateOf("INTERVAL") }
-    val nowLocal = remember {
-        Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+    val zone = remember { TimeZone.currentSystemDefault() }
+    val anchor = remember(mode) { Clock.System.now() }
+    val exact = mode == "EXACT_TIME"
+    val initial = remember(anchor) {
+        Instant.fromEpochMilliseconds(anchor.toEpochMilliseconds() + 300_000L).toLocalDateTime(zone)
     }
-    var hoursText by remember(mode) {
-        mutableStateOf(
-            if (mode == "INTERVAL") "0" else nowLocal.hour.toString()
-        )
+    fun two(i: Int) = i.toString().padStart(2, '0')
+    var hoursText by remember(mode) { mutableStateOf(if (exact) two(initial.hour) else "0") }
+    var minutesText by remember(mode) { mutableStateOf(if (exact) two(initial.minute) else "05") }
+    var secondsText by remember(mode) { mutableStateOf(if (exact) two(initial.second) else "00") }
+    var now by remember(mode) { mutableStateOf(anchor) }
+    LaunchedEffect(mode) {
+        while (true) {
+            delay(1_000L)
+            now = Clock.System.now()
+        }
     }
-    var minutesText by remember(mode) {
-        mutableStateOf(
-            if (mode == "INTERVAL") "5" else ((nowLocal.minute + 5) % 60).toString().padStart(2, '0')
-        )
-    }
-    var secondsText by remember(mode) { mutableStateOf("00") }
+    fun targetAt(instant: Instant): Instant? = cdzReminderTarget(
+        anchor = if (exact) anchor else instant,
+        zone = zone,
+        exact = exact,
+        hours = hoursText.toIntOrNull() ?: -1,
+        minutes = minutesText.toIntOrNull() ?: -1,
+        seconds = secondsText.toIntOrNull() ?: -1,
+    )
+    val target = targetAt(now)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1473,9 +1254,12 @@ internal fun CdzAutoFinishTimerDialog(
                 tint = MaterialTheme.colorScheme.primary,
             )
         },
-        title = { Text("Автозавершение ЦДЗ") },
+        title = { Text("Напомнить о сдаче") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 if (isActive) {
                     Text(
                         text = "Сейчас активен таймер: осталось ${formatCdzTimer(remainingSec)}",
@@ -1488,7 +1272,7 @@ internal fun CdzAutoFinishTimerDialog(
                     items = listOf("INTERVAL", "EXACT_TIME"),
                     selectedItem = mode,
                     onItemSelected = { mode = it },
-                    label = { if (it == "INTERVAL") "Через время" else "В точное время" },
+                    label = { if (it == "INTERVAL") "Через" else "Время" },
                     scrollable = false,
                 )
                 Row(
@@ -1521,11 +1305,20 @@ internal fun CdzAutoFinishTimerDialog(
                     )
                 }
                 Text(
-                    text = if (mode == "INTERVAL") {
-                        "Попытка завершится автоматически по истечении указанного интервала."
-                    } else {
-                        "Попытка завершится в указанное время суток (ЧЧ:ММ:СС)."
+                    text = when {
+                        target == null -> "Проверьте часы, минуты и секунды."
+                        target <= now -> "Время уже прошло. Выберите другое."
+                        else -> cdzLocalStamp(target, zone)
                     },
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (target == null || target <= now) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+                Text(
+                    text = "Таймер работает только в открытом задании. Для сдачи нажмите «Сдать» и подтвердите.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1533,19 +1326,11 @@ internal fun CdzAutoFinishTimerDialog(
         },
         confirmButton = {
             Button(
-                onClick = {
-                    val h = hoursText.toIntOrNull() ?: 0
-                    val m = minutesText.toIntOrNull() ?: 0
-                    val s = secondsText.toIntOrNull() ?: 0
-                    if (mode == "INTERVAL") {
-                        onStartInterval(h, m, s)
-                    } else {
-                        onStartAtTime(h, m, s)
-                    }
-                },
+                enabled = target != null && target > now,
+                onClick = { targetAt(Clock.System.now())?.let(onStart) },
                 shape = PillShape,
             ) {
-                Text("Запустить")
+                Text(if (isActive) "Заменить" else "Напомнить")
             }
         },
         dismissButton = {

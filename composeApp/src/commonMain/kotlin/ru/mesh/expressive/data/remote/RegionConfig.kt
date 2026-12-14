@@ -65,7 +65,8 @@ data class RegionConfig(
      * показывать: попытка всё равно закончится ошибкой.
      */
     val supportsQrLogin: Boolean
-        get() = supportsMoscowExclusiveFeatures
+        // iOS: confirmation and device trust belong in the provider's system login window.
+        get() = supportsMoscowExclusiveFeatures && !IosOriginPolicy.enforced
 
     val ejApiPrefix: String
         get() = if (isCollege) "api/profeducation" else "api/ej"
@@ -360,6 +361,17 @@ object RegionRegistry {
     }
 
     fun findById(rgn: Int, customUrl: String? = null): RegionConfig {
+        if (IosOriginPolicy.enforced) {
+            // Do not silently substitute Moscow for an old custom or unrecognised selection.
+            return PRESET_REGIONS.firstOrNull { it.rgn == rgn || rgn in it.alternateRgnCodes }
+                ?: RegionConfig(
+                    rgn = REGION_CUSTOM,
+                    name = "Выберите регион из списка",
+                    shortName = "Выберите регион",
+                    apiSchoolUrl = "https://unsupported.invalid",
+                    apiBaseUrl = "https://unsupported.invalid"
+                )
+        }
         if (rgn == REGION_CUSTOM) {
             val normalized = normalizeBaseUrl(customUrl)
             if (normalized != null) {

@@ -125,7 +125,6 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
         }
     }
 
-    val provideBrokenCameraJpeg = rememberBrokenCameraJpegProvider()
 
     if (selectedLesson != null) {
         val lesson = selectedLesson!!
@@ -812,31 +811,6 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                                 Icon(
                                     Icons.Rounded.CameraAlt,
                                     contentDescription = "Сделать фото",
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-
-                            ExpressiveIconButton(
-                                tooltipText = "Ломанный файл",
-                                onClick = {
-                                    val lessonId = lesson.id.replace("ev_", "").substringBefore("_").toLongOrNull()
-                                    val brokenUri = provideBrokenCameraJpeg()
-                                    if (lessonId != null && brokenUri != null) {
-                                        viewModel.uploadLessonWorkPhoto(lessonId, brokenUri)
-                                    }
-                                },
-                                enabled = !isUploadingWorkPhoto,
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.size(48.dp),
-                                border = BorderStroke(
-                                    1.dp,
-                                    MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
-                                ),
-                                contentColor = MaterialTheme.colorScheme.error
-                            ) {
-                                Icon(
-                                    Icons.Rounded.BrokenImage,
-                                    contentDescription = "Ломанный файл",
                                     modifier = Modifier.size(20.dp)
                                 )
                             }

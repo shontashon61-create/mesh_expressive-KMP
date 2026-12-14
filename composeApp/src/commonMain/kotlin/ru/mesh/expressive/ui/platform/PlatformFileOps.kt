@@ -3,6 +3,7 @@ package ru.mesh.expressive.ui.platform
 import ru.mesh.expressive.data.local.SessionManager
 
 sealed interface PlatformDownloadResult {
+    data object HandedOff : PlatformDownloadResult
     data class Success(val fileName: String, val localPath: String) : PlatformDownloadResult
     data class Error(val message: String) : PlatformDownloadResult
 }

@@ -13,15 +13,14 @@ final class OAuthPresenter: NSObject, IOSOAuthPresenter {
 
     private var session: ASWebAuthenticationSession?
     private var presentationContext: PresentationContext?
-    private var attemptId: String?
+    private var currentRequest: OAuthSessionRequest?
     private var pendingRequest: OAuthSessionRequest?
-    private var isCancellingSession = false
 
     func start(url: String, attemptId: String, completion: IOSOAuthCompletion) {
         DispatchQueue.main.async {
             let request = OAuthSessionRequest(url: url, attemptId: attemptId, completion: completion)
             if self.session != nil {
-                self.pendingRequest?.completion.complete(redirectUrl: nil, errorMessage: "Вход отменён")
+                self.pendingRequest?.completion.complete(redirectUrl: nil, errorMessage: "cancelled")
                 self.pendingRequest = request
                 self.cancelCurrentSession()
             } else {
@@ -35,9 +34,9 @@ final class OAuthPresenter: NSObject, IOSOAuthPresenter {
             if self.pendingRequest?.attemptId == attemptId {
                 let request = self.pendingRequest
                 self.pendingRequest = nil
-                request?.completion.complete(redirectUrl: nil, errorMessage: "Вход отменён")
+                request?.completion.complete(redirectUrl: nil, errorMessage: "cancelled")
             }
-            guard self.attemptId == attemptId else { return }
+            guard self.currentRequest?.attemptId == attemptId else { return }
             self.cancelCurrentSession()
         }
     }
@@ -75,12 +74,12 @@ final class OAuthPresenter: NSObject, IOSOAuthPresenter {
         let session = ASWebAuthenticationSession(url: loginURL, callbackURLScheme: callbackScheme) { [weak self] callback, error in
             let errorCode = (error as? ASWebAuthenticationSessionError)?.code
             DispatchQueue.main.async {
-                guard let self, self.attemptId == request.attemptId else { return }
+                guard let self, self.currentRequest?.attemptId == request.attemptId else { return }
                 self.clearSession()
                 if let callback, callback.scheme?.lowercased() == callbackScheme {
                     request.completion.complete(redirectUrl: callback.absoluteString, errorMessage: nil)
                 } else if errorCode == .canceledLogin {
-                    request.completion.complete(redirectUrl: nil, errorMessage: "Вход отменён")
+                    request.completion.complete(redirectUrl: nil, errorMessage: "cancelled")
                 } else {
                     request.completion.complete(redirectUrl: nil, errorMessage: "Не удалось завершить вход")
                 }
@@ -91,7 +90,7 @@ final class OAuthPresenter: NSObject, IOSOAuthPresenter {
         session.presentationContextProvider = context
         self.presentationContext = context
         self.session = session
-        self.attemptId = request.attemptId
+        self.currentRequest = request
         guard session.start() else {
             clearSession()
             request.completion.complete(redirectUrl: nil, errorMessage: "Не удалось открыть системное окно входа. Попробуйте ещё раз.")
@@ -102,9 +101,13 @@ final class OAuthPresenter: NSObject, IOSOAuthPresenter {
 
     @MainActor
     private func cancelCurrentSession() {
-        guard !isCancellingSession, let session else { return }
-        isCancellingSession = true
+        guard let session, let request = currentRequest else { return }
+        // Do not rely on cancel() delivering a subsequent ASWebAuthenticationSession callback.
+        // Detach the old attempt before cancelling; a late callback must never complete a retry.
+        clearSession()
         session.cancel()
+        request.completion.complete(redirectUrl: nil, errorMessage: "cancelled")
+        startPendingRequestIfNeeded()
     }
 
     @MainActor
@@ -116,10 +119,9 @@ final class OAuthPresenter: NSObject, IOSOAuthPresenter {
 
     @MainActor
     private func clearSession() {
-        attemptId = nil
+        currentRequest = nil
         session = nil
         presentationContext = nil
-        isCancellingSession = false
     }
 }
 

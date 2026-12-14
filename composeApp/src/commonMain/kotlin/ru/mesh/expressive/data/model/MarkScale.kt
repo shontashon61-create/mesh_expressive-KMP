@@ -56,9 +56,9 @@ data class DisplayedAverage(
 ) {
     val hasValue: Boolean get() = source != AverageSource.NONE && value > 0.0
 
-    /** Five-point thresholds (4.60 -> 5 ...) make sense only outside a confirmed ten-point scale. */
+    /** Never infer the grading system from a value alone. */
     val allowsFivePointForecast: Boolean
-        get() = hasValue && scale != GradeScale.TEN && value <= 5.0
+        get() = hasValue && scale == GradeScale.FIVE && value <= 5.0
 
     companion object {
         val NONE = DisplayedAverage(0.0, AverageSource.NONE)
@@ -138,6 +138,9 @@ object MarkScale {
         marks.filter { classify(it) is MarkCount.Counted }
 
     /** Common explicit scale of the marks, UNKNOWN when absent or conflicting. */
+    fun hasMixedScales(marks: Iterable<MarkItem>): Boolean =
+        marks.any { it.scale == GradeScale.FIVE } && marks.any { it.scale == GradeScale.TEN }
+
     fun scaleOf(marks: Iterable<MarkItem>): GradeScale {
         val explicit = marks.map { it.scale }.filter { it != GradeScale.UNKNOWN }.distinct()
         return if (explicit.size == 1) explicit.first() else GradeScale.UNKNOWN
@@ -154,11 +157,13 @@ object MarkScale {
             when (val c = classify(mark)) {
                 is MarkCount.Counted -> {
                     val w = if (weighted) mark.weight else 1.0
-                    if (w > 0.0) {
+                    if (w.isFinite() && w > 0.0) {
                         sum += c.value * w
                         totalWeight += w
+                        counted++
+                    } else {
+                        dropped++
                     }
-                    counted++
                 }
                 MarkCount.PendingPoint -> pending++
                 MarkCount.Dropped -> dropped++

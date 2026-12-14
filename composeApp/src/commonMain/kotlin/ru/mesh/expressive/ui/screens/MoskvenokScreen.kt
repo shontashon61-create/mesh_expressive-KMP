@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.screens
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -223,13 +224,15 @@ private fun MoskvenokCookieOnlyCard(onOpenAuth: () -> Unit) {
                 )
             }
             Text(
-                text = "QR-код и карта «Москвёнок» работают только при входе по QR-ссылке. " +
+                text = if (IosOriginPolicy.enforced) {
+                    "Для новой карты нужен прямой QR-вход. На iOS он временно недоступен. Обычный вход работает для дневника."
+                } else "QR-код и карта «Москвёнок» работают только при входе по QR-ссылке. " +
                     "Веб-вход не создаёт сессию id.mos.ru, поэтому QR здесь " +
                     "не показываем.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            FilledTonalButton(
+            if (!IosOriginPolicy.enforced) FilledTonalButton(
                 onClick = onOpenAuth,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -271,7 +274,8 @@ private fun MoskvenokProcessingCard(
             CircularProgressIndicator(modifier = Modifier.size(32.dp))
             Spacer(modifier = Modifier.height(14.dp))
             Text(
-                text = "Сервер готовит документы. Если загрузка затянулась, обновите вход по QR.",
+                text = if (IosOriginPolicy.enforced) "Сервер готовит документы. Попробуйте обновить позже."
+                    else "Сервер готовит документы. Если загрузка затянулась, обновите вход по QR.",
                 style = MaterialTheme.typography.bodyLarge,
                 textAlign = TextAlign.Center
             )
@@ -290,7 +294,7 @@ private fun MoskvenokProcessingCard(
                 Text("Проверить снова")
             }
             Spacer(modifier = Modifier.height(6.dp))
-            androidx.compose.material3.TextButton(onClick = onOpenAuth) {
+            if (!IosOriginPolicy.enforced) androidx.compose.material3.TextButton(onClick = onOpenAuth) {
                 Text("Переподключить QR-сессию")
             }
         }

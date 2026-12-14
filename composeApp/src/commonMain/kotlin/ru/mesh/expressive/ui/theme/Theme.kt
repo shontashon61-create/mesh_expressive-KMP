@@ -138,7 +138,9 @@ fun MeshExpressiveTheme(
     content: @Composable () -> Unit
 ) {
     val effectiveDarkTheme = darkTheme
-    val baseColorScheme = if (visualStyle == VISUAL_STYLE_MONOCHROME) {
+    val baseColorScheme = if (visualStyle == VISUAL_STYLE_WINTER) {
+        winterColors(darkTheme)
+    } else if (visualStyle == VISUAL_STYLE_MONOCHROME) {
         if (darkTheme) MonochromeDarkColorScheme else MonochromeLightColorScheme
     } else {
         when {

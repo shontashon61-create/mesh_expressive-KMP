@@ -165,6 +165,24 @@ internal data class WorkbookOpenRequest(
     val lessonDate: String
 )
 
+internal data class WorkbookDeleteTarget(
+    val lessonId: Long,
+    val workId: Long,
+    val fileId: String,
+    val fileName: String,
+    val subject: String
+) {
+    fun isAvailable(state: WorkbookUiState, nowMs: Long): Boolean {
+        if (workId <= 0L || state.uploadingLessonId == lessonId || fileId.isBlank()) return false
+        val lesson = state.activeLessons.singleOrNull {
+            it.lessonScheduleItemId == lessonId && it.studentWorkId == workId
+        } ?: return false
+        if (lesson.timerStatus(nowMs) == WorkbookTimerStatus.EXPIRED) return false
+        val file = lesson.files.singleOrNull { it.id == fileId } ?: return false
+        return file.isRemovable && file.fileName == fileName
+    }
+}
+
 private data class WorkbookPhotoPreviewTarget(
     val title: String,
     val url: String
@@ -220,6 +238,14 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
     var replaceTarget by remember { mutableStateOf<Pair<WorkbookActiveLessonItem, StudentWorkAttachmentInfo>?>(null) }
     var editingFileTarget by remember { mutableStateOf<Pair<WorkbookActiveLessonItem, StudentWorkAttachmentInfo>?>(null) }
     var fullscreenPhoto by remember { mutableStateOf<WorkbookPhotoPreviewTarget?>(null) }
+    var pendingDelete by remember(studentProfile.profileId) { mutableStateOf<WorkbookDeleteTarget?>(null) }
+
+    fun requestDelete(lesson: WorkbookActiveLessonItem, file: StudentWorkAttachmentInfo) {
+        val workId = lesson.studentWorkId ?: return
+        pendingDelete = WorkbookDeleteTarget(
+            lesson.lessonScheduleItemId, workId, file.id, file.fileName, lesson.subjectName
+        )
+    }
 
     var nowMs by remember { mutableLongStateOf(Clock.System.now().toEpochMilliseconds()) }
     LaunchedEffect(state.activeLessons) {
@@ -323,10 +349,7 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
         onSelectVariant = { lesson, variant ->
             viewModel.updateWorkbookVariant(lesson.lessonScheduleItemId, lesson.studentWorkId, variant)
         },
-        onDeleteFile = { lesson, file ->
-            val swId = lesson.studentWorkId ?: return@WorkbookScreenContent
-            viewModel.deleteWorkbookFile(lesson.lessonScheduleItemId, swId, file.id)
-        },
+        onDeleteFile = { lesson, file -> requestDelete(lesson, file) },
         onEditFile = { lesson, file ->
             editingFileTarget = lesson to file
         },
@@ -398,10 +421,7 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
                     }
                 },
                 onDeleteFile = { file ->
-                    matchingActiveLesson?.let { lesson ->
-                        val swId = lesson.studentWorkId ?: return@let
-                        viewModel.deleteWorkbookFile(lesson.lessonScheduleItemId, swId, file.id)
-                    }
+                    matchingActiveLesson?.let { lesson -> requestDelete(lesson, file) }
                 },
                 onRetry = {
                     viewModel.loadWorkbookWorkDetail(activeRequest.lessonScheduleItemId, activeRequest.workType)
@@ -481,11 +501,76 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
                 },
                 onDelete = {
                     editingFileTarget = null
-                    val swId = currentLesson.studentWorkId ?: return@WorkbookFileEditSheetContent
-                    viewModel.deleteWorkbookFile(currentLesson.lessonScheduleItemId, swId, editFile.id)
+                    requestDelete(editLesson, editFile)
                 }
             )
         }
+    }
+
+    val deletion = pendingDelete
+    if (deletion != null) {
+        val available = deletion.isAvailable(state, nowMs)
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text(if (available) "Удалить вложение?" else "Удаление недоступно") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Description, contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(deletion.subject, style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    text = deletion.fileName.ifBlank { "Файл без названия" },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (available) "Файл будет удалён из работы в электронной тетради."
+                        else "Проверьте работу и срок редактирования ещё раз.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text(if (available) "Отмена" else "Закрыть") }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = available,
+                    onClick = {
+                        if (pendingDelete == deletion) {
+                            pendingDelete = null
+                            val now = Clock.System.now().toEpochMilliseconds()
+                            if (deletion.isAvailable(viewModel.workbookState.value, now)) {
+                                viewModel.deleteWorkbookFile(deletion.lessonId, deletion.workId, deletion.fileId)
+                            } else {
+                                showPlatformToast("Вложение больше недоступно для удаления")
+                            }
+                        }
+                    }
+                ) {
+                    Text("Удалить", color = if (available) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        )
     }
 
     val photoTarget = fullscreenPhoto

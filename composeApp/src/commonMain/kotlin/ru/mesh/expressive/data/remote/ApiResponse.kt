@@ -13,6 +13,7 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import kotlinx.datetime.Clock
 import kotlinx.serialization.json.JsonElement
+import ru.mesh.expressive.util.DiagnosticEvent
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 import kotlin.concurrent.Volatile
 
@@ -193,10 +194,7 @@ internal suspend inline fun <reified T> executeMeshRequest(
 
         if (status !in 200..399) {
             val errBody = runCatching { resp.bodyAsText() }.getOrDefault("")
-            RegionDiagnosticsLog.log(
-                "MESH_HTTP",
-                "${method.value} $path -> $status ${errBody.take(512).replace("\n", " ")}"
-            )
+            RegionDiagnosticsLog.log(DiagnosticEvent.MESH_HTTP_FAILED, status)
             if (status == 401 && !skipUnauthNotify) {
                 val auth = getHeaderIgnoreCase(effectiveHeaders, "Authorization") ?: getHeaderIgnoreCase(effectiveHeaders, "Auth-Token")
                 val isCoreDiaryEndpoint = path.contains("/api/family/") ||
@@ -235,7 +233,7 @@ internal suspend inline fun <reified T> executeMeshRequest(
             headers = respHeaders
         )
     } catch (e: Exception) {
-        RegionDiagnosticsLog.log("MESH_HTTP_ERR", "${method.value} $path -> ${e::class.simpleName}: ${e.message}")
+        RegionDiagnosticsLog.log(DiagnosticEvent.MESH_HTTP_FAILED)
         ApiResponse(statusCode = 0, data = null, errorText = e.message)
     }
 }

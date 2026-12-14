@@ -466,7 +466,7 @@ data class HomeworksShortItemDTO(
 
 @Serializable
 data class EventCalendarResponse(
-    @SerialName("total_count") val totalCount: Int = 0,
+    @SerialName("total_count") val totalCount: Int? = null,
     @SerialName("response") val response: List<EventCalendarItemDTO>? = null
 )
 
@@ -1270,11 +1270,12 @@ data class MealTransaction(
  */
 @Serializable
 data class AttendanceSummary(
-    val totalLessons: Int = 0,
-    val attendedLessons: Int = 0,
+    val totalLessons: Int? = null,
+    val attendedLessons: Int? = null,
+    val absenceDaysWithoutLessonCount: Int = 0,
     val excusedAbsences: Int = 0,
     val unexcusedAbsences: Int = 0,
-    val percentage: Double = 100.0,
+    val percentage: Double? = null,
     val emiasCertificates: List<EmiasRecord> = emptyList(),
     val visits: List<SchoolVisitRecord> = emptyList(),
     val plannedAbsences: List<PlannedAbsenceItem> = emptyList(),
@@ -1351,7 +1352,9 @@ data class EmiasRecord(
     @SerialName("physicalCultureExemptionUntil")
     val physicalCultureExemptionUntil: String = "",
     @SerialName("status")
-    val status: String = "Действительна"
+    val status: String = "",
+    // Legacy cached certificate fields are not authoritative. Only render dated API events.
+    val recommendationType: String = ""
 )
 
 object MarkDateFormatter {
@@ -1773,6 +1776,18 @@ data class GovExamItem(
 
     val numericBasis: Int?
         get() = normalizedMarkBasis.toIntOrNull()
+
+    /** null: no published threshold, a result is missing, or this is not a binary credit. */
+    val passed: Boolean?
+        get() = when {
+            isCredit -> when (normalizedMarkValue) {
+                "1" -> true
+                "0" -> false
+                else -> null
+            }
+            positiveResultThreshold > 0 -> numericMark?.let { it >= positiveResultThreshold }
+            else -> null
+        }
 }
 
 @Serializable

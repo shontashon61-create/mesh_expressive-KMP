@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.screens
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -476,6 +477,10 @@ fun QrLoginPanel(
     onError: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    if (IosOriginPolicy.enforced) {
+        Text("Прямой QR-вход временно недоступен. Войдите через системное окно mos.ru.")
+        return
+    }
     val scope = rememberCoroutineScope()
     var running by remember { mutableStateOf(false) }
     var link by remember { mutableStateOf<String?>(null) }

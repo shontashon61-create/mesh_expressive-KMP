@@ -328,6 +328,7 @@ fun DashboardContent(
     val totalInSectionPool = if (hasTomorrowSection) tomorrowPendingHw.size else allPendingHw.size
     val remainingCount = (totalInSectionPool - displayedHw.size).coerceAtLeast(0)
 
+    val winter = LocalVisualStyle.current == VISUAL_STYLE_WINTER
     val gridState = rememberLazyGridState()
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -372,7 +373,8 @@ fun DashboardContent(
         if (idx >= 0) {
             val itemOffset = if (!epguSyncError.isNullOrBlank()) 1 else 0
             val demoOffset = if (!isLoggedIn) 1 else 0
-            gridState.animateScrollToItem(idx + itemOffset + demoOffset)
+            val seasonOffset = if (winter) 1 else 0
+            gridState.animateScrollToItem(idx + itemOffset + demoOffset + seasonOffset)
             pendingScrollToBlock = null
         }
     }
@@ -447,6 +449,11 @@ fun DashboardContent(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(top = 16.dp, bottom = if (isEditMode) 120.dp else ru.mesh.expressive.ui.platform.platformContentBottomPadding())
             ) {
+                if (winter) {
+                    item(key = "new_year_lights", span = { GridItemSpan(2) }) {
+                        WinterScene(Modifier.fillMaxWidth().height(58.dp))
+                    }
+                }
                 if (!epguSyncError.isNullOrBlank()) {
                     item(key = "epgu_sync_error", span = { GridItemSpan(2) }) {
                         Card(

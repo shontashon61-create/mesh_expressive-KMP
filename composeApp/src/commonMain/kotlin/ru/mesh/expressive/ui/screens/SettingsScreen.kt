@@ -126,11 +126,13 @@ fun SettingsScreen(
     val cookieSessionLogin by viewModel.cookieSessionLogin.collectAsState()
     val customClubs by viewModel.customClubs.collectAsState()
 
-    var showTokenDialog by remember { mutableStateOf(false) }
     var showResetConfirmDialog by remember { mutableStateOf(false) }
     var showClassInfoDialog by remember { mutableStateOf(false) }
-    var showAvatarDialog by remember { mutableStateOf(false) }
-    var isAvatarLoading by remember { mutableStateOf(false) }
+    val canChangeAvatar = !ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.isGosuslugiProvider &&
+        profile.contingentGuid.isNotBlank() && viewModel.isLoggedIn
+    var showAvatarDialog by remember(profile.id, profile.contingentGuid) { mutableStateOf(false) }
+    var isAvatarLoading by remember(profile.id, profile.contingentGuid) { mutableStateOf(false) }
+    var photoTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingWallpaperUri by remember { mutableStateOf<String?>(null) }
     var showDockTabsDialog by remember { mutableStateOf(false) }
     var showAppFontDialog by remember { mutableStateOf(false) }
@@ -151,7 +153,12 @@ fun SettingsScreen(
     }
 
     val launchPhotoPicker = rememberFilePickerLauncher { picked ->
-        if (picked != null && picked.bytes.isNotEmpty()) {
+        val target = photoTarget
+        photoTarget = null
+        val current = viewModel.studentProfile.value
+        if (picked != null && target != (current.id to current.contingentGuid)) {
+            showPlatformToast("Профиль изменился. Выберите фото заново.")
+        } else if (picked != null && picked.bytes.isNotEmpty() && canChangeAvatar) {
             isAvatarLoading = true
             viewModel.uploadAvatar(picked.bytes, picked.name) { ok, err ->
                 isAvatarLoading = false
@@ -406,7 +413,7 @@ fun SettingsScreen(
                         Surface(
                             onClick = { showClassInfoDialog = true },
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(6.dp),
+                            shape = RoundedCornerShape(6.dp, 6.dp, 24.dp, 6.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerLow
                         ) {
                             Row(
@@ -420,22 +427,6 @@ fun SettingsScreen(
                             }
                         }
 
-                        Surface(
-                            onClick = { showTokenDialog = true },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 6.dp, bottomEnd = 24.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Токен", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                            }
-                        }
                     }
                 }
             }
@@ -503,6 +494,7 @@ fun SettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SettingsSectionHeader("Внешний вид и интерфейс")
                 ExpressiveSegmentedCard(index = 0, count = 8) {
+                    SeasonPicker()
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SettingsIconBadge(icon = Icons.Rounded.DarkMode)
                         Spacer(modifier = Modifier.width(14.dp))
@@ -1146,17 +1138,26 @@ fun SettingsScreen(
                         )
                     }
                     ExpressiveSegmentedCard(index = 4, count = 5) {
+                        var showExample by remember { mutableStateOf(false) }
                         FilledTonalButton(
-                            onClick = {
-                                viewModel.sendTestMarksNotification()
-                                showPlatformToast("Тестовое уведомление отправлено")
-                            },
+                            onClick = { showExample = !showExample },
                             shape = PillShape,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Rounded.Notifications, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Отправить тестовое уведомление")
+                            Text(if (showExample) "Скрыть пример" else "Показать пример уведомления")
+                        }
+                        if (showExample) {
+                            Text(
+                                text = "Пример: «Новая оценка по алгебре»",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = "Это только пример в приложении. Системное уведомление не отправляется.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -1204,34 +1205,20 @@ fun SettingsScreen(
                 ExpressiveSegmentedCard(index = 1, count = 2) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            SettingsIconBadge(icon = Icons.Rounded.Sync)
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column {
-                                Text("Период авто-обновления", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                Text("Оценки: 2 мин • Остальное: $autoRefreshMinutes мин", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-
-                        Surface(
-                            shape = PillShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh
-                        ) {
+                        SettingsIconBadge(icon = Icons.Rounded.Sync)
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
                             Text(
-                                text = "$autoRefreshMinutes мин",
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
+                                "Как часто обновлять",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Оценки: 2 мин • Остальное: $autoRefreshMinutes мин",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -1318,7 +1305,7 @@ fun SettingsScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "Ошибки сети и сессии (ФИО скрыто)",
+                                    text = "Только события и коды HTTP, без личных данных",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1327,9 +1314,9 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.width(10.dp))
                         FilledTonalButton(
                             onClick = {
-                                val dump = ru.mesh.expressive.util.RegionDiagnosticsLog.dump(viewModel.sessionManager)
+                                val dump = ru.mesh.expressive.util.RegionDiagnosticsLog.dump()
                                 clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(dump))
-                                showPlatformToast("Логи скопированы (ФИО скрыто)")
+                                showPlatformToast("Диагностика скопирована без личных данных")
                             },
                             shape = PillShape
                         ) {
@@ -1398,7 +1385,7 @@ fun SettingsScreen(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
                 ) {
                     Text(
-                        text = "Дневник МЭШ Expressive • v2.9.4",
+                        text = "Дневник МЭШ Expressive • База исходников: 3.0.0",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
@@ -1529,53 +1516,6 @@ fun SettingsScreen(
         )
     }
 
-    if (showTokenDialog) {
-        val token = viewModel.currentAuthToken.orEmpty()
-        AlertDialog(
-            onDismissRequest = { showTokenDialog = false },
-            icon = { Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp)) },
-            title = { Text("Активный токен МЭШ", fontWeight = FontWeight.Bold) },
-            text = {
-                Column {
-                    Text("Используется для прямого доступа к API:", style = MaterialTheme.typography.bodySmall)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = if (token.length > 80) "${token.take(40)}...${token.takeLast(30)}" else token,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        clipboardManager.setText(AnnotatedString(token))
-                        showPlatformToast("Токен скопирован в буфер обмена")
-                        showTokenDialog = false
-                    },
-                    shape = PillShape
-                ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Скопировать")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showTokenDialog = false }) {
-                    Text("Закрыть")
-                }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 1f)
-        )
-    }
-
     if (showResetConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showResetConfirmDialog = false },
@@ -1630,6 +1570,7 @@ fun SettingsScreen(
     }
 
     if (showAvatarDialog) {
+        var confirmDelete by remember(profile.id, profile.contingentGuid, profile.avatarId) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { if (!isAvatarLoading) showAvatarDialog = false },
             icon = {
@@ -1730,10 +1671,14 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(20.dp))
 
                     Button(
-                        onClick = { launchPhotoPicker() },
+                        onClick = {
+                            confirmDelete = false
+                            photoTarget = profile.id to profile.contingentGuid
+                            launchPhotoPicker()
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         shape = PillShape,
-                        enabled = !isAvatarLoading
+                        enabled = canChangeAvatar && !isAvatarLoading
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PhotoCamera,
@@ -1744,10 +1689,21 @@ fun SettingsScreen(
                         Text(if (profile.avatarUrl.isNullOrBlank()) "Загрузить фото" else "Сменить аватарку")
                     }
 
-                    if (!profile.avatarUrl.isNullOrBlank()) {
+                    if (!canChangeAvatar) {
+                        Text(
+                            "Смена фото для этого профиля недоступна.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (!profile.avatarUrl.isNullOrBlank() && profile.avatarId > 0L) {
                         Spacer(modifier = Modifier.height(8.dp))
                         OutlinedButton(
                             onClick = {
+                                if (!confirmDelete) {
+                                    confirmDelete = true
+                                    return@OutlinedButton
+                                }
+                                confirmDelete = false
                                 isAvatarLoading = true
                                 viewModel.deleteAvatar { ok, err ->
                                     isAvatarLoading = false
@@ -1767,7 +1723,7 @@ fun SettingsScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Удалить аватарку")
+                            Text(if (confirmDelete) "Подтвердить удаление" else "Удалить фото")
                         }
                     }
                 }

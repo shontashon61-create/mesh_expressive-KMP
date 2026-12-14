@@ -1,5 +1,6 @@
 package ru.mesh.expressive.data.repository
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.forms.FormDataContent
@@ -342,6 +343,9 @@ class CdzFizikonClient private constructor(
             var eomToken = jar["aupd_token"]?.takeIf { it.isNotBlank() }
             if (eomToken.isNullOrBlank() || !CdzCookieJar.hasSessionCookies(jar)) {
                 val boot = CdzSessionBootstrap.bootstrap(jar, client)
+                if (IosOriginPolicy.enforced && boot?.token.isNullOrBlank()) {
+                    throw CdzSolveException("Не удалось подтвердить сессию задания. Войдите заново.")
+                }
                 if (boot != null) {
                     jar.putAll(boot.cookies)
                     if (!boot.token.isNullOrBlank()) eomToken = boot.token
@@ -354,6 +358,7 @@ class CdzFizikonClient private constructor(
                 startUrl
             } else {
                 val cmsUrl = extractCmsUrlFromLauncher(startUrl) ?: startUrl
+                if (IosOriginPolicy.enforced) IosOriginPolicy.checkTarget(cmsUrl, "uchebnik.mos.ru")
                 val resp = client.get(cmsUrl) {
                     header("Auth-Token", token)
                     if (profileId.isNotBlank()) header("Profile-Id", profileId)
@@ -369,10 +374,14 @@ class CdzFizikonClient private constructor(
                 launchPageUrl.contains("/v1/launch") -> launchPageUrl.replace("/v1/launch", "/v1/url")
                 else -> launchPageUrl
             }
+            if (IosOriginPolicy.enforced) {
+                val school = ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.apiHost
+                IosOriginPolicy.checkTarget(urlEndpoint, school)
+            }
             val resp2 = client.get(urlEndpoint) {
                 header("Authorization", "Bearer $token")
                 if (profileId.isNotBlank()) header("Profile-Id", profileId)
-                if (jar.isNotEmpty()) header("Cookie", CdzCookieJar.header(jar))
+                if (!IosOriginPolicy.enforced && jar.isNotEmpty()) header("Cookie", CdzCookieJar.header(jar))
                 header("User-Agent", UA)
             }
             val body = runCatching { resp2.bodyAsText() }.getOrDefault("").trim()
@@ -393,18 +402,22 @@ class CdzFizikonClient private constructor(
                 val normalized = if (current.contains("school.mos.ru/v1/oauth/authorize")) {
                     current.replace("school.mos.ru/v1/oauth/authorize", "school.mos.ru/v1/oauth/sudir/authorize")
                 } else current
-                val host = ParsedUrl.parse(normalized).host
+                val host = if (IosOriginPolicy.enforced) {
+                    IosOriginPolicy.host(normalized)?.takeIf {
+                        it in setOf("school.mos.ru", "login.mos.ru", "mes-physicon.mos.ru")
+                    } ?: throw CdzSolveException("Не удалось подтвердить адрес задания.")
+                } else ParsedUrl.parse(normalized).host
                 val resp = client.get(normalized) {
                     header("User-Agent", UA)
                     header("Accept", "text/html,application/xhtml+xml,*/*")
-                    if (host.contains("school.mos.ru") || host.contains("login.mos.ru")) {
+                    if (host == "school.mos.ru" || (!IosOriginPolicy.enforced && host == "login.mos.ru")) {
                         header("Authorization", "Bearer $schoolToken")
                         header("Cookie", "aet=$schoolToken; auth_token=$schoolToken")
-                    } else if (host.contains("mes-physicon.mos.ru") && physCookies.isNotEmpty()) {
+                    } else if (host == "mes-physicon.mos.ru" && physCookies.isNotEmpty()) {
                         header("Cookie", physCookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
                     }
                 }
-                if (host.contains("mes-physicon.mos.ru")) {
+                if (host == "mes-physicon.mos.ru") {
                     resp.headers.getAll("Set-Cookie").orEmpty().forEach { setCookie ->
                         val pair = setCookie.substringBefore(';').trim()
                         val k = pair.substringBefore('=').trim()

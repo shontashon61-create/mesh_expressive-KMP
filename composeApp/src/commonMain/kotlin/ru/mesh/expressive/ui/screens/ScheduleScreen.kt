@@ -138,6 +138,9 @@ private fun CollegeLegendChip(
 fun ScheduleScreen(viewModel: MeshMainViewModel) {
     val haptic = LocalHapticFeedback.current
     val weekSchedule by viewModel.weekSchedule.collectAsState()
+    val scheduleLoading by viewModel.scheduleLoading.collectAsState()
+    val scheduleFailed by viewModel.scheduleFailed.collectAsState()
+    val activeStudent by viewModel.studentProfile.collectAsState()
     val scheduleToday by viewModel.scheduleToday.collectAsState()
     val scheduleTomorrow by viewModel.scheduleTomorrow.collectAsState()
     val isCompactSchedule by viewModel.isCompactSchedule.collectAsState()
@@ -204,7 +207,7 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
     }
 
     // Автоматическая подгрузка расписания уроков для выбранной недели, если данных еще нет в кэше
-    LaunchedEffect(weekOffset) {
+    LaunchedEffect(weekDays.firstOrNull()?.dateStr, activeStudent.id, activeStudent.contingentGuid) {
         val firstDate = weekDays.firstOrNull()?.dateStr ?: return@LaunchedEffect
         val lastDate = weekDays.lastOrNull()?.dateStr ?: return@LaunchedEffect
         val isAlreadyCached = weekDays.all { weekSchedule.containsKey(it.dateStr) }
@@ -361,10 +364,10 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
                             .padding(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         // Month, Week Navigation & Quick Today Action Row
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -565,7 +568,7 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(if (isCollegeMode) 46.dp else 40.dp)
+                                        .heightIn(min = if (isCollegeMode) 46.dp else 40.dp)
                                         .clip(shape)
                                         .clickable {
                                             if (!isSelected) {
@@ -578,8 +581,8 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
                                     color = chipBgColor,
                                     border = mondayBorder
                                 ) {
-                                    Box(
-                                        modifier = Modifier.fillMaxSize(),
+                                    BoxWithConstraints(
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = if (isCollegeMode) 46.dp else 40.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (showCollegeIcons && topLeftShapeKind != null) {
@@ -602,37 +605,47 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
                                                     .size(7.dp)
                                             )
                                         }
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.Center
-                                        ) {
-                                            if (isToday && !isSelected) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(5.dp)
-                                                        .clip(CircleShape)
-                                                        .background(
-                                                            if (isCollegeMonday) MaterialTheme.colorScheme.tertiary
-                                                            else MaterialTheme.colorScheme.primary
-                                                        )
-                                                )
-                                                Spacer(modifier = Modifier.width(3.dp))
-                                            }
+                                        val stacked = maxWidth.value < 52f * androidx.compose.ui.platform.LocalDensity.current.fontScale
+                                        @Composable
+                                        fun DayText() {
                                             Text(
                                                 text = day.dayName,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontSize = 11.sp,
+                                                maxLines = 1,
                                                 fontWeight = if (isSelected || isToday || isCollegeMonday) FontWeight.Bold else FontWeight.Medium,
                                                 color = dayNameColor
                                             )
-                                            Spacer(modifier = Modifier.width(3.dp))
+                                        }
+                                        @Composable
+                                        fun NumberText() {
                                             Text(
                                                 text = day.dayNumber,
                                                 style = MaterialTheme.typography.labelLarge,
                                                 fontSize = 14.sp,
+                                                maxLines = 1,
                                                 fontWeight = FontWeight.ExtraBold,
                                                 color = dayNumColor
                                             )
+                                        }
+                                        if (stacked) {
+                                            Column(
+                                                modifier = Modifier.padding(vertical = 4.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                DayText()
+                                                NumberText()
+                                            }
+                                        } else {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                if (isToday && !isSelected) {
+                                                    Box(Modifier.size(5.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary))
+                                                    Spacer(Modifier.width(3.dp))
+                                                }
+                                                DayText()
+                                                Spacer(Modifier.width(3.dp))
+                                                NumberText()
+                                            }
                                         }
                                     }
                                 }
@@ -700,7 +713,44 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
             }
             val lessons = CollegeScheduleUtils.mergeScheduleWithCustomClubs(pairedLessons, selectedDateStr, customClubs)
 
-            if (lessons.isEmpty()) {
+            val firstDate = weekDays.firstOrNull()?.dateStr
+            val lastDate = weekDays.lastOrNull()?.dateStr
+            val unknownDay = selectedDateStr !in weekSchedule && rawLessons.isEmpty()
+            val pending = firstDate != null && firstDate == scheduleLoading
+            val failed = firstDate != null && firstDate == scheduleFailed
+            if (pending && unknownDay) {
+                item(key = "schedule_loading") {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text("Загружаю расписание…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            } else if (failed && firstDate != null && lastDate != null) {
+                item(key = "schedule_retry") {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                if (unknownDay) "Не удалось загрузить расписание" else "Расписание может быть неполным",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                if (unknownDay) "Не получилось проверить, есть ли уроки." else "Показаны доступные записи.",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            FilledTonalButton(onClick = { viewModel.loadScheduleForDates(firstDate, lastDate) }) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Повторить")
+                            }
+                        }
+                    }
+                }
+            }
+            if (lessons.isEmpty() && !failed && !pending) {
                 item(key = "schedule_empty_$selectedDayIndex") {
                     ru.mesh.expressive.ui.components.ExpressiveEmptyState(
                         title = "Здесь ничего нет",

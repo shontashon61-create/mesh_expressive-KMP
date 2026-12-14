@@ -1,6 +1,8 @@
 package ru.mesh.expressive.ui.platform
 
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import platform.Foundation.NSData
 import platform.Foundation.NSDate
@@ -10,6 +12,8 @@ import platform.Foundation.NSURL
 import platform.Foundation.dataWithContentsOfURL
 import platform.Foundation.dateWithTimeIntervalSince1970
 import platform.WebKit.WKWebsiteDataStore
+import platform.UIKit.UIApplication
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
 import ru.mesh.expressive.data.local.SessionManager
@@ -20,15 +24,38 @@ actual suspend fun platformDownloadFile(
     sessionManager: SessionManager?,
     openAfterDownload: Boolean
 ): PlatformDownloadResult {
-    if (openAfterDownload && url.isNotBlank()) {
-        openExternalUrl(url)
+    if (!openAfterDownload) {
+        return PlatformDownloadResult.Error("Сохранение файлов внутри приложения на iOS пока недоступно")
     }
-    return PlatformDownloadResult.Error("Загрузка файлов на iOS пока не поддерживается")
+    if (IosOriginPolicy.host(url) == null) {
+        return PlatformDownloadResult.Error("Для документа нужен адрес HTTPS")
+    }
+    val target = NSURL.URLWithString(url)
+        ?: return PlatformDownloadResult.Error("Не удалось открыть ссылку")
+    return withContext(Dispatchers.Main) {
+        suspendCancellableCoroutine<PlatformDownloadResult> { continuation ->
+            UIApplication.sharedApplication.openURL(target, emptyMap<Any?, Any>()) { opened ->
+                if (continuation.isActive) {
+                    continuation.resume(
+                        if (opened) PlatformDownloadResult.HandedOff
+                        else PlatformDownloadResult.Error("Система не смогла открыть ссылку")
+                    )
+                }
+            }
+        }
+    }
 }
 
 actual fun platformOpenAttachment(url: String, fileName: String) {
-    if (url.isNotBlank()) {
-        openExternalUrl(url)
+    val target = url.takeIf { IosOriginPolicy.host(it) != null }?.let { NSURL.URLWithString(it) }
+    if (target == null) {
+        showPlatformToast("Нет доступной HTTPS-ссылки на документ")
+        return
+    }
+    dispatch_async(dispatch_get_main_queue()) {
+        UIApplication.sharedApplication.openURL(target, emptyMap<Any?, Any>()) { opened ->
+            if (!opened) showPlatformToast("Система не смогла открыть ссылку")
+        }
     }
 }
 

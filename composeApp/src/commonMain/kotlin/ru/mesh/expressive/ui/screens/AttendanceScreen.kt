@@ -40,7 +40,7 @@ enum class AttendanceFilter {
     ALL, EXCUSED, UNEXCUSED, PLANNED
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AttendanceScreen(viewModel: MeshMainViewModel) {
     val attendance by viewModel.attendance.collectAsState()
@@ -130,9 +130,9 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
                                 )
                                 val count = attendance.plannedAbsences.size
                                 val countText = when {
-                                    count % 10 == 1 && count % 100 != 11 -> "$count пропуск на согласовании"
-                                    count % 10 in 2..4 && (count % 100 < 10 || count % 100 >= 20) -> "$count пропуска на согласовании"
-                                    else -> "$count пропусков на согласовании"
+                                    count % 10 == 1 && count % 100 != 11 -> "$count пропуск"
+                                    count % 10 in 2..4 && (count % 100 < 10 || count % 100 >= 20) -> "$count пропуска"
+                                    else -> "$count пропусков"
                                 }
                                 Text(
                                     text = countText,
@@ -179,10 +179,10 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
                 )
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Text(
                             text = "Статистика пропусков",
@@ -198,6 +198,14 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
 
                     Spacer(modifier = Modifier.height(12.dp))
 
+                    if (attendance.absenceDaysWithoutLessonCount > 0) {
+                        Text(
+                            text = "Дней без разбивки по урокам: ${attendance.absenceDaysWithoutLessonCount}. В сумму не включены.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -249,20 +257,15 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
             }
         }
 
-        // 3. Справки и освобождения ЕМИАС (только текущие за 2026/2027)
-        if (attendance.emiasCertificates.isNotEmpty()) {
+        // Do not display synthetic details from older cached certificates.
+        val events = attendance.emiasCertificates.filter {
+            it.recommendationType == "SICK" || it.recommendationType == "EXEMPT"
+        }
+        if (events.isNotEmpty()) {
             item {
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "Справки ЕМИАС",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                Text("Отметки ЕМИАС", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             }
-
-            items(attendance.emiasCertificates) { cert ->
-                EmiasCertificateCard(cert)
-            }
+            items(events) { event -> EmiasCertificateCard(event) }
         }
 
         // 4. Хроника посещаемости по дням (Merged Daily Timeline)
@@ -392,7 +395,7 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
                                     color = ScoreOrangeContainer
                                 ) {
                                     Text(
-                                        text = "Согласован",
+                                        text = "В плане",
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,
@@ -770,71 +773,22 @@ fun MoskvenokTurnstileRow(visit: SchoolVisitRecord) {
 
 @Composable
 fun EmiasCertificateCard(cert: EmiasRecord) {
+    val title = when (cert.recommendationType) {
+        "SICK" -> "Отметка о болезни"
+        "EXEMPT" -> "Отметка об освобождении"
+        else -> return
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = ExpressiveCardShape,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        )
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.LocalHospital,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = cert.certificateNumber,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Surface(
-                    shape = PillShape,
-                    color = if (cert.status == "Действительна" || cert.status == "Активна") ScoreGreenContainer else MaterialTheme.colorScheme.surfaceVariant
-                ) {
-                    Text(
-                        text = cert.status,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = if (cert.status == "Действительна" || cert.status == "Активна") ScoreGreen else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(
-                text = "Диагноз: ${cert.diagnosis}",
+                text = if (cert.startDate == cert.endDate) cert.startDate else "${cert.startDate} – ${cert.endDate}",
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = "Период: ${cert.startDate} – ${cert.endDate} • ${cert.clinicName}",
-                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = "Освобождение от физкультуры: ${cert.physicalCultureExemptionUntil}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.SemiBold
             )
         }
     }

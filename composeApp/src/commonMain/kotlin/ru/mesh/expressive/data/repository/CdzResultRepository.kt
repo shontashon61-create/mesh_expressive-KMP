@@ -1,5 +1,6 @@
 package ru.mesh.expressive.data.repository
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import kotlinx.coroutines.Dispatchers
@@ -91,15 +92,16 @@ class CdzResultRepository(
     }
 
     suspend fun load(resultUrl: String): CdzResultData = withContext(Dispatchers.IO) {
+        val version = sessionManager.sessionVersion
         val ref = CdzResultUrl.parse(resultUrl)
             ?: throw CdzResultException("Ссылка не является результатом попытки ЦДЗ.")
 
         val jar = CookieJarStore.collect(sessionManager).toMutableMap()
         if (jar.isEmpty()) {
-            throw CdzResultException("Нет cookie-сессии МЭШ. Войдите заново через QR или cookie.")
+            throw CdzResultException("Нет активной сессии МЭШ. Войдите заново.")
         }
 
-        var auth = establishSession(jar, resultUrl)
+        var auth = establishSession(jar, resultUrl, version)
             ?: throw CdzResultException("Не удалось обновить сессию uchebnik.mos.ru.")
 
         var response = api.result(
@@ -111,7 +113,7 @@ class CdzResultRepository(
         if (response.code() == 401 || response.code() == 403 || response.code() == 500) {
             jar.remove("Session-Id-External")
             jar.remove("Session-Eom-Profile")
-            auth = establishSession(jar, resultUrl)
+            auth = establishSession(jar, resultUrl, version)
                 ?: throw CdzResultException("Сессия uchebnik.mos.ru истекла. Войдите заново.")
             response = api.result(
                 challenge = ref.challenge,
@@ -120,7 +122,7 @@ class CdzResultRepository(
             )
         }
 
-        persistCookies(jar)
+        persistCookies(jar, version)
         if (!response.isSuccessful) {
             throw CdzResultException("Не удалось загрузить результат (HTTP ${response.code()}).")
         }
@@ -140,7 +142,8 @@ class CdzResultRepository(
 
     private suspend fun establishSession(
         jar: MutableMap<String, String>,
-        referer: String
+        referer: String,
+        version: Long
     ): SessionAuth? {
         var token: String? = null
         var profileIdOverride: String? = null
@@ -154,10 +157,19 @@ class CdzResultRepository(
         if (token.isNullOrBlank()) {
             jar.remove("Session-Id-External")
             jar.remove("Session-Eom-Profile")
+            if (IosOriginPolicy.enforced) {
+                // A failed material-session refresh must not send its cookies back to school.
+                jar.clear()
+                jar.putAll(CookieJarStore.collect(sessionManager))
+            }
             val boot = CdzSessionBootstrap.bootstrap(
                 cookies = jar,
                 client = httpClient
             )
+            if (IosOriginPolicy.enforced && boot == null) {
+                jar.clear()
+                return null
+            }
             if (boot != null) {
                 jar.putAll(boot.cookies)
                 token = boot.token
@@ -177,7 +189,7 @@ class CdzResultRepository(
             profileIdOverride = refreshed?.profileId
         }
 
-        persistCookies(jar)
+        persistCookies(jar, version)
         val accessToken = token?.takeIf { it.isNotBlank() } ?: return null
         val claims = claimsOf(accessToken)
         val userId = claims.string("usr").ifBlank { claims.string("sub") }
@@ -235,9 +247,11 @@ class CdzResultRepository(
         return RefreshResult(token, payload?.profileId)
     }
 
-    private fun persistCookies(jar: Map<String, String>) {
+    private fun persistCookies(jar: Map<String, String>, version: Long) {
         if (jar.isNotEmpty()) {
-            sessionManager.authCookies = meshJson.encodeToString(jar)
+            if (!sessionManager.withCurrentSession(version) {
+                sessionManager.authCookies = meshJson.encodeToString(jar)
+            }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
         }
     }
 

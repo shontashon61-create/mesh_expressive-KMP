@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Shield
@@ -44,6 +45,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ru.mesh.expressive.data.model.GradeScale
+import ru.mesh.expressive.data.model.MarkScale
 import ru.mesh.expressive.data.model.MarkItem
 import ru.mesh.expressive.data.model.RoundingLimits
 import ru.mesh.expressive.data.model.SubjectSummary
@@ -59,6 +62,11 @@ import ru.mesh.expressive.util.SimulationResult
 import ru.mesh.expressive.util.VirtualMark
 import ru.mesh.expressive.ui.platform.formatDecimal
 import kotlin.math.abs
+
+private data class CalculatorStep(
+    val existing: List<SimulatedExistingMark>,
+    val virtual: List<VirtualMark>
+)
 
 @Composable
 fun MarkCalculatorScreen(
@@ -98,18 +106,30 @@ fun MarkCalculatorContent(
     var selectedWeight by remember { mutableDoubleStateOf(1.0) }
     var nextVirtualId by remember { mutableLongStateOf(1L) }
 
-    var existingMarks by remember(subject) {
-        mutableStateOf(MarkCalculatorEngine.buildInitialExistingMarks(subject))
+    val mixedScales = MarkScale.hasMixedScales(subject.marks)
+    val allowScaleChoice = subject.marks.isNotEmpty() && subject.marks.all { it.scale == GradeScale.UNKNOWN }
+    var scalePreference by remember(subject) { mutableStateOf(GradeScale.UNKNOWN) }
+    val previewSubject = remember(subject, scalePreference) {
+        MarkCalculatorEngine.forSimulation(subject, scalePreference)
     }
-    var virtualMarks by remember(subject) {
+    var existingMarks by remember(subject, scalePreference) {
+        mutableStateOf(MarkCalculatorEngine.buildInitialExistingMarks(previewSubject))
+    }
+    var virtualMarks by remember(subject, scalePreference) {
         mutableStateOf<List<VirtualMark>>(emptyList())
     }
-    var editingExistingMark by remember { mutableStateOf<SimulatedExistingMark?>(null) }
+    var editingExistingMark by remember(subject, scalePreference) { mutableStateOf<SimulatedExistingMark?>(null) }
+    val history = remember(subject, scalePreference) { mutableStateListOf<CalculatorStep>() }
+    fun recordStep() {
+        // Lists are replaced, never mutated. Group suggestions and reset count as one action.
+        if (history.size >= 20) history.removeAt(0)
+        history.add(CalculatorStep(existingMarks, virtualMarks))
+    }
     var showLimitsDialog by remember { mutableStateOf(false) }
 
-    val simResult = remember(subject, existingMarks, virtualMarks, showWeighted, roundingLimits) {
+    val simResult = remember(subject, existingMarks, virtualMarks, showWeighted, roundingLimits, scalePreference) {
         MarkCalculatorEngine.calculate(
-            subject = subject,
+            subject = previewSubject,
             existingMarks = existingMarks,
             virtualMarks = virtualMarks,
             showWeighted = showWeighted,
@@ -121,7 +141,8 @@ fun MarkCalculatorContent(
 
     val resetAll = {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        existingMarks = MarkCalculatorEngine.buildInitialExistingMarks(subject)
+        recordStep()
+        existingMarks = MarkCalculatorEngine.buildInitialExistingMarks(previewSubject)
         virtualMarks = emptyList()
     }
 
@@ -150,6 +171,8 @@ fun MarkCalculatorContent(
                             overflow = TextOverflow.Ellipsis
                         )
                         val limitsLabel = when {
+                            simResult.scale == GradeScale.TEN -> "10-балльная шкала"
+                            simResult.scale == GradeScale.UNKNOWN -> "Шкала не определена"
                             roundingLimits.isManualOverride -> "Свои пороги округления"
                             roundingLimits.isFromServer -> "Школьные пороги МЭШ"
                             else -> "Стандарт МЭШ (${formatScore(roundingLimits.three)} / ${formatScore(roundingLimits.four)} / ${formatScore(roundingLimits.five)})"
@@ -164,6 +187,17 @@ fun MarkCalculatorContent(
                     }
                 },
                 actions = {
+                    if (history.isNotEmpty()) {
+                        ExpressiveIconButton(tooltipText = "Отменить действие", onClick = {
+                            if (history.isNotEmpty()) {
+                                val step = history.removeAt(history.lastIndex)
+                                existingMarks = step.existing
+                                virtualMarks = step.virtual
+                            }
+                        }) {
+                            Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Отменить действие")
+                        }
+                    }
                     if (hasChanges) {
                         ExpressiveIconButton(tooltipText = "Сбросить песочницу", onClick = resetAll) {
                             Icon(
@@ -173,7 +207,7 @@ fun MarkCalculatorContent(
                             )
                         }
                     }
-                    ExpressiveIconButton(tooltipText = "Пороги округления", onClick = { showLimitsDialog = true }) {
+                    if (simResult.scale == GradeScale.FIVE) ExpressiveIconButton(tooltipText = "Пороги округления", onClick = { showLimitsDialog = true }) {
                         Icon(
                             imageVector = Icons.Rounded.Tune,
                             contentDescription = "Пороги округления"
@@ -193,8 +227,26 @@ fun MarkCalculatorContent(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // 1. Hero Score Card
-            HeroSimulationCard(
+            if (allowScaleChoice) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Шкала только для прогноза", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(GradeScale.FIVE to "5 баллов", GradeScale.TEN to "10 баллов").forEach { (value, title) ->
+                            FilterChip(
+                                selected = scalePreference == value,
+                                onClick = {
+                                    scalePreference = if (scalePreference == value) GradeScale.UNKNOWN else value
+                                    showLimitsDialog = false
+                                },
+                                label = { Text(title) }
+                            )
+                        }
+                    }
+                }
+            }
+            if (simResult.scale != GradeScale.UNKNOWN || simResult.serverOnly) HeroSimulationCard(
                 simResult = simResult,
+                hasChanges = hasChanges,
                 limits = roundingLimits,
                 showWeighted = showWeighted,
                 onToggleWeighted = { showWeighted = it },
@@ -202,7 +254,37 @@ fun MarkCalculatorContent(
             )
 
             // 2. Quick Add Sandbox
-            Surface(
+            if (simResult.serverOnly || simResult.scale == GradeScale.UNKNOWN) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            when {
+                                simResult.serverOnly -> "Для прогноза нужны сами оценки"
+                                mixedScales -> "У оценок разные шкалы"
+                                !allowScaleChoice -> "Пока нет оценок"
+                                else -> "Выберите шкалу для расчёта"
+                            },
+                            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            if (simResult.serverOnly) "МЭШ прислал только среднее. Без списка оценок нельзя точно рассчитать, как оно изменится."
+                            else when {
+                                mixedScales -> "Оценки по разным шкалам нельзя усреднять вместе."
+                                !allowScaleChoice -> "Прогноз станет доступен, когда появятся оценки."
+                                else -> "Дневник не указал шкалу. Выбор действует только здесь. При смене шкалы расчёт начнётся заново."
+                            },
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        if (!simResult.serverOnly) subject.serverAverage?.takeIf { it > 0.0 }?.let {
+                            Text("Среднее МЭШ: " + formatScore(it), fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            } else Surface(
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.fillMaxWidth()
@@ -217,7 +299,7 @@ fun MarkCalculatorContent(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Добавить оценки в песочницу",
+                            text = "Добавить оценку",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
@@ -243,12 +325,14 @@ fun MarkCalculatorContent(
                         )
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        maxItemsInEachRow = 5,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf(5, 4, 3, 2).forEach { value ->
-                            val (bg, fg) = gradeColors(value, isDark)
+                        MarkCalculatorEngine.choices(simResult.scale).forEach { value ->
+                            val (bg, fg) = calculatorColors(value, isDark, simResult.scale)
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = bg,
@@ -259,6 +343,7 @@ fun MarkCalculatorContent(
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         val w = if (showWeighted) selectedWeight else 1.0
+                                        recordStep()
                                         virtualMarks = virtualMarks + VirtualMark(
                                             id = nextVirtualId++,
                                             value = value,
@@ -294,7 +379,7 @@ fun MarkCalculatorContent(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 virtualMarks.forEach { vm ->
-                                    val (bg, fg) = gradeColors(vm.value, isDark)
+                                    val (bg, fg) = calculatorColors(vm.value, isDark, simResult.scale)
                                     Surface(
                                         shape = PillShape,
                                         color = bg,
@@ -302,6 +387,7 @@ fun MarkCalculatorContent(
                                             .clip(PillShape)
                                             .clickable {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                recordStep()
                                                 virtualMarks = virtualMarks.filterNot { it.id == vm.id }
                                             }
                                     ) {
@@ -347,7 +433,7 @@ fun MarkCalculatorContent(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
-                            text = "Матрица исходов",
+                            text = "Что нужно для итоговой",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
@@ -377,6 +463,7 @@ fun MarkCalculatorContent(
                                                 repeat(hint.foursCount) {
                                                     added.add(VirtualMark(id = nextVirtualId++, value = 4, weight = hint.weight))
                                                 }
+                                                recordStep()
                                                 virtualMarks = virtualMarks + added
                                             }
                                         )
@@ -427,7 +514,7 @@ fun MarkCalculatorContent(
             }
 
             // 4. Interactive Existing Marks
-            Surface(
+            if (!simResult.serverOnly) Surface(
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.fillMaxWidth()
@@ -463,13 +550,14 @@ fun MarkCalculatorContent(
 
                     if (existingMarks.isEmpty()) {
                         Text(
-                            text = "Список отдельных оценок пуст — расчёт идёт от среднего балла.",
+                            text = "Список отдельных оценок пуст.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     } else {
                         Text(
-                            text = "Нажмите на оценку или точку, чтобы закрыть, заменить или временно исключить её.",
+                            text = if (simResult.scale == GradeScale.UNKNOWN) "Оценки показаны как в дневнике."
+                            else "Нажми на оценку, чтобы заменить или исключить её из расчёта.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -483,6 +571,7 @@ fun MarkCalculatorContent(
                                     item = item,
                                     showWeighted = showWeighted,
                                     isDark = isDark,
+                                    editable = simResult.scale != GradeScale.UNKNOWN,
                                     onClick = { editingExistingMark = item }
                                 )
                             }
@@ -496,20 +585,24 @@ fun MarkCalculatorContent(
     editingExistingMark?.let { target ->
         ExistingMarkEditDialog(
             item = target,
+            scale = target.original.scale,
             onDismiss = { editingExistingMark = null },
             onSelectOverride = { newVal ->
+                recordStep()
                 existingMarks = existingMarks.map {
                     if (it.index == target.index) it.copy(overrideValue = newVal, isExcluded = false) else it
                 }
                 editingExistingMark = null
             },
             onToggleExclude = {
+                recordStep()
                 existingMarks = existingMarks.map {
                     if (it.index == target.index) it.copy(isExcluded = !it.isExcluded, overrideValue = null) else it
                 }
                 editingExistingMark = null
             },
             onRestore = {
+                recordStep()
                 existingMarks = existingMarks.map {
                     if (it.index == target.index) it.copy(overrideValue = null, isExcluded = false) else it
                 }
@@ -518,7 +611,7 @@ fun MarkCalculatorContent(
         )
     }
 
-    if (showLimitsDialog) {
+    if (showLimitsDialog && simResult.scale == GradeScale.FIVE) {
         RoundingLimitsDialog(
             currentLimits = roundingLimits,
             onDismiss = { showLimitsDialog = false },
@@ -537,6 +630,7 @@ fun MarkCalculatorContent(
 @Composable
 private fun HeroSimulationCard(
     simResult: SimulationResult,
+    hasChanges: Boolean,
     limits: RoundingLimits,
     showWeighted: Boolean,
     onToggleWeighted: (Boolean) -> Unit,
@@ -570,9 +664,13 @@ private fun HeroSimulationCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "Прогноз среднего балла",
+                        text = when {
+                            simResult.serverOnly -> "Среднее МЭШ"
+                            hasChanges -> "Среднее после изменений"
+                            else -> "Текущий средний балл"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -608,9 +706,9 @@ private fun HeroSimulationCard(
                             }
                         }
                     }
-                    if (simResult.baseAverage > 0.0) {
+                    if (hasChanges && simResult.baseAverage > 0.0) {
                         Text(
-                            text = "База: ${formatScore(simResult.baseAverage)}" +
+                            text = "Было: ${formatScore(simResult.baseAverage)}" +
                                 (if (simResult.baseFinalMark in 2..5) " (итог ${simResult.baseFinalMark})" else "") +
                                 (if (simResult.droppedMarksCount > 0) " • не учтено: ${simResult.droppedMarksCount}" else ""),
                             style = MaterialTheme.typography.bodySmall,
@@ -619,8 +717,18 @@ private fun HeroSimulationCard(
                     }
                 }
 
-                // Final mark badge
-                Surface(
+                if (simResult.scale == GradeScale.TEN && simResult.simAverage > 0.0) {
+                    Box(Modifier.size(68.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            progress = { (animatedAvg / 10f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxSize(),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            strokeWidth = 5.dp
+                        )
+                        Text("из 10", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    }
+                } else if (simResult.fivePointForecast) Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = animGradeBg,
                     modifier = Modifier.size(68.dp)
@@ -644,8 +752,16 @@ private fun HeroSimulationCard(
                 }
             }
 
+            if ((!hasChanges || simResult.baseAverage <= 0.0) && simResult.droppedMarksCount > 0) {
+                Text(
+                    "Не учтено оценок: " + simResult.droppedMarksCount,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             // Threshold track 2.00 .. 5.00
-            ThresholdProgressTrack(
+            if (simResult.fivePointForecast) ThresholdProgressTrack(
                 average = animatedAvg.toDouble(),
                 limits = limits,
                 barColor = animGradeFg,
@@ -653,7 +769,7 @@ private fun HeroSimulationCard(
             )
 
             // Weighted vs Simple toggle
-            M3ConnectedButtonGroup(
+            if (!simResult.serverOnly) M3ConnectedButtonGroup(
                 items = listOf(true, false),
                 selectedItem = showWeighted,
                 onItemSelected = onToggleWeighted,
@@ -759,28 +875,30 @@ private fun HintActionChip(
 @Composable
 private fun ExistingSimMarkPlaque(
     item: SimulatedExistingMark,
+    editable: Boolean,
     showWeighted: Boolean,
     isDark: Boolean,
     onClick: () -> Unit
 ) {
+    val scale = item.original.scale
     val displayText = when {
         item.isExcluded -> item.original.rawValue.ifBlank { item.original.effectiveValue.toString() }
         item.overrideValue != null -> "${item.overrideValue}"
-        item.isPointLike && item.original.isPointExpired -> "2"
+        item.isPointLike && item.original.isPointExpired -> item.simCountedValue?.toString() ?: item.original.rawValue.ifBlank { "•" }
         item.isPointLike -> "•"
         else -> item.original.rawValue.ifBlank { item.original.value.toString() }
     }
 
     val (bg, fg) = when {
         item.isExcluded -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
-        item.overrideValue != null -> gradeColors(item.overrideValue, isDark)
-        item.isPointLike && item.original.isPointExpired -> gradeColors(2, isDark)
+        item.overrideValue != null -> calculatorColors(item.overrideValue, isDark, scale)
+        item.isPointLike && item.original.isPointExpired && item.simCountedValue == 2 -> calculatorColors(2, isDark, scale)
         item.isPointLike -> {
             val amberBg = if (isDark) Color(0xFF4E342E) else Color(0xFFFFF3E0)
             val amberFg = if (isDark) Color(0xFFFFB74D) else Color(0xFFE65100)
             amberBg to amberFg
         }
-        item.original.value in 2..5 -> gradeColors(item.original.value, isDark)
+        item.original.value in 2..5 -> calculatorColors(item.original.value, isDark, scale)
         else -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface
     }
 
@@ -798,7 +916,7 @@ private fun ExistingSimMarkPlaque(
             .size(width = 46.dp, height = 42.dp)
             .alpha(if (item.isExcluded) 0.42f else 1f)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .then(if (editable) Modifier.clickable(onClick = onClick) else Modifier)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
@@ -825,19 +943,22 @@ private fun ExistingSimMarkPlaque(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ExistingMarkEditDialog(
     item: SimulatedExistingMark,
+    scale: GradeScale,
     onDismiss: () -> Unit,
     onSelectOverride: (Int) -> Unit,
     onToggleExclude: () -> Unit,
     onRestore: () -> Unit
 ) {
     val isDark = ru.mesh.expressive.ui.theme.LocalIsDarkTheme.current
+    val weightText = formatScore(item.original.weight).trimEnd('0').trimEnd('.', ',')
     val title = when {
-        item.isPointLike && item.original.isPointExpired -> "Просроченная точка (вес x${item.original.weight.toInt()})"
-        item.isPointLike -> "Активная точка (вес x${item.original.weight.toInt()})"
-        else -> "Оценка «${item.original.rawValue}» (вес x${item.original.weight.toInt()})"
+        item.isPointLike && item.original.isPointExpired -> "Просроченная точка (вес x$weightText)"
+        item.isPointLike -> "Активная точка (вес x$weightText)"
+        else -> "Оценка «${item.original.rawValue}» (вес x$weightText)"
     }
 
     AlertDialog(
@@ -846,16 +967,22 @@ private fun ExistingMarkEditDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = if (item.isPointLike) "Закрыть точку в симуляции как:" else "Временно заменить в симуляции на:",
+                    text = when {
+                        scale == GradeScale.UNKNOWN -> "У этой оценки нет подтверждённой шкалы."
+                        item.isPointLike -> "Закрыть точку в симуляции как:"
+                        else -> "Временно заменить в симуляции на:"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    maxItemsInEachRow = 5,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(5, 4, 3, 2).forEach { v ->
-                        val (bg, fg) = gradeColors(v, isDark)
+                    MarkCalculatorEngine.choices(scale).forEach { v ->
+                        val (bg, fg) = calculatorColors(v, isDark, scale)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = bg,
@@ -1007,6 +1134,11 @@ private fun LimitSliderRow(
         )
     }
 }
+
+@Composable
+private fun calculatorColors(value: Int, isDark: Boolean, scale: GradeScale): Pair<Color, Color> =
+    if (scale == GradeScale.FIVE) gradeColors(value, isDark)
+    else MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
 
 private fun gradeColors(value: Int, isDark: Boolean): Pair<Color, Color> {
     return when (value) {

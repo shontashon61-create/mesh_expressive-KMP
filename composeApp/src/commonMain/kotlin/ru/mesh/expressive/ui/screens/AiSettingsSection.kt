@@ -58,6 +58,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import ru.mesh.expressive.data.ai.AiEndpoint
 import ru.mesh.expressive.data.ai.AiEndpointConfig
 import ru.mesh.expressive.data.ai.isReady
@@ -245,16 +246,11 @@ internal fun AiEndpointEditorDialog(
 
     fun loadModels() {
         if (loadingModels || !baseUrlValid) return
+        val selected = AiEndpoint(name = name, baseUrl = normalizedBase, apiKey = apiKey)
         loadingModels = true
         modelsError = null
         scope.launch {
-            val result = repository.listModels(
-                AiEndpoint(
-                    name = name,
-                    baseUrl = baseUrl,
-                    apiKey = apiKey,
-                ),
-            )
+            val result = repository.listModels(selected)
             val loaded = result.getOrNull()
             if (loaded == null) {
                 modelsError = result.exceptionOrNull()?.message ?: "Не удалось получить модели"
@@ -310,12 +306,20 @@ internal fun AiEndpointEditorDialog(
                 )
                 OutlinedTextField(
                     value = baseUrl,
-                    onValueChange = { baseUrl = it },
+                    onValueChange = {
+                        if (IosOriginPolicy.enforced && IosOriginPolicy.host(baseUrl) != IosOriginPolicy.host(it)) {
+                            apiKey = ""
+                            models = emptyList()
+                        }
+                        baseUrl = it
+                    },
                     label = { Text("Base URL") },
                     placeholder = { Text("https://api.example.com/v1") },
                     isError = baseUrl.isNotBlank() && !baseUrlValid,
                     supportingText = if (baseUrl.isNotBlank() && !baseUrlValid) {
-                        { Text("Укажите корректный адрес, например https://api.deepseek.com/v1") }
+                        { Text("Укажите адрес HTTPS, например https://api.example.com/v1") }
+                    } else if (IosOriginPolicy.enforced && baseUrlValid) {
+                        { Text("При загрузке моделей ключ получит ${IosOriginPolicy.host(normalizedBase)}") }
                     } else {
                         null
                     },
@@ -364,7 +368,7 @@ internal fun AiEndpointEditorDialog(
                     )
                     OutlinedButton(
                         onClick = ::loadModels,
-                        enabled = normalizedBase.isNotBlank() && !loadingModels,
+                        enabled = baseUrlValid && !loadingModels,
                         shape = PillShape,
                     ) {
                         if (loadingModels) {

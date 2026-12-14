@@ -326,6 +326,7 @@ private fun PortfolioStudyCombinedTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StudySectionHeader(
     title: String,
@@ -333,12 +334,12 @@ private fun StudySectionHeader(
     actionText: String? = null,
     onActionClick: (() -> Unit)? = null
 ) {
-    Row(
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
@@ -925,14 +926,21 @@ private fun PortfolioEntityDetailsFullScreen(
                         FilledTonalButton(
                             onClick = {
                                 if (isBusy) return@FilledTonalButton
+                                val guid = contingentGuid.trim()
+                                if (guid.isEmpty() || guid != viewModel.studentProfile.value.contingentGuid.trim()) {
+                                    ru.mesh.expressive.ui.platform.showPlatformToast("Профиль ещё не загрузился. Обновите портфолио.")
+                                    return@FilledTonalButton
+                                }
                                 downloadingFileId = file.id
                                 scope.launch {
-                                    val guid = contingentGuid.ifBlank { "3473f068-8ec0-47a1-920a-a18e75d6c389" }
                                     val url = ru.mesh.expressive.data.remote.RegionRegistry.rewriteUrl(
                                         "https://school.mos.ru/api/portfolio/app/attachment?id=${file.id}&personId=$guid"
                                     )
-                                    viewModel.downloadAttachment(url, file.name, openAfterDownload = true)
-                                    downloadingFileId = null
+                                    try {
+                                        viewModel.downloadAttachment(url, file.name, openAfterDownload = true).join()
+                                    } finally {
+                                        downloadingFileId = null
+                                    }
                                 }
                             },
                             shape = PillShape,

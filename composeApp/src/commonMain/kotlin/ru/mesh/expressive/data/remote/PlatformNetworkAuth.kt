@@ -5,14 +5,13 @@ import io.ktor.client.plugins.HttpSend
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.plugin
-import io.ktor.http.encodedPath
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.datetime.Clock
 import kotlinx.serialization.json.Json
+import ru.mesh.expressive.util.DiagnosticEvent
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 
 val meshJson: Json = Json {
@@ -36,23 +35,17 @@ fun createConfiguredHttpClient(followRedirects: Boolean = true): HttpClient {
         }
     }
     client.plugin(HttpSend).intercept { request ->
-        val startedAt = Clock.System.now().toEpochMilliseconds()
-        val urlSummary = "${request.method.value} ${request.url.host}${request.url.encodedPath}"
         try {
             val call = execute(request)
-            val elapsed = Clock.System.now().toEpochMilliseconds() - startedAt
-            RegionDiagnosticsLog.log("HTTP", "$urlSummary -> ${call.response.status.value} (${elapsed}ms)")
+            RegionDiagnosticsLog.log(DiagnosticEvent.REQUEST, call.response.status.value)
             call
         } catch (e: Exception) {
-            val elapsed = Clock.System.now().toEpochMilliseconds() - startedAt
-            RegionDiagnosticsLog.log("HTTP_ERR", "$urlSummary -> ${e::class.simpleName}: ${e.message} (${elapsed}ms)")
+            RegionDiagnosticsLog.log(DiagnosticEvent.HTTP_FAILED)
             throw e
         }
     }
     return client
 }
-
-expect fun appendDiagnosticsLog(line: String)
 
 expect fun getDeviceTypeForOAuth(): String
 expect fun getDeviceModelName(): String

@@ -9,6 +9,7 @@ import kotlin.test.assertTrue
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import ru.mesh.expressive.util.MarkCalculatorEngine
+import ru.mesh.expressive.util.VirtualMark
 
 class MarkScaleTest {
     private fun mark(
@@ -221,7 +222,7 @@ class MarkScaleTest {
 
     @Test
     fun calculatorBaseMatchesSimulationWhenNothingChanged() {
-        val subject = SubjectSummary(marks = listOf(mark(5), mark(4), mark(4)), serverAverage = 3.9)
+        val subject = SubjectSummary(marks = listOf(5, 4, 4).map { mark(it, scale = GradeScale.FIVE) }, serverAverage = 3.9)
         val result = MarkCalculatorEngine.calculate(
             subject = subject,
             existingMarks = MarkCalculatorEngine.buildInitialExistingMarks(subject),
@@ -254,5 +255,62 @@ class MarkScaleTest {
         assertNull(result.safetyMargin)
         assertEquals(1, result.droppedMarksCount)
         assertEquals(GradeScale.TEN, result.scale)
+    }
+
+    private fun calculate(subject: SubjectSummary, extras: List<VirtualMark> = emptyList(), weighted: Boolean = true) =
+        MarkCalculatorEngine.calculate(
+            subject, MarkCalculatorEngine.buildInitialExistingMarks(subject), extras, weighted, RoundingLimits()
+        )
+
+    @Test fun unknownScaleKeepsArithmeticButDoesNotGuessFivePointThresholds() {
+        val original = SubjectSummary(marks = listOf(mark(4), mark(5)))
+        val normal = calculate(original)
+        assertNear(4.5, normal.baseAverage)
+        assertFalse(normal.fivePointForecast)
+        assertFalse(original.displayedAverage(true).allowsFivePointForecast)
+        val preview = MarkCalculatorEngine.forSimulation(original, GradeScale.TEN)
+        assertEquals(GradeScale.UNKNOWN, original.marks.first().scale)
+        assertEquals(10, MarkCalculatorEngine.choices(calculate(preview).scale).size)
+        assertNear(19.0 / 3.0, calculate(preview, listOf(VirtualMark(1, 10, 1.0))).simAverage)
+    }
+
+    @Test fun conflictingScalesCannotBeOverriddenOrAveraged() {
+        val original = SubjectSummary(marks = listOf(mark(4, scale = GradeScale.FIVE), mark(8, scale = GradeScale.TEN)))
+        val preview = MarkCalculatorEngine.forSimulation(original, GradeScale.TEN)
+        assertEquals(original, preview)
+        val result = calculate(preview, listOf(VirtualMark(1, 4, 1.0)))
+        assertNear(0.0, result.totalWeight)
+        assertNear(0.0, result.baseAverage)
+        assertNear(0.0, result.simAverage)
+        assertTrue(result.goalHints.isEmpty())
+    }
+
+    @Test fun weightedCalculatorAndDiaryBothExcludeInvalidWeights() {
+        val subject = SubjectSummary(marks = listOf(
+            mark(3, weight = 2.0), mark(4, weight = 0.0), mark(5, weight = -1.0),
+            mark(2, weight = Double.NaN), mark(4, weight = Double.POSITIVE_INFINITY)
+        ))
+        val shown = subject.localAverage(true)
+        assertEquals(1, shown.countedMarks)
+        assertEquals(4, shown.droppedMarks)
+        assertNear(3.0, shown.value)
+        assertNear(shown.value, calculate(subject).simAverage)
+        assertNear(subject.localAverage(false).value, calculate(subject, weighted = false).simAverage)
+    }
+
+    @Test fun serverOnlyAverageIsNotConvertedToAMarkOfWeightOne() {
+        val result = calculate(SubjectSummary(serverAverage = 3.9), listOf(VirtualMark(1, 5, 1.0)))
+        assertTrue(result.serverOnly)
+        assertNear(3.9, result.simAverage)
+        assertNear(0.0, result.totalWeight)
+        assertTrue(result.goalHints.isEmpty())
+    }
+
+    @Test fun invalidVirtualMarksDoNotChangeTheAverage() {
+        val summary = SubjectSummary(marks = listOf(mark(4, scale = GradeScale.FIVE, weight = 1.5)))
+        val result = calculate(summary, listOf(VirtualMark(1, 10, 1.0), VirtualMark(2, 5, Double.NaN)))
+        assertNear(4.0, result.simAverage)
+        assertNear(1.5, result.totalWeight)
+        assertEquals(2, result.droppedMarksCount)
     }
 }

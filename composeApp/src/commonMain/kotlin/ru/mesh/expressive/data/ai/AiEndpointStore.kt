@@ -6,10 +6,7 @@ import ru.mesh.expressive.data.remote.meshJson
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-/**
- * Хранит OpenAI-совместимые API в тех же настройках, что и токены
- * сессии. Отдельный слой хранения не нужен.
- */
+/** SessionManager protects the entire endpoint JSON on iOS, including all provider keys. */
 class AiEndpointStore(private val sessionManager: SessionManager) {
 
     fun load(): AiEndpointConfig {
@@ -23,7 +20,8 @@ class AiEndpointStore(private val sessionManager: SessionManager) {
     fun save(config: AiEndpointConfig): AiEndpointConfig {
         val clean = config.sanitized()
         sessionManager.aiEndpointsJson = meshJson.encodeToString(clean)
-        return clean
+        // Do not display a configuration as saved if the secure write failed.
+        return load()
     }
 
     fun activeReadyEndpoint(): AiEndpoint? = load().activeReadyEndpoint()

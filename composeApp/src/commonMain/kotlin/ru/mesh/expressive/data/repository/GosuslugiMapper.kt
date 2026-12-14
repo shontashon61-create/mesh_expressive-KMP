@@ -44,6 +44,7 @@ import ru.mesh.expressive.data.remote.EpguVolunteerDto
 import ru.mesh.expressive.data.remote.EpguYearMarkDto
 import ru.mesh.expressive.data.remote.RegionRegistry
 import ru.mesh.expressive.data.remote.meshJson
+import ru.mesh.expressive.util.DiagnosticEvent
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 
 object GosuslugiMapper {
@@ -57,10 +58,7 @@ object GosuslugiMapper {
         for (resp in responses) {
             if (resp.objType != objType) continue
             if (resp.dataStatus.equals("error", ignoreCase = true)) {
-                RegionDiagnosticsLog.log(
-                    "EPGU_MAP",
-                    "datamart error status for obj_type=$objType, interval=${resp.intervalId}"
-                )
+                RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_DATA_FAILED)
                 continue
             }
             val items = resp.data ?: continue
@@ -82,10 +80,7 @@ object GosuslugiMapper {
                         unkeyedResult.add(parsed)
                     }
                 } catch (e: Exception) {
-                    RegionDiagnosticsLog.log(
-                        "EPGU_MAP",
-                        "Failed to parse $objType: ${e::class.simpleName}: ${e.message}"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_PARSE_FAILED)
                 }
             }
         }
@@ -201,7 +196,11 @@ object GosuslugiMapper {
         }
 
     fun mapAttendance(lessons: List<EpguLessonDto>): AttendanceSummary {
-        val activeLessons = lessons.filter { it.active != false }
+        val today = KmpDateHelpers.today().toString()
+        val activeLessons = lessons.filter {
+            val date = extractDate(it.skipDate ?: it.startDatetime)
+            it.active != false && date.isNotBlank() && date <= today
+        }
         val grouped = activeLessons
             .filter { !it.skippingId.isNullOrBlank() }
             .groupBy { extractDate(it.skipDate ?: it.startDatetime) }
@@ -239,15 +238,15 @@ object GosuslugiMapper {
         val totalSkipped = dayRecords.sumOf { it.missedLessons.size }
         val totalLessons = activeLessons.size
         val attendedLessons = (totalLessons - totalSkipped).coerceAtLeast(0)
-        val pct = if (totalLessons > 0) (attendedLessons.toDouble() / totalLessons) * 100.0 else 100.0
+        val pct = if (totalLessons > 0) (attendedLessons.toDouble() / totalLessons) * 100.0 else null
         return AttendanceSummary(
             totalLessons = totalLessons,
             attendedLessons = attendedLessons,
-            excusedAbsences = dayRecords.count { it.isExcused },
-            unexcusedAbsences = dayRecords.count { !it.isExcused },
+            excusedAbsences = dayRecords.sumOf { day -> day.missedLessons.count { it.isExcused } },
+            unexcusedAbsences = dayRecords.sumOf { day -> day.missedLessons.count { !it.isExcused } },
             percentage = pct,
             totalAbsenceLessons = totalSkipped,
-            illnessAbsences = dayRecords.count { it.hasIllness },
+            illnessAbsences = grouped.values.sumOf { items -> items.count { it.typeValue == 1 } },
             days = dayRecords
         )
     }

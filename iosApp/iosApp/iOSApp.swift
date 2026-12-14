@@ -5,10 +5,8 @@ import ComposeApp
 struct iOSApp: App {
     var body: some Scene {
         WindowGroup {
+            // Login callbacks belong exclusively to ASWebAuthenticationSession.
             ContentView()
-                .onOpenURL { url in
-                    MainViewControllerKt.onIncomingUrl(url: url.absoluteString)
-                }
         }
     }
 }

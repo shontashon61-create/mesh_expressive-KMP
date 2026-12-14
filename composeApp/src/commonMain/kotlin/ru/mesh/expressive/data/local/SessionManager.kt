@@ -1,6 +1,9 @@
 package ru.mesh.expressive.data.local
 
 import com.russhwolf.settings.Settings
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import ru.mesh.expressive.data.model.AcademicClassRankItem
 import ru.mesh.expressive.data.model.AttendanceSummary
@@ -33,9 +36,45 @@ import ru.mesh.expressive.data.remote.StudentCardDTO
 import ru.mesh.expressive.data.remote.StudentCardQrDTO
 import ru.mesh.expressive.data.remote.meshJson
 
-class SessionManager(
-    private val settings: Settings = Settings()
+class SessionManager internal constructor(
+    private val ordinary: Settings,
+    keychain: Settings?
 ) {
+    constructor(settings: Settings = Settings()) : this(settings, platformSessionKeychain())
+
+    private var generation = 0L
+    private var committingVersion: Long? = null
+    internal val sessionVersion: Long get() = withSessionStorageLock { generation }
+
+    /** Do not suspend here. Check and commit one completed request under the logout lock. */
+    internal fun withCurrentSession(version: Long, block: () -> Unit): Boolean =
+        withSessionStorageLock {
+            if (version != generation) false else {
+                val previous = committingVersion
+                committingVersion = version
+                try {
+                    block()
+                    generation == version
+                } finally {
+                    committingVersion = previous
+                }
+            }
+        }
+
+    private val _storageError = MutableStateFlow(false)
+    val storageError: StateFlow<Boolean> = _storageError.asStateFlow()
+    fun dismissStorageError() { _storageError.value = false }
+
+    private val protectedSettings = keychain?.let {
+        ProtectedSessionSettings(
+            ordinary, it,
+            onError = { _storageError.value = true },
+            onInvalidate = { generation++ },
+            canCommit = { committingVersion == null || committingVersion == generation }
+        )
+    }
+    private val settings: Settings = protectedSettings ?: ordinary
+
     init {
         RegionRegistry.setActiveRegion(selectedRegionId, customRegionUrl)
         RegionRegistry.setCollegeRoleId(collegeRoleId)
@@ -943,7 +982,11 @@ class SessionManager(
         settings.putString(key, value)
     }
 
-    fun logout() {
+    fun logout() = withSessionStorageLock {
+        generation++
+        // Revoke the whole protected namespace first, including registration secrets and AI keys.
+        protectedSettings?.revoke()
+
         listOf(
             "auth_token", "auth_cookies", "cookie_session_login", "profile_id", "person_id", "student_id", "class_uid",
             "class_unit_id", "college_role_id", "mos_access_token", "mos_refresh_token",
@@ -952,14 +995,21 @@ class SessionManager(
             "epgu_refresh_token", "epgu_ent_token", "epgu_device_id", "epgu_student_id",
             "epgu_time_marker", "epgu_refresh_state", "epgu_client_secret", "epgu_role", "epgu_mdm_id",
             "epgu_is_college", "selected_child_id", "is_parent_account", "cached_children_list"
-        ).forEach { settings.remove(it) }
+        ).forEach { key ->
+            if (protectedSettings == null || key !in sessionSecretKeys) ordinary.remove(key)
+        }
+        if (protectedSettings != null) {
+            ordinary.remove("oauth_client_registered_at")
+            ordinary.remove("oauth_client_registered_at_po")
+            ordinary.remove("migrated_cookie_session_login_v1")
+        }
         RegionRegistry.setCollegeRoleId("32")
         clearCache()
     }
 
     fun clearCache() {
         listOf(
-            "cached_profile", "cached_schedule_today", "cached_schedule_tomorrow",
+            "cached_soft_skills_periods", "cached_profile", "cached_schedule_today", "cached_schedule_tomorrow",
             "cached_week_schedule", "cached_homework_list", "cached_subject_summaries",
             "cached_gamification_profile", "cached_star_leaders", "cached_classmates",
             "cached_works", "cached_rewards", "cached_profile_rewards",
@@ -975,7 +1025,8 @@ class SessionManager(
         ).forEach { settings.remove(it) }
     }
 
-    fun clear() {
+    fun clear() = withSessionStorageLock {
+        generation++
         settings.clear()
     }
 }

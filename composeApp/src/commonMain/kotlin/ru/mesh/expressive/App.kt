@@ -82,6 +82,7 @@ fun App() {
     }
 
     var isMonetEnabled by remember { mutableStateOf(sessionManager.isMonetEnabled) }
+    val season = remember { SeasonPreferences() }
     val themeMode by mainViewModel.themeMode.collectAsState()
     val visualStyle by mainViewModel.visualStyle.collectAsState()
     val isAmoledDark by mainViewModel.isAmoledDark.collectAsState()
@@ -105,7 +106,7 @@ fun App() {
     val appFontId by mainViewModel.appFontId.collectAsState()
     val appFontScale by mainViewModel.appFontScale.collectAsState()
     val appFontWeightDelta by mainViewModel.appFontWeightDelta.collectAsState()
-    val showWallpaper = visualStyle != VISUAL_STYLE_MONOCHROME && !wallpaperPath.isNullOrBlank()
+    val showWallpaper = !season.winter && visualStyle != VISUAL_STYLE_MONOCHROME && !wallpaperPath.isNullOrBlank()
     val activeWallpaperPath = wallpaperPath.takeIf { showWallpaper }
     var rootBoxSize by remember { mutableStateOf(IntSize.Zero) }
     val blurredWallpaperState = rememberBlurredWallpaperState(
@@ -122,12 +123,12 @@ fun App() {
         MeshExpressiveTheme(
             darkTheme = useDarkTheme,
             dynamicColor = isMonetEnabled,
-            amoledDark = isAmoledDark,
-            visualStyle = visualStyle,
+            amoledDark = !season.winter && isAmoledDark,
+            visualStyle = if (season.winter) VISUAL_STYLE_WINTER else visualStyle,
             accentId = accentPresetId,
             customAccentArgb = customAccentArgb,
             wallpaperAccentArgb = wallpaperAccentArgb,
-            translucentCards = isTranslucentCards,
+            translucentCards = !season.winter && isTranslucentCards,
             cardAlpha = cardOpacity,
             hasWallpaper = showWallpaper,
             appFontId = appFontId,
@@ -138,6 +139,7 @@ fun App() {
             val desktopSheetOverlayState = remember { DesktopSheetOverlayState() }
             val contentBottomPadding = if (isDesktopPlatform()) 24.dp else 120.dp
             CompositionLocalProvider(
+                LocalSeason provides season,
                 LocalSpringPhysicsEnabled provides enableSpringPhysics,
                 LocalHapticFeedbackEnabled provides hapticFeedbackEnabled,
                 LocalDesktopBackRegistry provides desktopBackRegistry,
@@ -243,7 +245,8 @@ fun MeshMainApp(
     val isOffline by viewModel.isOffline.collectAsState()
     val wallpaperPath by viewModel.wallpaperPath.collectAsState()
     val visualStyle by viewModel.visualStyle.collectAsState()
-    val showWallpaper = visualStyle != VISUAL_STYLE_MONOCHROME && !wallpaperPath.isNullOrBlank()
+    val winter = LocalVisualStyle.current == VISUAL_STYLE_WINTER
+    val showWallpaper = !winter && visualStyle != VISUAL_STYLE_MONOCHROME && !wallpaperPath.isNullOrBlank()
 
     val effectiveRefreshing = isGlobalRefreshing || when (currentTab) {
         MainTab.EVENTS_FEED -> isEventsFeedLoading
@@ -463,7 +466,8 @@ fun MeshMainApp(
     ) {
         val isDesktopShell = isDesktop && currentTab != MainTab.AUTH
         val isWideDesktop = isDesktop && maxWidth >= 840.dp && currentTab != MainTab.AUTH
-        val isSnowEnabled by viewModel.isSnowEnabled.collectAsState()
+        val savedSnow by viewModel.isSnowEnabled.collectAsState()
+        val isSnowEnabled = savedSnow && !winter && !LocalSeasonReduceMotion.current
         val snowModeKey by viewModel.snowMode.collectAsState()
         val snowOverCards by viewModel.snowOverCards.collectAsState()
         val snowShapeKey by viewModel.snowShape.collectAsState()
@@ -1630,13 +1634,35 @@ fun MeshMainApp(
             )
         }
 
-        if (isTokenRefreshing && !isTokenRefreshOverlayDismissed) {
+        val storageError by viewModel.sessionManager.storageError.collectAsState()
+        if (!storageError && isTokenRefreshing && !isTokenRefreshOverlayDismissed) {
             TokenRefreshOverlay(
                 onDismiss = { viewModel.dismissTokenRefreshOverlay() }
             )
         }
 
-        if (showReAuthDialog) {
+        if (storageError) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = viewModel.sessionManager::dismissStorageError,
+                title = { androidx.compose.material3.Text("Защищённое хранилище недоступно") },
+                text = {
+                    androidx.compose.material3.Text(
+                        "Не удалось подтвердить сохранение данных входа. В открытом виде новые ключи не сохраняются. Разблокируйте устройство и повторите вход."
+                    )
+                },
+                confirmButton = {
+                    if (showReAuthDialog) {
+                        androidx.compose.material3.TextButton(onClick = viewModel::retrySignInAfterStorageFailure) {
+                            androidx.compose.material3.Text("Войти снова")
+                        }
+                    } else {
+                        androidx.compose.material3.TextButton(onClick = viewModel.sessionManager::dismissStorageError) {
+                            androidx.compose.material3.Text("Понятно")
+                        }
+                    }
+                }
+            )
+        } else if (showReAuthDialog) {
             ReAuthDialog(
                 onDismiss = { viewModel.dismissReAuthDialog() },
                 onReAuth = {

@@ -29,12 +29,16 @@ import platform.Security.errSecSuccess
 import platform.Security.kSecRandomDefault
 import platform.UIKit.UIDevice
 import kotlin.coroutines.resume
-import kotlin.random.Random
 
 actual fun createPlatformHttpClient(followRedirects: Boolean): HttpClient {
     return HttpClient(Darwin) {
         this.followRedirects = followRedirects
+        install(IosOriginGuard)
         engine {
+            configureSession {
+                // App headers are explicit; never attach cookies from a previous/shared URLSession.
+                setHTTPCookieStorage(null)
+            }
             configureRequest {
                 setTimeoutInterval(30.0)
                 setAllowsCellularAccess(true)
@@ -72,9 +76,7 @@ actual fun secureRandomBytes(size: Int): ByteArray {
     val status = bytes.usePinned { pinned ->
         SecRandomCopyBytes(kSecRandomDefault, size.convert(), pinned.addressOf(0))
     }
-    if (status != errSecSuccess) {
-        return Random.nextBytes(size)
-    }
+    check(status == errSecSuccess) { "Не удалось подготовить безопасный вход" }
     return bytes
 }
 
@@ -90,6 +92,11 @@ public interface IOSOAuthCompletion {
 internal var iosOAuthPresenter: IOSOAuthPresenter? = null
 
 internal suspend fun openOAuthSession(url: String): Result<String> = withContext(Dispatchers.Main) {
+    val region = RegionRegistry.currentRegion
+    val host = IosOriginPolicy.host(url)
+    if (host == null || host != IosOriginPolicy.loginHost(region)) {
+        return@withContext Result.failure(IllegalArgumentException("Для входа выберите регион из списка"))
+    }
     val presenter = iosOAuthPresenter
         ?: return@withContext Result.failure(IllegalStateException("Окно входа недоступно"))
     suspendCancellableCoroutine { continuation ->
@@ -98,8 +105,10 @@ internal suspend fun openOAuthSession(url: String): Result<String> = withContext
             override fun complete(redirectUrl: String?, errorMessage: String?) {
                 val result = if (redirectUrl != null) {
                     Result.success(redirectUrl)
+                } else if (errorMessage == "cancelled") {
+                    Result.failure(SystemWindowCancelled())
                 } else {
-                    Result.failure(IllegalStateException(errorMessage ?: "Не удалось открыть окно входа"))
+                    Result.failure(IllegalStateException("Не удалось открыть окно входа"))
                 }
                 if (continuation.isActive) continuation.resume(result)
             }
@@ -108,8 +117,9 @@ internal suspend fun openOAuthSession(url: String): Result<String> = withContext
     }
 }
 
+// Legacy external-browser deep links are not part of the iOS login contract.
 actual suspend fun openBrowserUrl(url: String): Result<Unit> =
-    openOAuthSession(url).map { OAuthRedirectBus.emit(it) }
+    Result.failure(UnsupportedOperationException("Используйте системное окно iOS"))
 
 actual fun getPlatformCacheDir(): String {
     return NSTemporaryDirectory().trimEnd('/')
@@ -148,7 +158,3 @@ actual fun renameFile(fromPath: String, toPath: String): Boolean {
 actual fun startDesktopOAuthCallbackServer(
     onCallbackReceived: (String) -> Unit
 ): DesktopOAuthServerHandle? = null
-
-actual fun appendDiagnosticsLog(line: String) {
-    println(line)
-}

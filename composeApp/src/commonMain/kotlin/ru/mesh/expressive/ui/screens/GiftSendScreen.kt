@@ -58,6 +58,39 @@ enum class RecipientSelectionMode {
     MANUAL
 }
 
+// Resolve the label and the outgoing ID together. Never reuse a label from another tab.
+private val demoGiftRecipient = Regex("DEMO[0-9]+")
+
+internal fun List<RecipientOption>.availableGiftRecipients(): List<RecipientOption> =
+    map { it.copy(id = it.id.trim().uppercase(), name = it.name.trim()) }
+        .filter {
+            it.id.isNotBlank() && it.name.isNotBlank() &&
+                it.id != "SELF" && it.id != "MY_SELF" && !demoGiftRecipient.matches(it.id)
+        }
+        .distinctBy { it.id }
+
+internal fun resolveGiftRecipient(
+    mode: RecipientSelectionMode,
+    selectedId: String,
+    manualId: String,
+    classmates: List<RecipientOption>,
+    school: List<RecipientOption>,
+    self: RecipientOption
+): RecipientOption? {
+    val id = (if (mode == RecipientSelectionMode.MANUAL) manualId else selectedId).trim().uppercase()
+    if (id.isBlank() || demoGiftRecipient.matches(id)) return null
+    if (id == "SELF" || id == "MY_SELF") {
+        return self.takeIf { mode != RecipientSelectionMode.MANUAL && !demoGiftRecipient.matches(it.id) }
+    }
+    if (id == self.id) return self
+    return when (mode) {
+        RecipientSelectionMode.CLASSMATES -> classmates.singleOrNull { it.id == id }
+        RecipientSelectionMode.SCHOOL -> school.singleOrNull { it.id == id }
+        RecipientSelectionMode.MANUAL -> classmates.singleOrNull { it.id == id }
+            ?: school.singleOrNull { it.id == id }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun GiftSendScreen(
@@ -78,7 +111,11 @@ fun GiftSendScreen(
     val schoolClassStudents by viewModel.schoolClassStudents.collectAsState()
     val isSchoolStudentsLoading by viewModel.isSchoolStudentsLoading.collectAsState()
 
-    val myGamifId = gamification.gamificationId ?: studentProfile.contingentGuid.ifEmpty { "SELF" }
+    val selfRecipient = RecipientOption(
+        id = gamification.gamificationId.orEmpty().trim().uppercase().ifBlank { "SELF" },
+        name = "Себе (${studentProfile.firstName.ifBlank { "Мой профиль" }})",
+        subtitle = ""
+    )
 
     val initialGift by viewModel.selectedGiftForSend.collectAsState()
     val initialRecipientId by viewModel.targetRecipientGamifId.collectAsState()
@@ -91,12 +128,15 @@ fun GiftSendScreen(
     }
 
     var recipientSearchQuery by remember { mutableStateOf("") }
-    var selectedRecipientId by remember(initialRecipientId) {
-        mutableStateOf(initialRecipientId ?: "")
+    var recipientMode by remember(studentProfile.profileId) { mutableStateOf(RecipientSelectionMode.CLASSMATES) }
+    val classKey = selectedSchoolClassUid.takeIf { recipientMode == RecipientSelectionMode.SCHOOL }
+    var selectedRecipientId by remember(initialRecipientId, studentProfile.profileId, recipientMode, classKey) {
+        mutableStateOf(
+            if (recipientMode == RecipientSelectionMode.CLASSMATES) initialRecipientId.orEmpty().trim().uppercase()
+            else ""
+        )
     }
-    var selectedRecipientName by remember { mutableStateOf("") }
-    var manualRecipientId by remember { mutableStateOf("") }
-    var recipientMode by remember { mutableStateOf(RecipientSelectionMode.CLASSMATES) }
+    var manualRecipientId by remember(studentProfile.profileId, recipientMode) { mutableStateOf("") }
 
     LaunchedEffect(recipientMode) {
         if (recipientMode == RecipientSelectionMode.SCHOOL) {
@@ -142,19 +182,11 @@ fun GiftSendScreen(
                 isBirthday = false
             )
         }
-        val combined = (fromClass + fromLeaders).distinctBy { it.id.ifEmpty { it.name } }
-        if (combined.isEmpty()) {
-            listOf(
-                RecipientOption("DEMO1001", "Алексей Смирнов", "ID: DEMO1001"),
-                RecipientOption("DEMO1002", "Дарья Васильева", "ID: DEMO1002", isBirthday = true),
-                RecipientOption("DEMO1003", "Иван Кузнецов", "ID: DEMO1003"),
-                RecipientOption("DEMO1004", "Мария Попова", "ID: DEMO1004"),
-                RecipientOption("DEMO1005", "Никита Соколов", "ID: DEMO1005")
-            )
-        } else combined
+        (fromClass + fromLeaders).availableGiftRecipients()
     }
 
-    val schoolRecipients = remember(schoolClassStudents, selectedSchoolClassUid, schoolClasses) {
+    val schoolRecipients = remember(schoolClassStudents, selectedSchoolClassUid, schoolClasses, isSchoolStudentsLoading) {
+        if (isSchoolStudentsLoading) return@remember emptyList<RecipientOption>()
         val clsName = schoolClasses.firstOrNull { it.uid == selectedSchoolClassUid }?.displayName.orEmpty()
         schoolClassStudents.filter { !it.isCurrentUser }.map {
             RecipientOption(
@@ -166,7 +198,7 @@ fun GiftSendScreen(
                 ).joinToString(" • "),
                 isBirthday = it.isBirthdayToday
             )
-        }
+        }.availableGiftRecipients()
     }
 
     val activeSourceRecipients = if (recipientMode == RecipientSelectionMode.SCHOOL) schoolRecipients else allRecipients
@@ -182,11 +214,18 @@ fun GiftSendScreen(
         }
     }
 
-    val activeRecipientId = if (recipientMode == RecipientSelectionMode.MANUAL) manualRecipientId.trim().uppercase() else selectedRecipientId
+    val recipient = resolveGiftRecipient(
+        recipientMode, selectedRecipientId, manualRecipientId, allRecipients, schoolRecipients, selfRecipient
+    )
+    val unknownManualId = recipientMode == RecipientSelectionMode.MANUAL &&
+        manualRecipientId.isNotBlank() && recipient == null
     val userCoins = gamification.coinsCount
     val isInfinite = gamification.infiniteStarsOverride
     val canAfford = userCoins >= giftCost
-    val canSend = canAfford && activeRecipientId.isNotBlank() && !isSending
+    val canSend = canAfford && recipient != null && !selectedGift?.id.isNullOrBlank() && !isSending
+    var showConfirmation by remember(
+        recipient, recipientMode, studentProfile.profileId, selectedGift, customWish, isAnonymous, canAfford
+    ) { mutableStateOf(false) }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -258,22 +297,25 @@ fun GiftSendScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
                                 text = selectedGift?.title ?: "Подарок",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             val statusText = when {
-                                isInfinite && !canAfford -> "В режиме бесконечных звезд отправка на сервер недоступна (нужно $giftCost реальных звезд)"
+                                selectedGift == null -> "Список подарков пока недоступен"
+                                isInfinite && !canAfford -> "Для отправки нужно реальных звёзд: $giftCost"
                                 !canAfford -> "Не хватает звезд на балансе"
-                                activeRecipientId.isBlank() -> "Выберите получателя ниже"
-                                else -> "Получатель: ${selectedRecipientName.ifBlank { activeRecipientId }}"
+                                unknownManualId -> "Получатель не найден в доступных списках"
+                                recipient == null -> "Выберите получателя"
+                                recipient == selfRecipient -> recipient.name
+                                else -> "Получатель: ${recipient.name} • ID: ${recipient.id}"
                             }
                             Text(
                                 text = statusText,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (!canAfford) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (!canAfford || unknownManualId) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
 
@@ -298,22 +340,7 @@ fun GiftSendScreen(
 
                     Button(
                         onClick = {
-                            if (canSend) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                isSending = true
-                                val finalComment = customWish.trim()
-                                viewModel.sendGift(
-                                    rewardId = selectedGiftId,
-                                    costStars = giftCost,
-                                    gamificationId = activeRecipientId,
-                                    comment = finalComment,
-                                    isAnonymous = isAnonymous
-                                ) { success, msg ->
-                                    isSending = false
-                                    isSuccessResult = success
-                                    resultDialogText = msg
-                                }
-                            }
+                            if (canSend && !isSending) showConfirmation = true
                         },
                         enabled = canSend,
                         shape = PillShape,
@@ -330,25 +357,7 @@ fun GiftSendScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Text("Отправка...")
                         } else {
-                            Icon(imageVector = Icons.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Подарить ($giftCost",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.Star,
-                                contentDescription = null,
-                                tint = StarGold,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = ")",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp
-                            )
+                            Text("Проверить данные", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -714,7 +723,7 @@ fun GiftSendScreen(
                             Spacer(modifier = Modifier.height(10.dp))
 
                             // Option: Gifting to oneself
-                            val isSelfSelected = selectedRecipientId in listOf("SELF", "MY_SELF", myGamifId)
+                            val isSelfSelected = recipient == selfRecipient
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = if (isSelfSelected)
@@ -726,8 +735,7 @@ fun GiftSendScreen(
                                     .fillMaxWidth()
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        selectedRecipientId = if (myGamifId.isNotBlank()) myGamifId else "SELF"
-                                        selectedRecipientName = "Себе (${studentProfile.firstName.ifBlank { "Мой профиль" }})"
+                                        selectedRecipientId = "SELF"
                                     }
                             ) {
                                 Row(
@@ -777,8 +785,7 @@ fun GiftSendScreen(
                                         selected = isSelfSelected,
                                         onClick = {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            selectedRecipientId = if (myGamifId.isNotBlank()) myGamifId else "SELF"
-                                            selectedRecipientName = "Себе (${studentProfile.firstName.ifBlank { "Мой профиль" }})"
+                                            selectedRecipientId = "SELF"
                                         }
                                     )
                                 }
@@ -791,8 +798,19 @@ fun GiftSendScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
+                                if (filteredRecipients.isEmpty() &&
+                                    !(recipientMode == RecipientSelectionMode.SCHOOL && isSchoolStudentsLoading)
+                                ) {
+                                    Text(
+                                        text = if (recipientSearchQuery.isBlank()) "В этом списке пока нет получателей"
+                                        else "Никого не нашли. Проверьте имя или ID.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 8.dp)
+                                    )
+                                }
                                 filteredRecipients.forEach { mate ->
-                                    val isMateSelected = selectedRecipientId.equals(mate.id, ignoreCase = true)
+                                    val isMateSelected = recipient == mate
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
                                         color = if (isMateSelected)
@@ -805,7 +823,6 @@ fun GiftSendScreen(
                                             .clickable {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 selectedRecipientId = mate.id
-                                                selectedRecipientName = mate.name
                                             }
                                     ) {
                                         Row(
@@ -875,7 +892,6 @@ fun GiftSendScreen(
                                                 onClick = {
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     selectedRecipientId = mate.id
-                                                    selectedRecipientName = mate.name
                                                 }
                                             )
                                         }
@@ -888,6 +904,13 @@ fun GiftSendScreen(
                                 onValueChange = { manualRecipientId = it.uppercase() },
                                 label = { Text("Gamification ID получателя") },
                                 placeholder = { Text("Например: AAC10369") },
+                                isError = unknownManualId,
+                                supportingText = {
+                                    Text(
+                                        if (unknownManualId) "ID не найден. Выберите ученика из списка."
+                                        else "Можно указать ID из загруженных списков."
+                                    )
+                                },
                                 leadingIcon = {
                                     Icon(Icons.Rounded.Person, contentDescription = null)
                                 },
@@ -995,6 +1018,76 @@ fun GiftSendScreen(
                 }
             }
         }
+    }
+
+    if (showConfirmation && canSend && recipient != null && selectedGift != null) {
+        AlertDialog(
+            onDismissRequest = { showConfirmation = false },
+            title = { Text("Всё верно?") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text("Получатель", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = recipient.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (recipient.id != "SELF") {
+                                Text("ID: ${recipient.id}", style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                    Text(selectedGift.title.ifBlank { "Подарок" }, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = if (isAnonymous) "Анонимно" else "От вашего имени",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Спишется звёзд", modifier = Modifier.weight(1f))
+                        Icon(Icons.Rounded.Star, contentDescription = null, tint = StarGold, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("$giftCost", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmation = false }) { Text("Отмена") }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (showConfirmation && !isSending) {
+                        showConfirmation = false
+                        isSending = true
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        viewModel.sendGift(
+                            rewardId = selectedGift.id,
+                            costStars = giftCost,
+                            gamificationId = recipient.id,
+                            comment = customWish.trim(),
+                            isAnonymous = isAnonymous
+                        ) { success, msg ->
+                            isSending = false
+                            isSuccessResult = success
+                            resultDialogText = msg
+                        }
+                    }
+                }) { Text("Подарить") }
+            }
+        )
     }
 
     if (resultDialogText != null) {

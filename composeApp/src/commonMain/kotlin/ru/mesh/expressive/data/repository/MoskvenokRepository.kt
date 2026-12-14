@@ -1,5 +1,6 @@
 package ru.mesh.expressive.data.repository
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.delay
@@ -176,13 +177,16 @@ class MoskvenokRepository(
             .coerceAtLeast(1L)
 
     private suspend fun <T> withSessionRetry(block: suspend (String) -> T): T {
+        val version = sessionManager.sessionVersion
         val firstSession = ensureSession()
         return try {
             ensureSessionActivated(firstSession)
             block(firstSession)
         } catch (error: MoskvenokException) {
             if (!error.requiresRelogin) throw error
-            sessionManager.mosIdSession = null
+            if (!sessionManager.withCurrentSession(version) {
+                sessionManager.mosIdSession = null
+            }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
             activatedSession = null
             val newSession = ensureSession(forceNew = true)
             ensureSessionActivated(newSession)
@@ -213,12 +217,17 @@ class MoskvenokRepository(
     }
 
     private suspend fun ensureSession(forceNew: Boolean = false): String {
+        val version = sessionManager.sessionVersion
         if (!forceNew) {
             sessionManager.mosIdSession
                 ?.takeIf { it.isNotBlank() }
                 ?.let { return it }
         }
 
+        // A still-valid id.mos.ru session above needs no new QR login.
+        if (IosOriginPolicy.enforced) {
+            throw MoskvenokException("Новая сессия «Москвёнка» требует прямого QR-входа. На iOS он временно недоступен.")
+        }
         val jar = CookieJarStore.collect(sessionManager)
         if (jar.isEmpty()) {
             throw MoskvenokException(
@@ -236,10 +245,12 @@ class MoskvenokRepository(
             requiresRelogin = true
         )
 
-        sessionManager.mosIdSession = result.sessionId
-        if (result.cookies.isNotEmpty()) {
-            sessionManager.authCookies = meshJson.encodeToString(result.cookies)
-        }
+        if (!sessionManager.withCurrentSession(version) {
+            sessionManager.mosIdSession = result.sessionId
+            if (result.cookies.isNotEmpty()) {
+                sessionManager.authCookies = meshJson.encodeToString(result.cookies)
+            }
+        }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
         return result.sessionId
     }
 

@@ -102,7 +102,3 @@ actual fun renameFile(fromPath: String, toPath: String): Boolean {
 actual fun startDesktopOAuthCallbackServer(
     onCallbackReceived: (String) -> Unit
 ): DesktopOAuthServerHandle? = null
-
-actual fun appendDiagnosticsLog(line: String) {
-    android.util.Log.d("MeshExpressive", line)
-}

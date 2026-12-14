@@ -2,6 +2,7 @@ package ru.mesh.expressive.data.ai
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import ru.mesh.expressive.data.remote.ParsedUrl
 
 private val EMBEDDED_HTTP_URL_REGEX = Regex("""https?://[^\s"'`<>,;)]+""", RegexOption.IGNORE_CASE)
@@ -39,7 +40,10 @@ fun normalizeAiBaseUrl(raw: String): String {
     var value = raw.trim()
     if (value.isBlank()) return ""
     val embedded = EMBEDDED_HTTP_URL_REGEX.find(value)?.value
-    if (embedded != null) {
+    if (IosOriginPolicy.enforced) {
+        // Never extract a different recipient from pasted text or an old saved configuration.
+        if (!IosOriginPolicy.isAiBase(value)) return ""
+    } else if (embedded != null) {
         value = embedded
     } else {
         value = value.replace(KEY_PREFIX_REGEX, "")
@@ -53,7 +57,8 @@ fun normalizeAiBaseUrl(raw: String): String {
             value = "https://$value"
         }
     }
-    value = value.trimEnd('/', '"', '\'', '`', ',', ';')
+    value = if (IosOriginPolicy.enforced) value.trimEnd('/')
+        else value.trimEnd('/', '"', '\'', '`', ',', ';')
     val suffix = when {
         value.endsWith("/chat/completions", ignoreCase = true) -> "/chat/completions"
         value.endsWith("/models", ignoreCase = true) -> "/models"
@@ -66,6 +71,7 @@ fun normalizeAiBaseUrl(raw: String): String {
 fun isValidAiBaseUrl(raw: String): Boolean {
     val normalized = normalizeAiBaseUrl(raw)
     if (normalized.isBlank()) return false
+    if (IosOriginPolicy.enforced) return IosOriginPolicy.host(normalized) != null
     val parsed = ParsedUrl.parse("$normalized/")
     if (parsed.scheme != "http" && parsed.scheme != "https") return false
     val hostOnly = parsed.host.substringBefore(':')
@@ -77,13 +83,15 @@ fun isValidAiBaseUrl(raw: String): Boolean {
 
 fun AiEndpoint.normalized(): AiEndpoint = copy(
     name = name.trim(),
-    baseUrl = normalizeAiBaseUrl(baseUrl),
+    // Keep an invalid legacy address editable, but never activate or send to it.
+    baseUrl = normalizeAiBaseUrl(baseUrl).ifBlank { if (IosOriginPolicy.enforced) baseUrl.trim() else "" },
     apiKey = apiKey.trim(),
     model = model.trim(),
 )
 
 fun AiEndpoint.isReady(): Boolean =
-    id.isNotBlank() && baseUrl.isNotBlank() && model.isNotBlank()
+    id.isNotBlank() && baseUrl.isNotBlank() && model.isNotBlank() &&
+        (!IosOriginPolicy.enforced || isValidAiBaseUrl(baseUrl))
 
 /**
  * Активный endpoint нужен кнопке молнии в ЦДЗ. Если он выбран, но модель

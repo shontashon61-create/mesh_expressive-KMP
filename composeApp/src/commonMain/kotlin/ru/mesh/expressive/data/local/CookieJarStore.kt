@@ -1,5 +1,6 @@
 package ru.mesh.expressive.data.local
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ru.mesh.expressive.data.remote.meshJson
@@ -87,8 +88,12 @@ object CookieJarStore {
     suspend fun collect(sessionManager: SessionManager): Map<String, String> =
         withContext(Dispatchers.Main) {
             val cookies = LinkedHashMap<String, String>()
-            cookies.putAll(parseAuthCookies(sessionManager.authCookies))
+            // Legacy jars have no origin metadata. They cannot be rebound to a new iOS request.
+            if (!IosOriginPolicy.enforced) cookies.putAll(parseAuthCookies(sessionManager.authCookies))
             val region = runCatching { sessionManager.getActiveRegion() }.getOrNull()
+            if (IosOriginPolicy.enforced &&
+                (region == null || !IosOriginPolicy.isPreset(region) || region.isGosuslugiProvider)
+            ) return@withContext emptyMap()
             val urls = buildList {
                 addAll(cookieUrls)
                 region?.let {
@@ -98,7 +103,7 @@ object CookieJarStore {
             }.map { it.trim().trimEnd('/') }
                 .filter { it.startsWith("http://") || it.startsWith("https://") }
                 .distinct()
-            runCatching {
+            if (!IosOriginPolicy.enforced) runCatching {
                 cookies.putAll(collectPlatformWebViewCookies(urls))
             }
             mergeWebLoginCookies(

@@ -1,5 +1,6 @@
 package ru.mesh.expressive.data.repository
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import kotlinx.coroutines.Dispatchers
@@ -100,6 +101,7 @@ class CdzSolveClient private constructor(
         CdzReadApi(httpClient, BASE)
     }
 
+    private val version = sessionManager.sessionVersion
     private val jar = LinkedHashMap<String, String>()
     private var auth: SessionAuth? = null
 
@@ -118,7 +120,7 @@ class CdzSolveClient private constructor(
             jar.putAll(CookieJarStore.collect(sessionManager))
         }
         if (jar.isEmpty()) {
-            throw CdzSolveException("Нет cookie-сессии МЭШ. Войдите заново через QR или cookie.")
+            throw CdzSolveException("Нет активной сессии МЭШ. Войдите заново.")
         }
         auth = establishSession(pageUrl) ?: auth
         if (auth == null) {
@@ -143,7 +145,9 @@ class CdzSolveClient private constructor(
 
     private fun persistCookies() {
         if (jar.isNotEmpty()) {
-            sessionManager.authCookies = meshJson.encodeToString(jar)
+            if (!sessionManager.withCurrentSession(version) {
+                sessionManager.authCookies = meshJson.encodeToString(jar)
+            }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
         }
     }
 
@@ -164,7 +168,16 @@ class CdzSolveClient private constructor(
         if (!sessionRefreshed) {
             jar.remove("Session-Id-External")
             jar.remove("Session-Eom-Profile")
+            if (IosOriginPolicy.enforced) {
+                // A failed material-session refresh must not send its cookies back to school.
+                jar.clear()
+                jar.putAll(CookieJarStore.collect(sessionManager))
+            }
             val boot = CdzSessionBootstrap.bootstrap(cookies = jar, client = httpClient)
+            if (IosOriginPolicy.enforced && boot == null) {
+                jar.clear()
+                return null
+            }
             if (boot != null) {
                 jar.putAll(boot.cookies)
                 if (!boot.token.isNullOrBlank()) eomToken = boot.token
@@ -176,6 +189,9 @@ class CdzSolveClient private constructor(
             }
         }
 
+        if (IosOriginPolicy.enforced && eomToken.isNullOrBlank() && jar["aupd_token"].isNullOrBlank()) {
+            return null
+        }
         val token: String? = eomToken
             ?: jar["aupd_token"]?.takeIf { it.isNotBlank() }
             ?: sessionManager.authToken

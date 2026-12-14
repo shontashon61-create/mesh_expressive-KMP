@@ -1,5 +1,6 @@
 package ru.mesh.expressive.data.local
 
+import ru.mesh.expressive.data.remote.IosOriginPolicy
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -105,11 +106,17 @@ object CdzSessionBootstrap {
         var callbackState: String? = null
 
         for (hop in 0 until 8) {
+            if (IosOriginPolicy.enforced && IosOriginPolicy.host(current) != IosOriginPolicy.host(SCHOOL)) {
+                return@withContext null
+            }
             val response = get(client, current, cookies, HTML_ACCEPT) ?: return@withContext null
             if (response.status !in 200..399) return@withContext null
             val next = response.location ?: metaRefreshUrl(response.body) ?: return@withContext null
             val resolved = resolveUrl(current, next)
             if (isUchebnikAuth(resolved)) {
+                if (IosOriginPolicy.enforced && IosOriginPolicy.host(resolved) != IosOriginPolicy.host(BASE)) {
+                    return@withContext null
+                }
                 val pair = codeAndState(resolved) ?: return@withContext null
                 code = pair.first
                 callbackState = pair.second
@@ -122,13 +129,19 @@ object CdzSessionBootstrap {
         val freshState = callbackState ?: return@withContext null
         if (freshState != state) return@withContext null
 
+        // A distinct service starts with an empty jar; do not replay school cookies.
+        val callbackCookies = if (IosOriginPolicy.enforced) mutableMapOf<String, String>() else cookies
         val callback = get(
             client,
             callbackUrl(freshState, freshCode),
-            cookies,
+            callbackCookies,
             "application/json, text/plain, */*"
         ) ?: return@withContext null
         if (callback.status !in 200..299) return@withContext null
+        if (IosOriginPolicy.enforced) {
+            cookies.clear()
+            cookies.putAll(callbackCookies)
+        }
 
         val body = callback.body.trim()
         val token = body.takeIf { looksLikeJwt(it) }

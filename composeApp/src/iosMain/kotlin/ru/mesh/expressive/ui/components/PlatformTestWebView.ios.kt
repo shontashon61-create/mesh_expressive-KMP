@@ -16,9 +16,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.ObjCSignatureOverride
+import platform.CoreGraphics.CGRectMake
 import platform.Foundation.NSHTTPCookie
 import platform.Foundation.NSHTTPCookieDomain
-import platform.Foundation.NSHTTPCookieMaximumAge
 import platform.Foundation.NSHTTPCookieName
 import platform.Foundation.NSHTTPCookiePath
 import platform.Foundation.NSHTTPCookieSecure
@@ -29,10 +29,16 @@ import platform.Foundation.NSURL
 import platform.Foundation.NSURLRequest
 import platform.WebKit.WKHTTPCookieStore
 import platform.WebKit.WKNavigation
+import platform.WebKit.WKNavigationAction
+import platform.WebKit.WKNavigationActionPolicy
 import platform.WebKit.WKNavigationDelegateProtocol
 import platform.WebKit.WKUserScript
 import platform.WebKit.WKUserScriptInjectionTime
 import platform.WebKit.WKWebView
+import platform.WebKit.WKWebViewConfiguration
+import platform.WebKit.WKWebsiteDataStore
+import ru.mesh.expressive.data.remote.IosOriginPolicy
+import ru.mesh.expressive.data.remote.RegionRegistry
 
 @Composable
 actual fun rememberPlatformTestWebViewController(): PlatformTestWebViewController {
@@ -89,20 +95,16 @@ actual fun PlatformTestWebView(
     ) {
         UIKitView(
             factory = {
-                val webView = WKWebView()
-                webViewRef = webView
-
-                val cookieTargets = listOf(
-                    apiSchoolUrl,
-                    apiBaseUrl,
-                    "https://school.mos.ru",
-                    "https://uchebnik.mos.ru"
-                ).distinct()
-                val allowedHosts = if (authToken.isNotBlank()) {
-                    cookieTargets.mapNotNull(::hostFor).toSet()
-                } else {
-                    emptySet()
+                val region = RegionRegistry.currentRegion
+                val approved = IosOriginPolicy.webHosts(region)
+                val pageHost = IosOriginPolicy.host(url)?.takeIf { it in approved }
+                val config = WKWebViewConfiguration().apply {
+                    // Do not seed or reuse global WebKit cookies across profiles or regions.
+                    websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore()
                 }
+                val webView = WKWebView(frame = CGRectMake(0.0, 0.0, 0.0, 0.0), configuration = config)
+                webViewRef = webView
+                val allowedHosts = setOfNotNull(pageHost)
                 webView.configuration.userContentController.addUserScript(
                     WKUserScript(
                         buildDocumentStartScript(allowedHosts, isDarkTheme),
@@ -112,6 +114,7 @@ actual fun PlatformTestWebView(
                 )
 
                 val delegate = MeshTestWebViewNavigationDelegate(
+                    approvedHosts = approved,
                     onProgress = { value -> progressState.value(value) },
                     onLoading = { value -> loadingState.value(value) },
                     onError = { value -> errorState.value(value) }
@@ -120,23 +123,28 @@ actual fun PlatformTestWebView(
                 navigationDelegateRef = delegate
 
                 val requestUrl = NSURL.URLWithString(url)
-                if (requestUrl == null) {
+                if (requestUrl == null || pageHost == null || requestUrl.host?.lowercase() != pageHost ||
+                    region.apiSchoolUrl != apiSchoolUrl || region.apiBaseUrl != apiBaseUrl ||
+                    region.isGosuslugiProvider != isGosuslugiProvider || region.isCollege != isCollege
+                ) {
                     loadingState.value(false)
                     progressState.value(0)
-                    errorState.value("Некорректная ссылка для теста")
+                    errorState.value("Не удалось подтвердить адрес задания для выбранного региона")
                 } else {
                     loadingState.value(true)
                     progressState.value(0)
-                    val cookieSpecs = buildCookieSpecs(
+                    val cookieSpecs = if (pageHost == region.apiHost || pageHost == region.portalHost ||
+                        pageHost == "uchebnik.mos.ru"
+                    ) buildCookieSpecs(
                         authToken = authToken,
                         contingentGuid = contingentGuid,
                         isCollege = isCollege,
-                        apiSchoolUrl = apiSchoolUrl,
-                        apiBaseUrl = apiBaseUrl,
+                        pageHost = pageHost,
+                        isGosuslugiProvider = isGosuslugiProvider,
                         epguSessionId = epguSessionId,
                         epguAccessToken = epguAccessToken,
                         epguUserId = epguUserId
-                    )
+                    ) else emptyList()
                     loadAfterCookies(webView, requestUrl, cookieSpecs)
                 }
                 webView
@@ -157,79 +165,29 @@ actual fun PlatformTestWebView(
 private data class TestWebCookie(
     val name: String,
     val value: String,
-    val domain: String,
-    val secure: Boolean = true,
-    val expiresImmediately: Boolean = false
+    val domain: String
 )
-
-private val meshCookieRoots = listOf(
-    "mos.ru",
-    "mosreg.ru",
-    "tatar.ru",
-    "admoblkaluga.ru",
-    "05edu.ru",
-    "72to.ru",
-    "yanao.ru",
-    "edu35.ru",
-    "mso51.ru",
-    "tvobr.ru",
-    "edurb.ru"
-)
-
-private fun hostFor(url: String): String? =
-    NSURL.URLWithString(url)?.host?.lowercase()?.takeIf { it.isNotBlank() }
-
-private fun meshCookieDomain(host: String): String? =
-    meshCookieRoots.firstOrNull { root -> host == root || host.endsWith(".$root") }?.let { ".$it" }
 
 private fun buildCookieSpecs(
     authToken: String,
     contingentGuid: String,
     isCollege: Boolean,
-    apiSchoolUrl: String,
-    apiBaseUrl: String,
+    pageHost: String,
+    isGosuslugiProvider: Boolean,
     epguSessionId: String,
     epguAccessToken: String,
     epguUserId: String
-): List<TestWebCookie> {
-    val cookies = mutableListOf<TestWebCookie>()
-    val epguSession = epguSessionId.trim()
-    val epguToken = epguAccessToken.trim()
-    val epguUser = epguUserId.trim()
-    if (epguSession.isNotBlank() || epguToken.isNotBlank() || epguUser.isNotBlank()) {
-        if (epguSession.isNotBlank()) cookies += TestWebCookie("sp_session", epguSession, ".gosuslugi.ru")
-        if (epguToken.isNotBlank()) cookies += TestWebCookie("acc_t", epguToken, ".gosuslugi.ru")
-        if (epguUser.isNotBlank()) cookies += TestWebCookie("u", epguUser, ".gosuslugi.ru")
+): List<TestWebCookie> = buildList {
+    // Only the original document's verified host gets app cookies, never a parent domain.
+    if (isGosuslugiProvider) {
+        if (epguSessionId.isNotBlank()) add(TestWebCookie("sp_session", epguSessionId.trim(), pageHost))
+        if (epguAccessToken.isNotBlank()) add(TestWebCookie("acc_t", epguAccessToken.trim(), pageHost))
+        if (epguUserId.isNotBlank()) add(TestWebCookie("u", epguUserId.trim(), pageHost))
+    } else if (authToken.isNotBlank()) {
+        add(TestWebCookie("aupd_token", authToken, pageHost))
+        add(TestWebCookie("aupd_current_role", if (isCollege) "2:32" else "2:1", pageHost))
+        if (contingentGuid.isNotBlank()) add(TestWebCookie("student_person_id", contingentGuid, pageHost))
     }
-
-    if (authToken.isNotBlank()) {
-        val targets = listOf(
-            apiSchoolUrl,
-            apiBaseUrl,
-            "https://school.mos.ru",
-            "https://uchebnik.mos.ru"
-        ).distinct()
-        val rolePair = if (isCollege) "2:32" else "2:1"
-        targets.mapNotNull(::hostFor).forEach { host ->
-            val sharedDomain = meshCookieDomain(host)
-            val clearDomains = buildList {
-                add(host)
-                if (sharedDomain != null && sharedDomain != host) add(sharedDomain)
-            }
-            clearDomains.forEach { domain ->
-                cookies += TestWebCookie("auth_token", "", domain, expiresImmediately = true)
-                cookies += TestWebCookie("token", "", domain, expiresImmediately = true)
-            }
-            val cookieDomain = sharedDomain ?: host
-            cookies += TestWebCookie("aupd_token", authToken, cookieDomain)
-            cookies += TestWebCookie("aupd_current_role", rolePair, cookieDomain)
-            if (contingentGuid.isNotBlank()) {
-                cookies += TestWebCookie("student_person_id", contingentGuid, cookieDomain)
-            }
-        }
-    }
-
-    return cookies.distinct()
 }
 
 private fun toNativeCookie(spec: TestWebCookie): NSHTTPCookie? {
@@ -239,8 +197,7 @@ private fun toNativeCookie(spec: TestWebCookie): NSHTTPCookie? {
         NSHTTPCookieDomain to spec.domain,
         NSHTTPCookiePath to "/"
     )
-    if (spec.secure) properties[NSHTTPCookieSecure] = "TRUE"
-    if (spec.expiresImmediately) properties[NSHTTPCookieMaximumAge] = "0"
+    properties[NSHTTPCookieSecure] = "TRUE"
     return NSHTTPCookie.cookieWithProperties(properties)
 }
 
@@ -299,10 +256,31 @@ private fun buildThemeScript(isDarkTheme: Boolean): String {
 }
 
 private class MeshTestWebViewNavigationDelegate(
+    private val approvedHosts: Set<String>,
     private val onProgress: (Int) -> Unit,
     private val onLoading: (Boolean) -> Unit,
     private val onError: (String?) -> Unit
 ) : NSObject(), WKNavigationDelegateProtocol {
+    @ObjCSignatureOverride
+    override fun webView(
+        webView: WKWebView,
+        decidePolicyForNavigationAction: WKNavigationAction,
+        decisionHandler: (WKNavigationActionPolicy) -> Unit
+    ) {
+        val target = decidePolicyForNavigationAction.request.URL
+        val host = target?.absoluteString?.let(IosOriginPolicy::host)
+        if (host != null && host in approvedHosts && target?.host?.lowercase() == host) {
+            decisionHandler(WKNavigationActionPolicy.WKNavigationActionPolicyAllow)
+        } else {
+            decisionHandler(WKNavigationActionPolicy.WKNavigationActionPolicyCancel)
+            if (decidePolicyForNavigationAction.targetFrame?.mainFrame != false) {
+                onLoading(false)
+                onProgress(0)
+                onError("Переход на неподтверждённый адрес задания отменён")
+            }
+        }
+    }
+
     @ObjCSignatureOverride
     override fun webView(webView: WKWebView, didStartProvisionalNavigation: WKNavigation?) {
         onError(null)

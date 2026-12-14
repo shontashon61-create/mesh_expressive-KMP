@@ -33,6 +33,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import ru.mesh.expressive.data.local.SessionManager
+import ru.mesh.expressive.util.DiagnosticEvent
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 
 @Serializable
@@ -532,8 +533,7 @@ data class EpguMarketplaceExtLinkRequest(
     @SerialName("student_oid") val studentOid: Long? = null,
     @SerialName("kid_id") val kidId: Long? = null,
     @SerialName("mdm_id") val mdmId: String,
-    @SerialName("external_link") val externalLink: String,
-    @SerialName("has_agreement") val hasAgreement: Boolean? = true
+    @SerialName("external_link") val externalLink: String
 )
 
 @Serializable
@@ -548,8 +548,7 @@ data class EpguMarketplaceQrRequest(
     @SerialName("student_oid") val studentOid: Long? = null,
     @SerialName("mdm_id") val mdmId: String,
     @SerialName("kid_id") val kidId: Long? = null,
-    @SerialName("order_link") val orderLink: String,
-    @SerialName("has_agreement") val hasAgreement: Boolean? = true
+    @SerialName("order_link") val orderLink: String
 )
 
 @Serializable
@@ -839,7 +838,7 @@ class GosuslugiApiService(
             val respHeaders = resp.headers.entries().associate { it.key to it.value }
             if (status !in 200..399) {
                 val snippet = runCatching { resp.bodyAsText() }.getOrDefault("")
-                RegionDiagnosticsLog.log("EPGU_HTTP", "${method.value} /$path -> $status ${snippet.take(512).replace("\n", " ")}")
+                RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_HTTP_FAILED, status)
                 return ApiResponse(statusCode = status, data = null, errorText = snippet, headers = respHeaders)
             }
 
@@ -858,7 +857,7 @@ class GosuslugiApiService(
             }
             ApiResponse(statusCode = status, data = parsed, headers = respHeaders)
         } catch (e: Exception) {
-            RegionDiagnosticsLog.log("EPGU_HTTP_ERR", "${method.value} /$path -> ${e::class.simpleName}: ${e.message}")
+            RegionDiagnosticsLog.log(DiagnosticEvent.EPGU_HTTP_FAILED)
             ApiResponse(statusCode = 0, data = null, errorText = e.message)
         }
     }

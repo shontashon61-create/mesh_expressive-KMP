@@ -25,7 +25,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import ru.mesh.expressive.data.local.SessionManager
-import ru.mesh.expressive.data.local.TokenUtils
+import ru.mesh.expressive.util.DiagnosticEvent
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -177,6 +177,7 @@ class OAuthManager(
         checkTtl: Boolean = false,
         forceReRegister: Boolean = false
     ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val version = sessionManager.sessionVersion
         registerMutex.withLock {
             val currentDeviceType = getDeviceTypeForOAuth()
             val existingClientId = if (isCollege) sessionManager.oauthClientIdPo else sessionManager.oauthClientId
@@ -215,27 +216,26 @@ class OAuthManager(
             }
             val respBody = response.bodyAsText()
             if (!response.status.isSuccess()) {
-                RegionDiagnosticsLog.log(
-                    "OAUTH_REG",
-                    "register (po=$isCollege, dev=$currentDeviceType) -> HTTP ${response.status.value} ${respBody.take(160)}"
-                )
-                throw IllegalStateException("Ошибка регистрации клиента OAuth: HTTP ${response.status.value} $respBody")
+                RegionDiagnosticsLog.log(DiagnosticEvent.REGISTER_FAILED, response.status.value)
+                throw IllegalStateException("Ошибка регистрации клиента OAuth: HTTP ${response.status.value}")
             }
             if (respBody.isBlank()) {
                 throw IllegalStateException("Пустой ответ от сервера регистрации")
             }
             val parsed = meshJson.decodeFromString<RegisterResponse>(respBody)
-            if (isCollege) {
-                sessionManager.oauthClientIdPo = parsed.clientId
-                sessionManager.oauthClientSecretPo = parsed.clientSecret
-                sessionManager.oauthClientRegisteredAtPo = now
-                sessionManager.oauthClientDeviceTypePo = currentDeviceType
-            } else {
-                sessionManager.oauthClientId = parsed.clientId
-                sessionManager.oauthClientSecret = parsed.clientSecret
-                sessionManager.oauthClientRegisteredAt = now
-                sessionManager.oauthClientDeviceType = currentDeviceType
-            }
+            if (!sessionManager.withCurrentSession(version) {
+                if (isCollege) {
+                    sessionManager.oauthClientIdPo = parsed.clientId
+                    sessionManager.oauthClientSecretPo = parsed.clientSecret
+                    sessionManager.oauthClientRegisteredAtPo = now
+                    sessionManager.oauthClientDeviceTypePo = currentDeviceType
+                } else {
+                    sessionManager.oauthClientId = parsed.clientId
+                    sessionManager.oauthClientSecret = parsed.clientSecret
+                    sessionManager.oauthClientRegisteredAt = now
+                    sessionManager.oauthClientDeviceType = currentDeviceType
+                }
+            }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
             Pair(parsed.clientId, parsed.clientSecret)
         }
     }
@@ -244,6 +244,7 @@ class OAuthManager(
         useEsia: Boolean = true,
         attemptGeneration: Long? = null
     ): Result<String> = withContext(Dispatchers.IO) {
+        val version = sessionManager.sessionVersion
         try {
             val region = sessionManager.getActiveRegion()
             val state = Uuid.random().toString()
@@ -273,14 +274,16 @@ class OAuthManager(
                 if (attemptGeneration != null && sessionManager.oauthAttemptGeneration != attemptGeneration) {
                     throw CancellationException("OAuth attempt superseded")
                 }
-                sessionManager.oauthCodeVerifier = codeVerifier
-                sessionManager.oauthState = state
+                if (!sessionManager.withCurrentSession(version) {
+                    sessionManager.oauthCodeVerifier = codeVerifier
+                    sessionManager.oauthState = state
+                }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
             }
             Result.success(authUrl)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            RegionDiagnosticsLog.log("OAUTH_URL", "buildAuthUrl failed: ${e::class.simpleName}: ${e.message}")
+            RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_URL_FAILED)
             Result.failure(e)
         }
     }
@@ -305,9 +308,10 @@ class OAuthManager(
         uriString: String,
         attemptGeneration: Long? = null
     ): Result<String> = withContext(Dispatchers.IO) {
+        val version = sessionManager.sessionVersion
         try {
             val uri = ParsedUrl.parse(uriString)
-            RegionDiagnosticsLog.log("OAUTH", "step=1/3 redirect received: ${uri.scheme}://${uri.host}")
+            RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_CALLBACK)
             val state = uri.getQueryParameter("state")?.takeIf { it.isNotBlank() }
             val attempt = withContext(Dispatchers.Main) {
                 if (attemptGeneration != null && sessionManager.oauthAttemptGeneration != attemptGeneration) {
@@ -324,7 +328,7 @@ class OAuthManager(
                 }
             }
             if (attempt == null) {
-                RegionDiagnosticsLog.log("OAUTH_REDIRECT", "State mismatch")
+                RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_STATE_MISMATCH)
                 return@withContext Result.failure(IllegalStateException("Несовпадение параметра state (CSRF защита)"))
             }
 
@@ -340,7 +344,7 @@ class OAuthManager(
 
             val code = uri.getQueryParameter("code")?.takeIf { it.isNotBlank() }
                 ?: run {
-                    RegionDiagnosticsLog.log("OAUTH_REDIRECT", "Missing 'code' param on redirect: ${uri.scheme}://${uri.host}")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_CODE_MISSING)
                     return@withContext Result.failure(IllegalArgumentException("Параметр 'code' отсутствует в ссылке возврата"))
                 }
 
@@ -356,35 +360,37 @@ class OAuthManager(
                 val resp = httpClient.get(tokenUrl)
                 val respBody = resp.bodyAsText()
                 if (!resp.status.isSuccess()) {
-                    RegionDiagnosticsLog.log("OAUTH_REGION", "v3/auth/token -> HTTP ${resp.status.value} ${respBody.take(160)}")
-                    return@withContext Result.failure(IllegalStateException("Ошибка авторизации региона (${region.shortName}): HTTP ${resp.status.value} $respBody"))
+                    RegionDiagnosticsLog.log(DiagnosticEvent.REGION_LOGIN_FAILED, resp.status.value)
+                    return@withContext Result.failure(IllegalStateException("Ошибка авторизации региона (${region.shortName}): HTTP ${resp.status.value}"))
                 }
 
                 val (meshToken, meshRefreshToken, meshProfileId) = parseMeshAuthJson(respBody)
                 if (meshToken.isNullOrBlank()) {
-                    RegionDiagnosticsLog.log("OAUTH_REGION", "v3/auth/token missing token: ${respBody.take(160)}")
-                    return@withContext Result.failure(IllegalStateException("Сервер региона не вернул токен: $respBody"))
+                    RegionDiagnosticsLog.log(DiagnosticEvent.REGION_LOGIN_INCOMPLETE)
+                    return@withContext Result.failure(IllegalStateException("Сервер региона не вернул токен."))
                 }
 
                 withContext(Dispatchers.Main) {
                     if (attemptGeneration != null && sessionManager.oauthAttemptGeneration != attemptGeneration) {
                         throw CancellationException("OAuth attempt superseded")
                     }
-                    sessionManager.clearSessionIdentity(clearProfileId = true)
-                    sessionManager.mosAccessToken = null
-                    sessionManager.mosRefreshToken = null
-                    sessionManager.meshRefreshToken = meshRefreshToken?.takeIf { it.isNotBlank() }
-                    sessionManager.authToken = meshToken
-                    if (!meshProfileId.isNullOrBlank()) {
-                        sessionManager.profileId = meshProfileId
-                    }
+                    if (!sessionManager.withCurrentSession(version) {
+                        sessionManager.clearSessionIdentity(clearProfileId = true)
+                        sessionManager.mosAccessToken = null
+                        sessionManager.mosRefreshToken = null
+                        sessionManager.meshRefreshToken = meshRefreshToken?.takeIf { it.isNotBlank() }
+                        sessionManager.authToken = meshToken
+                        if (!meshProfileId.isNullOrBlank()) {
+                            sessionManager.profileId = meshProfileId
+                        }
+                    }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
                 }
                 return@withContext Result.success(meshToken)
             }
 
             val effectiveCodeVerifier = codeVerifier
                 ?: run {
-                    RegionDiagnosticsLog.log("OAUTH_TE", "Missing code_verifier in session")
+                    RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_VERIFIER_MISSING)
                     return@withContext Result.failure(IllegalStateException("Параметр code_verifier отсутствует в сессии"))
                 }
 
@@ -414,10 +420,7 @@ class OAuthManager(
                     teSuccess = true
                     break
                 } else {
-                    RegionDiagnosticsLog.log(
-                        "OAUTH_TE",
-                        "oauth/te (po=$isCollege, attempt=$attempt) -> HTTP ${tokenResponse.status.value} ${mosTokenJson.take(160)}"
-                    )
+                    RegionDiagnosticsLog.log(DiagnosticEvent.CODE_EXCHANGE_FAILED, tokenResponse.status.value)
                     val isClientRejected = tokenResponse.status.value in listOf(400, 401) && (
                         mosTokenJson.contains("invalid_client", ignoreCase = true) ||
                             mosTokenJson.contains("unauthorized_client", ignoreCase = true)
@@ -426,7 +429,7 @@ class OAuthManager(
                         clearClientCredentials(isCollege)
                     } else {
                         return@withContext Result.failure(
-                            IllegalStateException("Ошибка обмена кода mos.ru: HTTP ${tokenResponse.status.value} $mosTokenJson")
+                            IllegalStateException("Ошибка обмена кода mos.ru: HTTP ${tokenResponse.status.value}")
                         )
                     }
                 }
@@ -437,7 +440,7 @@ class OAuthManager(
             }
 
             val mosTokens = meshJson.decodeFromString<MosTokenResponse>(mosTokenJson)
-            RegionDiagnosticsLog.log("OAUTH", "step=2/3 mos.ru token ok, calling $MESH_AUTH_ENDPOINT")
+            RegionDiagnosticsLog.log(DiagnosticEvent.CODE_EXCHANGED)
 
             val meshRequestBody = MeshAuthRequest(
                 payload = MeshAuthPayload(mosAccessToken = mosTokens.accessToken)
@@ -448,10 +451,7 @@ class OAuthManager(
             }
             val meshRespJson = meshResponse.bodyAsText()
             if (!meshResponse.status.isSuccess()) {
-                RegionDiagnosticsLog.log(
-                    "OAUTH_MESH",
-                    "v3/auth/sudir/auth (po=$isCollege) -> HTTP ${meshResponse.status.value} ${meshRespJson.take(160)}"
-                )
+                RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_FAILED, meshResponse.status.value)
                 val friendlyMsg = if (meshResponse.status.value in 400..499) {
                     mapAupdErrorMessage(meshResponse.status.value, meshRespJson)
                 } else {
@@ -462,39 +462,39 @@ class OAuthManager(
 
             val (meshToken, meshRefreshToken, meshProfileId) = parseMeshAuthJson(meshRespJson)
             if (meshToken.isNullOrBlank()) {
-                RegionDiagnosticsLog.log("OAUTH_MESH", "v3/auth/sudir/auth missing mesh token: ${meshRespJson.take(160)}")
-                return@withContext Result.failure(IllegalStateException("Сервер не вернул токен МЭШ: $meshRespJson"))
+                RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_INCOMPLETE)
+                return@withContext Result.failure(IllegalStateException("Сервер не вернул токен МЭШ."))
             }
 
             withContext(Dispatchers.Main) {
                 if (attemptGeneration != null && sessionManager.oauthAttemptGeneration != attemptGeneration) {
                     throw CancellationException("OAuth attempt superseded")
                 }
-                sessionManager.clearSessionIdentity(clearProfileId = true)
-                sessionManager.oauthClientScopeIsCollege = isCollege
-                sessionManager.mosAccessToken = mosTokens.accessToken
-                sessionManager.mosRefreshToken = mosTokens.refreshToken
-                sessionManager.meshRefreshToken = meshRefreshToken?.takeIf { it.isNotBlank() }
-                sessionManager.authToken = meshToken
-                if (!meshProfileId.isNullOrBlank()) {
-                    sessionManager.profileId = meshProfileId
-                }
+                if (!sessionManager.withCurrentSession(version) {
+                    sessionManager.clearSessionIdentity(clearProfileId = true)
+                    sessionManager.oauthClientScopeIsCollege = isCollege
+                    sessionManager.mosAccessToken = mosTokens.accessToken
+                    sessionManager.mosRefreshToken = mosTokens.refreshToken
+                    sessionManager.meshRefreshToken = meshRefreshToken?.takeIf { it.isNotBlank() }
+                    sessionManager.authToken = meshToken
+                    if (!meshProfileId.isNullOrBlank()) {
+                        sessionManager.profileId = meshProfileId
+                    }
+                }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
             }
-            RegionDiagnosticsLog.log(
-                "OAUTH_OK",
-                "login success (po=$isCollege, ${TokenUtils.describeJwtForDiagnostics(meshToken)})"
-            )
+            RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_OK)
 
             Result.success(meshToken)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            RegionDiagnosticsLog.log("OAUTH_ERR", "handleAuthRedirect failed: ${e::class.simpleName}: ${e.message}")
+            RegionDiagnosticsLog.log(DiagnosticEvent.LOGIN_FAILED)
             Result.failure(e)
         }
     }
 
     suspend fun refreshTokens(): Result<String> = withContext(Dispatchers.IO) {
+        val version = sessionManager.sessionVersion
         refreshMutex.withLock {
             try {
                 val region = sessionManager.getActiveRegion()
@@ -512,19 +512,20 @@ class OAuthManager(
                     if (response.status.isSuccess()) {
                         val (parsedToken, parsedRefresh, _) = parseMeshAuthJson(body)
                         if (!parsedToken.isNullOrBlank()) {
-                            sessionManager.authToken = parsedToken
-                            if (!parsedRefresh.isNullOrBlank()) {
-                                sessionManager.meshRefreshToken = parsedRefresh
-                            }
+                            if (!sessionManager.withCurrentSession(version) {
+                                sessionManager.authToken = parsedToken
+                                if (!parsedRefresh.isNullOrBlank()) {
+                                    sessionManager.meshRefreshToken = parsedRefresh
+                                }
+                            }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
                             return@withLock Result.success(parsedToken)
                         }
                     } else {
-                        RegionDiagnosticsLog.log(
-                            "TOKEN_REFRESH",
-                            "v3/token/refresh -> HTTP ${response.status.value} ${body.take(160)}"
-                        )
+                        RegionDiagnosticsLog.log(DiagnosticEvent.REFRESH_FAILED, response.status.value)
                         if (response.status.value in listOf(400, 401, 403)) {
-                            sessionManager.meshRefreshToken = null
+                            if (!sessionManager.withCurrentSession(version) {
+                                sessionManager.meshRefreshToken = null
+                            }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
                         }
                     }
                 }
@@ -554,11 +555,13 @@ class OAuthManager(
                         val mosTokenJson = tokenResponse.bodyAsText()
                         if (tokenResponse.status.isSuccess()) {
                             val mosTokens = meshJson.decodeFromString<MosTokenResponse>(mosTokenJson)
-                            sessionManager.oauthClientScopeIsCollege = clientIsCollege
-                            sessionManager.mosAccessToken = mosTokens.accessToken
-                            if (!mosTokens.refreshToken.isNullOrBlank()) {
-                                sessionManager.mosRefreshToken = mosTokens.refreshToken
-                            }
+                            if (!sessionManager.withCurrentSession(version) {
+                                sessionManager.oauthClientScopeIsCollege = clientIsCollege
+                                sessionManager.mosAccessToken = mosTokens.accessToken
+                                if (!mosTokens.refreshToken.isNullOrBlank()) {
+                                    sessionManager.mosRefreshToken = mosTokens.refreshToken
+                                }
+                            }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
 
                             val meshRequestBody = MeshAuthRequest(
                                 payload = MeshAuthPayload(mosAccessToken = mosTokens.accessToken)
@@ -571,46 +574,48 @@ class OAuthManager(
                             if (meshResponse.status.isSuccess()) {
                                 val (meshToken, meshRefreshToken, _) = parseMeshAuthJson(meshRespJson)
                                 if (!meshToken.isNullOrBlank()) {
-                                    sessionManager.authToken = meshToken
-                                    if (!meshRefreshToken.isNullOrBlank()) {
-                                        sessionManager.meshRefreshToken = meshRefreshToken
-                                    }
+                                    if (!sessionManager.withCurrentSession(version) {
+                                        sessionManager.authToken = meshToken
+                                        if (!meshRefreshToken.isNullOrBlank()) {
+                                            sessionManager.meshRefreshToken = meshRefreshToken
+                                        }
+                                    }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
                                     return@withLock Result.success(meshToken)
                                 }
                             } else {
-                                RegionDiagnosticsLog.log(
-                                    "TOKEN_REFRESH",
-                                    "v3/auth/sudir/auth -> HTTP ${meshResponse.status.value} ${meshRespJson.take(160)}"
-                                )
+                                RegionDiagnosticsLog.log(DiagnosticEvent.REFRESH_FAILED, meshResponse.status.value)
                             }
                         } else {
-                            RegionDiagnosticsLog.log(
-                                "TOKEN_REFRESH",
-                                "oauth/te (po=$clientIsCollege) -> HTTP ${tokenResponse.status.value} ${mosTokenJson.take(160)}"
-                            )
+                            RegionDiagnosticsLog.log(DiagnosticEvent.REFRESH_FAILED, tokenResponse.status.value)
                             if (mosTokenJson.contains("invalid_client", ignoreCase = true) ||
                                 mosTokenJson.contains("unauthorized_client", ignoreCase = true)
                             ) {
-                                if (clientIsCollege) {
-                                    sessionManager.oauthClientIdPo = null
-                                    sessionManager.oauthClientSecretPo = null
-                                } else {
-                                    sessionManager.oauthClientId = null
-                                    sessionManager.oauthClientSecret = null
-                                }
+                                if (!sessionManager.withCurrentSession(version) {
+                                    if (clientIsCollege) {
+                                        sessionManager.oauthClientIdPo = null
+                                        sessionManager.oauthClientSecretPo = null
+                                    } else {
+                                        sessionManager.oauthClientId = null
+                                        sessionManager.oauthClientSecret = null
+                                    }
+                                }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
                                 shouldTryOtherClient = true
                             } else if (tokenResponse.status.value == 400 && mosTokenJson.contains("invalid_grant", ignoreCase = true)) {
                                 shouldTryOtherClient = true
                                 clearedByAuthRejection = true
                             } else if (tokenResponse.status.value in listOf(400, 401, 403)) {
-                                sessionManager.mosRefreshToken = null
+                                if (!sessionManager.withCurrentSession(version) {
+                                    sessionManager.mosRefreshToken = null
+                                }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
                                 clearedByAuthRejection = true
                             }
                         }
                         if (!shouldTryOtherClient) break
                     }
                     if (clearedByAuthRejection) {
-                        sessionManager.mosRefreshToken = null
+                        if (!sessionManager.withCurrentSession(version) {
+                            sessionManager.mosRefreshToken = null
+                        }) throw kotlinx.coroutines.CancellationException("Сессия изменилась")
                     }
                 }
 

@@ -36,6 +36,7 @@ import ru.mesh.expressive.ui.viewmodel.RatingPeriodMode
 import ru.mesh.expressive.ui.platform.formatDecimal
 import ru.mesh.expressive.util.ProfileNameFormatter
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RatingScreen(viewModel: MeshMainViewModel) {
     val rating by viewModel.ratingInfo.collectAsState()
@@ -180,7 +181,8 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
                         if (effectiveClassRank > 0) {
                             Spacer(modifier = Modifier.height(14.dp))
 
-                            Row(
+                            FlowRow(
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
@@ -531,7 +533,7 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "Пока без оценок в четверти",
+                                text = "Нет данных в этом рейтинге",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -592,7 +594,11 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
                                         Text(
-                                            text = "ID: ${cm.gamificationId} • Не аттестован(а)",
+                                            text = if (cm.gamificationId.isBlank()) {
+                                                "Нет данных о месте"
+                                            } else {
+                                                "ID: ${cm.gamificationId} • Нет данных о месте"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                                         )

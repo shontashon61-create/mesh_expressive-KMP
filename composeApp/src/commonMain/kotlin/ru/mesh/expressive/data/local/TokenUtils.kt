@@ -71,18 +71,6 @@ object TokenUtils {
         return null
     }
 
-    fun describeJwtForDiagnostics(token: String?): String {
-        val obj = decodeJwtPayloadJson(token) ?: return "jwt=unparsed"
-        val roles = extractRoleIds(token).joinToString(",")
-        val audEl = obj["aud"]
-        val aud = ((audEl as? JsonPrimitive)?.contentOrNull ?: audEl?.toString()).orEmpty().take(40)
-        val iss = (obj["iss"] as? JsonPrimitive)?.contentOrNull.orEmpty().substringAfterLast("://").take(32)
-        val expVal = (obj["exp"] as? JsonPrimitive)?.longOrNull
-        val expSec = if (expVal != null) expVal - (Clock.System.now().toEpochMilliseconds() / 1000L) else null
-        val guid = extractPersonGuid(token)
-        return "roles=[$roles], iss=$iss, aud=$aud, guidLen=${guid?.length ?: 0}, ttlSec=${expSec ?: "?"}"
-    }
-
     fun isTokenValidAndNotExpired(token: String?): Boolean {
         if (token.isNullOrBlank() || token.length <= 20) return false
         if (isJwtExpired(token)) return false

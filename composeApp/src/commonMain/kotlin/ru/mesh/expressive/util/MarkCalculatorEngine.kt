@@ -78,10 +78,24 @@ data class SimulationResult(
     /** Marks that could not be counted ("4-", out of range, expired point on an unknown scale). */
     val droppedMarksCount: Int = 0,
     /** False when five-point thresholds do not apply (confirmed ten-point scale or average above 5). */
-    val fivePointForecast: Boolean = true
+    val fivePointForecast: Boolean = true,
+    /** No individual marks: we can show the server aggregate, but its divisor is unknown. */
+    val serverOnly: Boolean = false
 )
 
 object MarkCalculatorEngine {
+
+    fun choices(scale: GradeScale): List<Int> = when (scale) {
+        GradeScale.FIVE -> (5 downTo 2).toList()
+        GradeScale.TEN -> (10 downTo 1).toList()
+        GradeScale.UNKNOWN -> emptyList()
+    }
+
+    /** This local assumption never overwrites explicit grades or changes the real diary. */
+    fun forSimulation(subject: SubjectSummary, choice: GradeScale): SubjectSummary {
+        if (choice == GradeScale.UNKNOWN || subject.marks.any { it.scale != GradeScale.UNKNOWN }) return subject
+        return subject.copy(marks = subject.marks.map { it.copy(scale = choice) })
+    }
 
     fun buildInitialExistingMarks(subject: SubjectSummary): List<SimulatedExistingMark> =
         subject.marks.mapIndexed { index, mark ->
@@ -96,6 +110,7 @@ object MarkCalculatorEngine {
         limits: RoundingLimits
     ): SimulationResult {
         val scale = MarkScale.scaleOf(subject.marks)
+        val mixed = MarkScale.hasMixedScales(subject.marks)
         var baseSum = 0.0
         var baseWeight = 0.0
         var sum = 0.0
@@ -103,7 +118,14 @@ object MarkCalculatorEngine {
         var droppedCount = 0
 
         for (item in existingMarks) {
-            val w = if (showWeighted) item.original.weight.coerceAtLeast(0.1) else 1.0
+            val w = if (showWeighted) item.original.weight else 1.0
+            if (mixed || !w.isFinite() || w <= 0.0) {
+                val classification = MarkScale.classify(item.original)
+                if (!item.isExcluded && classification != MarkCount.NotNumeric &&
+                    classification != MarkCount.PendingPoint
+                ) droppedCount++
+                continue
+            }
             // Base uses the same marks and rules as the simulation, so an unchanged set gives delta 0.
             // (It used to be compared with the server average, which showed a fake delta.)
             val baseValue = MarkScale.countedValue(item.original)
@@ -120,29 +142,31 @@ object MarkCalculatorEngine {
             }
         }
 
-        // Fallback: the API sent an average but no marks list
-        if (existingMarks.isEmpty()) {
-            val fallback = subject.getEffectiveAverage(showWeighted)
-            if (fallback > 0.0) {
-                sum = fallback
-                weight = 1.0
-                baseSum = fallback
-                baseWeight = 1.0
-            }
+        // A server average is not one mark of weight 1. Without the divisor there is
+        // no defensible way to combine it with hypothetical marks or suggest a goal.
+        val server = subject.serverAverage?.takeIf {
+            existingMarks.isEmpty() && subject.marks.isEmpty() && it.isFinite() && it > 0.0
         }
 
         for (vm in virtualMarks) {
-            if (MarkScale.isInRange(vm.value, scale)) {
-                val w = if (showWeighted) vm.weight.coerceAtLeast(0.1) else 1.0
+            if (server != null) break
+            if (scale != GradeScale.UNKNOWN && MarkScale.isInRange(vm.value, scale)) {
+                val w = if (showWeighted) vm.weight else 1.0
+                if (!w.isFinite() || w <= 0.0) {
+                    droppedCount++
+                    continue
+                }
                 sum += vm.value * w
                 weight += w
+            } else {
+                droppedCount++
             }
         }
 
-        val baseAverage = if (baseWeight > 0.0) baseSum / baseWeight else 0.0
-        val simAverage = if (weight > 0.0) sum / weight else 0.0
-        val fivePointForecast = scale != GradeScale.TEN && baseAverage <= 5.0 && simAverage <= 5.0
-        val baseFinalMark = if (fivePointForecast) limits.resolveFinalMark(baseAverage) else 0
+        val baseAverage = server ?: if (baseWeight > 0.0) baseSum / baseWeight else 0.0
+        val simAverage = server ?: if (weight > 0.0) sum / weight else 0.0
+        val fivePointForecast = scale == GradeScale.FIVE && baseAverage <= 5.0 && simAverage > 0.0 && simAverage <= 5.0
+        val baseFinalMark = if (fivePointForecast && baseAverage > 0.0) limits.resolveFinalMark(baseAverage) else 0
         val simFinalMark = if (fivePointForecast) limits.resolveFinalMark(simAverage) else 0
         val delta = if (baseAverage > 0.0 && simAverage > 0.0) simAverage - baseAverage else 0.0
 
@@ -153,7 +177,7 @@ object MarkCalculatorEngine {
             it.isPointLike && !it.isExcluded && it.overrideValue == null && it.original.isPointExpired
         }
 
-        val goalHints = if (!fivePointForecast) emptyMap<Int, List<MarkCombinationHint>>() else buildGoalHints(
+        val goalHints = if (!fivePointForecast || server != null) emptyMap<Int, List<MarkCombinationHint>>() else buildGoalHints(
             sum = sum,
             weight = weight,
             simAverage = simAverage,
@@ -161,7 +185,7 @@ object MarkCalculatorEngine {
             limits = limits
         )
 
-        val safetyMargin = if (!fivePointForecast) null else buildSafetyMargin(
+        val safetyMargin = if (!fivePointForecast || server != null) null else buildSafetyMargin(
             sum = sum,
             weight = weight,
             simFinalMark = simFinalMark,
@@ -182,7 +206,8 @@ object MarkCalculatorEngine {
             safetyMargin = safetyMargin,
             scale = scale,
             droppedMarksCount = droppedCount,
-            fivePointForecast = fivePointForecast
+            fivePointForecast = fivePointForecast,
+            serverOnly = server != null
         )
     }
 
