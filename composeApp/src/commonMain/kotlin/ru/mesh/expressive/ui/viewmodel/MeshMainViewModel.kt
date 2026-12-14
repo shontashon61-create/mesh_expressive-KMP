@@ -2321,7 +2321,10 @@ class MeshMainViewModel(
                 repository.saveAuthToken(token)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (e: Exception) { AppLog.w("MeshMainViewModel.saveAuthToken", e) } finally {
+            } catch (e: Exception) {
+                AppLog.w("MeshMainViewModel.saveAuthToken", e)
+                showPlatformToast("Не удалось завершить вход. Проверьте сеть и попробуйте ещё раз")
+            } finally {
                 _isRefreshing.value = false
             }
         }
@@ -3461,7 +3464,10 @@ class MeshMainViewModel(
                 downloadAttachment(url, "attestation.pdf", openAfterDownload = true)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (e: Exception) { AppLog.w("MeshMainViewModel.downloadAttestationPdf", e) } finally {
+            } catch (e: Exception) {
+                AppLog.w("MeshMainViewModel.downloadAttestationPdf", e)
+                showPlatformToast("Не удалось скачать PDF аттестации")
+            } finally {
                 _isAttestationPdfDownloading.value = false
             }
         }

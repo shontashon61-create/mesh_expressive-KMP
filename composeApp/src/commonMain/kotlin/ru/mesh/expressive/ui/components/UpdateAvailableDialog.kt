@@ -35,6 +35,7 @@ fun UpdateAvailableDialog(
     var isDownloading by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var infoText by remember { mutableStateOf<String?>(null) }
     var needsPermission by remember { mutableStateOf(false) }
     var triggerInstallAfterPerm by remember { mutableStateOf(false) }
 
@@ -62,6 +63,7 @@ fun UpdateAvailableDialog(
         }
         isDownloading = true
         errorText = null
+        infoText = null
         progress = 0f
         scope.launch {
             val result = updater.downloadAndInstall(
@@ -72,7 +74,9 @@ fun UpdateAvailableDialog(
             isDownloading = false
             when (result) {
                 UpdateActionResult.Installed -> Unit
-                UpdateActionResult.ExportSheetOpened -> Unit
+                // iOS only hands the IPA to the share sheet; nothing is installed by the app itself.
+                UpdateActionResult.ExportSheetOpened -> infoText =
+                    "IPA скачан и открыт в меню «Поделиться». Автоматической установки нет: установите файл своим способом (например, через AltStore или Sideloadly)."
                 UpdateActionResult.NeedsPermission -> needsPermission = true
                 UpdateActionResult.FallbackBrowser -> onFallbackOpenBrowser(releaseInfo.htmlUrl)
                 is UpdateActionResult.Error -> errorText = result.message
@@ -225,6 +229,15 @@ fun UpdateAvailableDialog(
                             )
                         }
                     }
+                }
+
+                if (!infoText.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = infoText!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 if (!errorText.isNullOrBlank()) {
