@@ -9,8 +9,8 @@ import kotlinx.datetime.toLocalDateTime
 /**
  * Small in-memory log for errors that used to be swallowed by empty catch blocks.
  *
- * Keeps only the last [MAX_ENTRIES] lines, never throws and redacts anything that
- * looks like a token, cookie, session id or password before it is stored.
+ * Keeps only the last [MAX_ENTRIES] lines: timestamp, fixed call-site tag and error type.
+ * Exception messages, causes, request URLs and response bodies are never stored.
  * Cancellation is rethrown so coroutines keep stopping correctly (a withTimeout timeout is only logged).
  */
 object AppLog {
@@ -26,12 +26,7 @@ object AppLog {
         // A withTimeout timeout used to be swallowed by these catch blocks; keep that behaviour and only log it.
         if (error is CancellationException && error !is TimeoutCancellationException) throw error
         val type = error::class.simpleName ?: "Throwable"
-        val message = error.message?.takeIf { it.isNotBlank() }
-        record(tag, if (message == null) type else "$type: $message")
-    }
-
-    fun w(tag: String, message: String) {
-        record(tag, message)
+        record(tag, type)
     }
 
     fun clear() {

@@ -17,10 +17,12 @@ class AppLogTest {
     fun tearDown() = AppLog.clear()
 
     @Test
-    fun recordsExceptionTypeAndMessage() {
-        AppLog.w("Repo.fetch", IllegalStateException("boom"))
+    fun recordsOnlyCallSiteAndExceptionType() {
+        val cause = IllegalArgumentException("private request data")
+        AppLog.w("Repo.fetch", IllegalStateException("raw credential xyz", cause))
         val line = AppLog.entries.single()
-        assertTrue(line.contains("[Repo.fetch] IllegalStateException: boom"), line)
+        assertTrue(line.endsWith("[Repo.fetch] IllegalStateException"), line)
+        assertFalse(line.contains("raw credential") || line.contains("private request"), line)
     }
 
     @Test

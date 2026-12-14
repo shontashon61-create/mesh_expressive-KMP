@@ -68,6 +68,47 @@ import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
 import ru.mesh.expressive.util.ProfileNameFormatter
 import kotlin.math.roundToInt
 
+@Composable
+private fun AppDiagnosticsCard() {
+    val clipboard = LocalClipboardManager.current
+    var snapshot by remember { mutableStateOf<List<String>?>(null) }
+    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text("Диагностика приложения", style = MaterialTheme.typography.titleMedium)
+            Text("Время, место и тип ошибки. Без текста запросов и данных входа.",
+                style = MaterialTheme.typography.bodySmall)
+            FilledTonalButton(onClick = { snapshot = ru.mesh.expressive.util.AppLog.entries }) {
+                Text("Просмотреть")
+            }
+        }
+    }
+    snapshot?.let { entries ->
+        AlertDialog(
+            onDismissRequest = { snapshot = null },
+            title = { Text("Диагностика приложения") },
+            text = {
+                if (entries.isEmpty()) {
+                    Text("Ошибок пока нет")
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {
+                        items(entries.size) { index ->
+                            Text(entries[entries.lastIndex - index], style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(vertical = 4.dp))
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = entries.isNotEmpty(), onClick = {
+                    clipboard.setText(AnnotatedString(entries.joinToString("\n")))
+                    showPlatformToast("Диагностика скопирована")
+                }) { Text("Скопировать") }
+            },
+            dismissButton = { TextButton(onClick = { snapshot = null }) { Text("Закрыть") } }
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -1325,6 +1366,10 @@ fun SettingsScreen(
                     )
                 }
             }
+        }
+
+        item(key = "app_diagnostics") {
+            AppDiagnosticsCard()
         }
 
         // 8. Section: Система и о приложении
