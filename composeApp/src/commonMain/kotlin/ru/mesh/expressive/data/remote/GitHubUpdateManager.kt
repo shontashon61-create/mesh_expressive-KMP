@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import ru.mesh.expressive.util.AppLog
 
 data class GitHubReleaseInfo(
     val tagName: String,
@@ -91,8 +92,7 @@ class GitHubUpdateManager(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-        }
+        } catch (e: Exception) { AppLog.w("GitHubUpdateManager.checkForUpdates", e) }
         null
     }
 
@@ -110,8 +110,7 @@ class GitHubUpdateManager(
                 if (r > c) return true
                 if (r < c) return false
             }
-        } catch (_: Exception) {
-        }
+        } catch (e: Exception) { AppLog.w("GitHubUpdateManager.isNewerVersion", e) }
         return false
     }
 

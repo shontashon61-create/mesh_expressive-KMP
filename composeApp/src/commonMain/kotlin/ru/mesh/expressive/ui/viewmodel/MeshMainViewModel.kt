@@ -60,6 +60,7 @@ import ru.mesh.expressive.ui.platform.platformGetDownloadedFileNames
 import ru.mesh.expressive.ui.platform.platformOpenAttachment
 import ru.mesh.expressive.ui.platform.platformReadBytesFromUriOrPath
 import ru.mesh.expressive.ui.platform.showPlatformToast
+import ru.mesh.expressive.util.AppLog
 
 enum class MainTab {
     DASHBOARD, SCHEDULE, HOMEWORK, MARKS, EXAMS, GIFTS, RATING, CLASSMATES, CIRCLES, SOFT_SKILLS, WORKBOOK, ATTENDANCE, MEALS, MOSKVENOK, PORTFOLIO, GRADEBOOK, STUDENT_CARD, EVENTS_FEED, SETTINGS, AUTH
@@ -708,8 +709,7 @@ class MeshMainViewModel(
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.loadSemesterRanks", e) } finally {
                 _isSubjectRankLoading.value = false
             }
         }
@@ -733,8 +733,7 @@ class MeshMainViewModel(
                 _subjectAcademicRanks.value = list
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.selectRatingSubject", e) } finally {
                 _isSubjectRankLoading.value = false
             }
         }
@@ -754,8 +753,7 @@ class MeshMainViewModel(
                 _customFeedItems.value = items
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.loadPersonalFeed", e) } finally {
                 _isFeedLoading.value = false
             }
         }
@@ -772,8 +770,7 @@ class MeshMainViewModel(
                 _customFeedItems.value = combined
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.loadPersonFeedByPid", e) } finally {
                 _isFeedLoading.value = false
             }
         }
@@ -1106,7 +1103,7 @@ class MeshMainViewModel(
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.triggerBackgroundUpdateAndCounterCheck", e) }
         }
     }
 
@@ -2324,8 +2321,7 @@ class MeshMainViewModel(
                 repository.saveAuthToken(token)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.saveAuthToken", e) } finally {
                 _isRefreshing.value = false
             }
         }
@@ -2364,8 +2360,7 @@ class MeshMainViewModel(
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.finishCritical", e) } finally {
                 watchdogJob.cancel()
                 finishCritical()
             }
@@ -2625,8 +2620,7 @@ class MeshMainViewModel(
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.openMarkDetails", e) } finally {
                 _isMarkDetailedLoading.value = false
             }
 
@@ -2802,8 +2796,7 @@ class MeshMainViewModel(
                     }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
-                } finally {
+                } catch (e: Exception) { AppLog.w("MeshMainViewModel.openHomeworkDetails", e) } finally {
                     _isLoadingHomeworkMaterials.value = false
                 }
             }
@@ -3323,7 +3316,7 @@ class MeshMainViewModel(
                 repository.loadScheduleForDateRange(beginDate, endDate)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.loadScheduleForDates", e) }
         }
     }
 
@@ -3354,8 +3347,7 @@ class MeshMainViewModel(
             repository.refreshExams()
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
-        } catch (_: Exception) {
-        } finally {
+        } catch (e: Exception) { AppLog.w("MeshMainViewModel.refreshExamsSuspend", e) } finally {
             _isExamsLoading.value = false
         }
     }
@@ -3368,8 +3360,7 @@ class MeshMainViewModel(
                 _selectedPrepExamDetail.value = repository.fetchExamTasks(examId)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.loadPrepExamTasks", e) } finally {
                 _isPrepDetailLoading.value = false
             }
         }
@@ -3388,8 +3379,7 @@ class MeshMainViewModel(
                 _selectedTaskMaterials.value = repository.fetchTaskMaterials(examId, taskId)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.loadPrepTaskMaterials", e) } finally {
                 _isTaskMaterialsLoading.value = false
             }
         }
@@ -3422,8 +3412,7 @@ class MeshMainViewModel(
                 _selectedPortfolioDetail.value = repository.fetchPortfolioItemDetail(entityType, id)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.loadPortfolioItemDetail", e) } finally {
                 _isPortfolioDetailLoading.value = false
             }
         }
@@ -3472,8 +3461,7 @@ class MeshMainViewModel(
                 downloadAttachment(url, "attestation.pdf", openAfterDownload = true)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
-            } finally {
+            } catch (e: Exception) { AppLog.w("MeshMainViewModel.downloadAttestationPdf", e) } finally {
                 _isAttestationPdfDownloading.value = false
             }
         }

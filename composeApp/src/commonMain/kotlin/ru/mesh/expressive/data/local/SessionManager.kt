@@ -33,6 +33,7 @@ import ru.mesh.expressive.data.remote.RegionRegistry
 import ru.mesh.expressive.data.remote.StudentCardDTO
 import ru.mesh.expressive.data.remote.StudentCardQrDTO
 import ru.mesh.expressive.data.remote.meshJson
+import ru.mesh.expressive.util.AppLog
 
 class SessionManager(
     private val settings: Settings = Settings()
@@ -709,7 +710,7 @@ class SessionManager(
             try {
                 val encoded = meshJson.encodeToString(value)
                 settings.putString(key, encoded)
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("SessionManager.saveJson", e) }
         }
     }
 

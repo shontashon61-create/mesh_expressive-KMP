@@ -63,6 +63,13 @@ object RegionDiagnosticsLog {
         } else {
             entries.forEach { sb.appendLine(it) }
         }
+        val appWarnings = AppLog.entries
+        sb.appendLine("--- App warnings (${appWarnings.size}) ---")
+        if (appWarnings.isEmpty()) {
+            sb.appendLine("(no warnings recorded yet)")
+        } else {
+            appWarnings.forEach { sb.appendLine(it) }
+        }
         return redactFio(sb.toString(), sessionManager)
     }
 

@@ -25,6 +25,7 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
+import ru.mesh.expressive.util.AppLog
 
 @OptIn(ExperimentalEncodingApi::class, ExperimentalUuidApi::class)
 class GosuslugiAuthManager(
@@ -135,7 +136,7 @@ class GosuslugiAuthManager(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("GosuslugiAuthManager.buildAuthUrl", e) }
 
             val signResponse = httpClient.post(SIGN_ENDPOINT) {
                 header("User-Agent", USER_AGENT)

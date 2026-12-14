@@ -63,6 +63,7 @@ import ru.mesh.expressive.data.model.*
 import ru.mesh.expressive.data.remote.*
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 import kotlin.concurrent.Volatile
+import ru.mesh.expressive.util.AppLog
 
 data class AutoCompleteResult(
     val completedCount: Int,
@@ -214,7 +215,7 @@ internal fun parseHomeworkMaterialsAmount(
                 )
             }
         }
-    } catch (_: Exception) {}
+    } catch (e: Exception) { AppLog.w("MeshRepository.parseHomeworkMaterialsAmount", e) }
     return ParsedHomeworkMaterialsAmount(
         hasDigitalTest = hasDigitalTest,
         refs = refs.distinctBy { "${it.uuid}_${it.selectedMode}" },
@@ -832,7 +833,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("MeshRepository.resolveClassmateIdentity", e) }
         }
 
         if (name.isBlank()) {
@@ -854,7 +855,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {}
+                } catch (e: Exception) { AppLog.w("MeshRepository.resolveClassmateIdentity", e) }
             }
         }
 
@@ -1498,8 +1499,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-        }
+        } catch (e: Exception) { AppLog.w("MeshRepository.str", e) }
     }
 
     suspend fun searchCircles(
@@ -1638,7 +1638,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.refreshMealsMenu", e) }
     }
 
     private fun syncMarksIntoSchedule(
@@ -2208,7 +2208,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {}
+                } catch (e: Exception) { AppLog.w("MeshRepository.probeProfileCandidates", e) }
                 if (dynamicProfileId == 0L && !RegionRegistry.currentRegion.isCollege) {
                     try {
                         val fallbackInfoResp = MeshNetworkClient.profileInfoApi.getCollegeProfileInfo(initBearer, initRaw)
@@ -2226,7 +2226,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) { AppLog.w("MeshRepository.probeProfileCandidates", e) }
                 }
             }
 
@@ -2262,7 +2262,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     applyRoleId(previousRoleId)
                     throw cancelled
-                } catch (_: Exception) {}
+                } catch (e: Exception) { AppLog.w("MeshRepository.probeProfileCandidates", e) }
             }
 
             // Автодетект Колледжа МЭШ (СПО), если пользователь вошёл с дефолтным регионом Москва (77),
@@ -2400,7 +2400,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) { AppLog.w("MeshRepository.probeProfileCandidates", e) }
                 }
 
                 if (collegeProfEduHealthy && dynamicProfileId > 0L && (!mobileProfileResp.isSuccessful || mobileProfileResp.body()?.children.isNullOrEmpty())) {
@@ -2563,7 +2563,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.probeProfileCandidates", e) }
 
         val activeGuid = _studentProfile.value.contingentGuid
         val activeClassUid = _studentProfile.value.classUid
@@ -2881,7 +2881,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchMobileOrWeb", e) }
 
         // 3. Домашние задания (Mobile API + Web fallback + EventCalendar)
         try {
@@ -2987,7 +2987,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchMobileOrWeb", e) }
             }
 
             val periodsJob = launch {
@@ -3063,7 +3063,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchMobileOrWeb", e) }
             }
 
             val portfolioExamsJob = launch {
@@ -3072,14 +3072,14 @@ class MeshRepository(val sessionManager: SessionManager) {
             fetchPortfolioInternal(bearerToken, dynamicProfileId, _studentProfile.value.contingentGuid)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchMobileOrWeb", e) }
 
         // 3.3. Экзамены ГИА / Пробные и Подготовка ЕГЭ/ОГЭ
         try {
             fetchExamsInternal(bearerToken, dynamicProfileId, _studentProfile.value.contingentGuid)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchMobileOrWeb", e) }
             }
 
             val marksJob = launch {
@@ -3426,7 +3426,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
             }
 
             val socialJob = launch {
@@ -3599,7 +3599,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
         } else {
             _isClassmatesLoading.value = false
         }
@@ -3719,7 +3719,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
 
         try {
             // 7. Рейтинг успеваемости (GET /api/ej/rating/v1/rank/class — Москва и региональные ФГИС)
@@ -3871,7 +3871,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
             }
 
             val attendanceJob = launch {
@@ -3912,7 +3912,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
 
         // 9. ЕМИАС (Медицинские рекомендации и справки: GET /api/ej/core/family/v1/emias_medical_recommendations)
         try {
@@ -3981,7 +3981,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
 
         // 10. Проходы и турникеты (GET /api/pass/entrances/v1/visit_durations)
         // Note: Server enforces max 7 days per request
@@ -4038,7 +4038,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
                 }
 
                 if (allVisits.isNotEmpty()) {
@@ -4047,7 +4047,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
             }
 
             val avatarJob = launch {
@@ -4077,7 +4077,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.mapWithDateMark", e) }
             }
 
             joinAll(scheduleHomeworkJob, marksJob, periodsJob)
@@ -4282,7 +4282,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             fetchGamificationWorksList(bearerToken, profileId, actualGamifId)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.refreshGamificationWorks", e) }
     }
 
     suspend fun launchGamificationWork(work: WorkItem): Result<String> = withContext(Dispatchers.IO) {
@@ -4400,7 +4400,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 fetchGamificationWorksList(bearerToken, profileId, gamifId)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("MeshRepository.claimWorkPoints", e) }
         }
 
         Result.success(work.rewardStars)
@@ -4440,7 +4440,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {}
+                } catch (e: Exception) { AppLog.w("MeshRepository.autoCompleteAllQuests", e) }
             } else {
                 completed++
                 starsEarned += work.rewardStars
@@ -4840,7 +4840,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) { AppLog.w("MeshRepository.sendGift", e) }
                 }
 
                 return@withContext Pair(true, "Подарок успешно отправлен для $recipientName!")
@@ -5014,7 +5014,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchFeedRewards", e) }
         emptyList()
     }
 
@@ -5122,7 +5122,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchSubjectClassRank", e) }
 
         val cached = if (subjectId != null) _cachedSubjectRanksMap[subjectId] else null
         if (!cached.isNullOrEmpty()) {
@@ -5309,7 +5309,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchLessonClassRank", e) }
 
         emptyList()
     }
@@ -5438,7 +5438,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) { AppLog.w("MeshRepository.fetchLessonDetails", e) }
                 }
 
                 val lrsWorkIds = rawMaterialEntries.mapNotNull { (_, isHw, hwIds) ->
@@ -5664,7 +5664,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchLessonDetails", e) }
         null
     }
 
@@ -5827,7 +5827,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.fetchHomeworkMaterials", e) }
 
         if (testMaterials.isEmpty() && fileMaterials.isEmpty()) {
             refs.filter { it.selectedMode.equals("execute", ignoreCase = true) }.forEach { ref ->
@@ -5902,7 +5902,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("MeshRepository.fetchLrsMaterialResults", e) }
         }
         return merged
     }
@@ -6261,7 +6261,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.uploadHomeworkAttachment", e) }
         false
     }
 
@@ -6286,7 +6286,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.deleteHomeworkAttachment", e) }
         false
     }
 
@@ -6889,7 +6889,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                         walkDate = walkDate.plus(1, DateTimeUnit.DAY)
                     }
-                } catch (_: Exception) {}
+                } catch (e: Exception) { AppLog.w("MeshRepository.loadScheduleForDateRange", e) }
 
                 updated.putAll(eventMap)
                 _weekSchedule.value = updated
@@ -6898,7 +6898,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
-        } catch (_: Exception) {}
+        } catch (e: Exception) { AppLog.w("MeshRepository.loadScheduleForDateRange", e) }
         false
     }
 
@@ -7489,7 +7489,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {}
+            } catch (e: Exception) { AppLog.w("MeshRepository.fetchRoundingLimits", e) }
         }
         getCachedRoundingLimits()
     }
