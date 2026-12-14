@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +39,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ru.mesh.expressive.data.model.MarkItem
 import ru.mesh.expressive.data.model.AverageSource
+import ru.mesh.expressive.data.model.GradeScale
+import ru.mesh.expressive.data.model.MarkGoalPlanner
+import ru.mesh.expressive.data.model.MarkGoalResult
 import ru.mesh.expressive.data.model.MarkScale
 import ru.mesh.expressive.data.model.StudyPeriodOption
 import ru.mesh.expressive.data.model.SubjectPeriodInfo
@@ -1003,6 +1007,41 @@ fun getAttestationColors(value: String?, isDark: Boolean): Pair<Color, Color> {
 }
 
 @Composable
+private fun SubjectMarkGoal(
+    marks: List<MarkItem>,
+    showWeighted: Boolean,
+    scale: GradeScale,
+    input: String,
+    onInput: (String) -> Unit
+) {
+    val goal = input.replace(',', '.').toDoubleOrNull()
+    val result = if (input.isBlank()) null else if (goal == null) MarkGoalResult.InvalidGoal
+        else MarkGoalPlanner.plan(marks, showWeighted, goal)
+    val limits = if (scale == GradeScale.FIVE) "2–5" else "1–10"
+    val hint = when (result) {
+        is MarkGoalResult.Reached -> "Цель уже достигнута"
+        is MarkGoalResult.Options -> {
+            val options = result.options.joinToString(" или ") { "${it.count} × ${it.mark}" }
+            if (showWeighted) "Нужно: $options (вес каждой оценки: 1)" else "Нужно: $options"
+        }
+        MarkGoalResult.Unreachable -> "С 20 новыми оценками или меньше цель недостижима"
+        MarkGoalResult.InvalidGoal -> "Введите число в диапазоне $limits"
+        else -> "Расчёт по оценкам за выбранный период"
+    }
+    OutlinedTextField(
+        value = input,
+        onValueChange = { value ->
+            if (value.length <= 5 && value.all { it in '0'..'9' || it == ',' || it == '.' }) onInput(value)
+        },
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text("Цель среднего балла") },
+        supportingText = { Text(hint) },
+        isError = result == MarkGoalResult.InvalidGoal,
+        singleLine = true
+    )
+}
+
+@Composable
 fun SubjectMarksCard(
     subjectSummary: SubjectSummary,
     selectedPeriod: StudyPeriodOption? = null,
@@ -1013,6 +1052,7 @@ fun SubjectMarksCard(
     onMarkClick: ((MarkItem) -> Unit)? = null
 ) {
     var isExpanded by remember { mutableStateOf(forceExpanded) }
+    var goalInput by rememberSaveable(subjectSummary.subjectId, subjectSummary.subject) { mutableStateOf("") }
     LaunchedEffect(forceExpanded) {
         if (forceExpanded) {
             isExpanded = true
@@ -1203,6 +1243,17 @@ fun SubjectMarksCard(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     MarkDynamicsChart(marks = subjectSummary.marks, showWeighted = showWeightedGpa)
+                    val goalScale = MarkScale.effective(localAverage.scale)
+                    if (!localAverage.mixedScales && goalScale != GradeScale.UNKNOWN) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        SubjectMarkGoal(
+                            marks = subjectSummary.marks,
+                            showWeighted = showWeightedGpa,
+                            scale = goalScale,
+                            input = goalInput,
+                            onInput = { goalInput = it }
+                        )
+                    }
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Row(
