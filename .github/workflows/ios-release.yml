@@ -13,7 +13,9 @@ on:
 
 jobs:
   build-ipa:
-    runs-on: macos-15-intel
+    # This review branch is for a manually requested test artifact, never an automatic release.
+    if: github.ref != 'refs/heads/review/v3-safety' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
+    runs-on: macos-26-intel
     timeout-minutes: 90
     permissions:
       contents: write
@@ -21,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -37,38 +41,45 @@ jobs:
       - name: Run shared Kotlin regression tests
         run: ./gradlew :composeApp:desktopTest --no-daemon
 
-      - name: Locate Xcode with the iOS 26 SDK
-        id: swift-xcode
+      - name: Select Xcode 26 for Kotlin/Native and the app
         run: |
-          for xcode in /Applications/Xcode_26*.app; do
-            developer_dir="$xcode/Contents/Developer"
-            if DEVELOPER_DIR="$developer_dir" xcrun --sdk iphoneos --show-sdk-version | grep -Eq '^26\.'; then
-              echo "developer_dir=$developer_dir" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
+          set -euo pipefail
+          for candidate in /Applications/Xcode_26.6.app/Contents/Developer "$(xcode-select -p)" /Applications/Xcode_26*.app/Contents/Developer; do
+            [[ -x "$candidate/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$candidate"
+            xcodebuild -version | grep -E '^Xcode 26\.' || continue
+            xcrun --sdk iphoneos --show-sdk-version | grep -E '^26\.' || continue
+            xcrun --sdk iphoneos --find clang >/dev/null || continue
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            exit 0
           done
-          echo 'Xcode with the iOS 26 SDK is required for Liquid Glass.' >&2
+          echo 'No Xcode 26 with the required iPhoneOS SDK was found.' >&2
           exit 1
 
-      - name: Build ComposeApp Framework (iosArm64)
+      - name: Build the release ComposeApp framework (iosArm64)
         run: |
+          set -euo pipefail
           BUILT_PRODUCTS_DIR="$PWD/iosApp/build" CONTENTS_FOLDER_PATH=resources \
             PLATFORM_NAME=iphoneos ARCHS=arm64 ./gradlew \
-            :composeApp:linkDebugFrameworkIosArm64 :composeApp:syncComposeResourcesForIos --no-daemon
-          mkdir -p composeApp/build/bin/iosArm64/releaseFramework
-          rm -rf composeApp/build/bin/iosArm64/releaseFramework/ComposeApp.framework
-          cp -R composeApp/build/bin/iosArm64/debugFramework/ComposeApp.framework \
-            composeApp/build/bin/iosArm64/releaseFramework/ComposeApp.framework
+            :composeApp:linkReleaseFrameworkIosArm64 :composeApp:syncComposeResourcesForIos --no-daemon
+          test -s composeApp/build/bin/iosArm64/releaseFramework/ComposeApp.framework/ComposeApp
           test -n "$(find iosApp/build/resources/compose-resources -type f -name '*.ttf' -print -quit)"
 
       - name: Generate Xcode Project
         working-directory: iosApp
         run: xcodegen generate
 
+      - name: Verify a usable iOS device destination for this scheme
+        working-directory: iosApp
+        run: |
+          set -euo pipefail
+          xcodebuild -project MeshExpressive.xcodeproj -scheme MeshExpressive -showdestinations
+          xcodebuild -project MeshExpressive.xcodeproj -scheme MeshExpressive \
+            -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
+            -showBuildSettings >/dev/null
+
       - name: Archive unsigned iOS App
         working-directory: iosApp
-        env:
-          DEVELOPER_DIR: ${{ steps.swift-xcode.outputs.developer_dir }}
         run: |
           xcodebuild archive \
             -project MeshExpressive.xcodeproj \
@@ -83,16 +94,22 @@ jobs:
 
       - name: Package Unsigned IPA
         id: package
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          VERSION=$(grep -E 'versionName\s*=' composeApp/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          TAG_NAME="${GITHUB_REF_NAME}"
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
-            TAG_NAME="${{ inputs.tag }}"
-          fi
-          IPA_NAME="MeshExpressive-${VERSION}-ios.ipa"
-
+          set -euo pipefail
+          VERSION=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' composeApp/build.gradle.kts)
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          SHORT_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" iosApp/iosApp/Info.plist)
+          TAG_NAME="${RELEASE_TAG:-$GITHUB_REF_NAME}"
+          [[ "$TAG_NAME" =~ ^[a-zA-Z0-9._/-]+$ ]]
+          # Keep the source release, iOS protocol version and run number distinct.
+          IPA_NAME="MeshExpressive-${GITHUB_REPOSITORY_OWNER}-src${VERSION}-b${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}-ios.ipa"
           mkdir -p build/ipa/Payload
           cp -R iosApp/build/MeshExpressive.xcarchive/Products/Applications/MeshExpressive.app build/ipa/Payload/
+          APP=build/ipa/Payload/MeshExpressive.app
+          test -x "$APP/MeshExpressive"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" "$APP/Info.plist"
           (cd build/ipa && zip -qry "../$IPA_NAME" Payload)
 
           unzip -Z1 "build/$IPA_NAME" > build/ipa/entries.txt
@@ -102,7 +119,10 @@ jobs:
           done < <(find iosApp/build/resources/compose-resources -type f)
           unzip -p "build/$IPA_NAME" Payload/MeshExpressive.app/Info.plist > build/ipa/Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" build/ipa/Info.plist >/dev/null
-          shasum -a 256 "build/$IPA_NAME" | tee "build/$IPA_NAME.sha256"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" build/ipa/Info.plist)" = "ru.mesh.expressive"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/ipa/Info.plist)" = "$SHORT_VERSION"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/ipa/Info.plist)" = "$GITHUB_RUN_NUMBER"
+          (cd build && shasum -a 256 "$IPA_NAME" | tee "$IPA_NAME.sha256")
 
           echo "ipa_path=build/$IPA_NAME" >> "$GITHUB_OUTPUT"
           echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
@@ -117,12 +137,12 @@ jobs:
             ${{ steps.package.outputs.ipa_path }}.sha256
 
       - name: Upload IPA to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        if: github.ref != 'refs/heads/review/v3-safety' && (startsWith(github.ref, 'refs/tags/v') || inputs.tag != '')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.package.outputs.release_tag }}
+          IPA: ${{ steps.package.outputs.ipa_path }}
         run: |
-          TAG="${{ steps.package.outputs.release_tag }}"
-          IPA="${{ steps.package.outputs.ipa_path }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$IPA" --clobber
           else
