@@ -9,6 +9,7 @@ import kotlin.test.assertTrue
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import ru.mesh.expressive.util.MarkCalculatorEngine
+import ru.mesh.expressive.util.VirtualMark
 
 class MarkScaleTest {
     private fun mark(
@@ -329,5 +330,52 @@ class MarkScaleTest {
         } finally {
             MarkScale.userScale = previous
         }
+    }
+
+    @Test
+    fun serverOnlyAverageDoesNotBecomeOneInventedMark() {
+        val oldScale = MarkScale.userScale
+        try {
+            MarkScale.userScale = GradeScale.FIVE
+            val result = MarkCalculatorEngine.calculate(
+                SubjectSummary(serverAverage = 3.6), emptyList(), listOf(VirtualMark(1, 5, 2.0)), true, RoundingLimits()
+            )
+            assertTrue(result.serverOnly)
+            assertNear(3.6, result.baseAverage)
+            assertNear(3.6, result.simAverage)
+            assertNear(0.0, result.totalWeight)
+            assertTrue(result.goalHints.isEmpty())
+            assertNull(result.safetyMargin)
+        } finally {
+            MarkScale.userScale = oldScale
+        }
+    }
+
+    @Test
+    fun emptySubjectWithoutServerCanStillSimulateFirstMarks() {
+        val oldScale = MarkScale.userScale
+        try {
+            MarkScale.userScale = GradeScale.TEN
+            val result = MarkCalculatorEngine.calculate(
+                SubjectSummary(), emptyList(), listOf(VirtualMark(1, 3, 1.0), VirtualMark(2, 10, 1.0)),
+                false, RoundingLimits()
+            )
+            assertFalse(result.serverOnly)
+            assertNear(6.5, result.simAverage)
+        } finally {
+            MarkScale.userScale = oldScale
+        }
+    }
+
+    @Test
+    fun invalidVirtualMarksAreReportedAndExcludedFromTheWeight() {
+        val subject = SubjectSummary(marks = listOf(mark(4, scale = GradeScale.FIVE, weight = 1.5)))
+        val result = MarkCalculatorEngine.calculate(
+            subject, MarkCalculatorEngine.buildInitialExistingMarks(subject),
+            listOf(VirtualMark(1, 10, 1.0), VirtualMark(2, 5, Double.NaN)), true, RoundingLimits()
+        )
+        assertNear(4.0, result.simAverage)
+        assertNear(1.5, result.totalWeight)
+        assertEquals(2, result.droppedMarksCount)
     }
 }
