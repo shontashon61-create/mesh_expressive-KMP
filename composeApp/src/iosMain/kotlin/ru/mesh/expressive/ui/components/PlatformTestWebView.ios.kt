@@ -38,6 +38,7 @@ import platform.UIKit.UIUserInterfaceStyle
 import platform.UIKit.UIViewAutoresizingFlexibleHeight
 import platform.UIKit.UIViewAutoresizingFlexibleWidth
 import platform.UIKit.UIViewController
+import platform.UIKit.navigationItem
 import platform.WebKit.WKHTTPCookieStore
 import platform.WebKit.WKNavigation
 import platform.WebKit.WKNavigationDelegateProtocol
@@ -233,23 +234,15 @@ private class NativeTestWebHost(
             onReload = { reload() }
         )
         actions = handler
-        // KVC keeps the native navigation buttons available despite the missing UIKit property binding.
-        val navigationItem = screen.valueForKey("navigationItem") as? NSObject
-        navigationItem?.setValue(
-            UIBarButtonItem(
-                UIBarButtonSystemItem.UIBarButtonSystemItemClose,
-                handler,
-                NSSelectorFromString("closeTapped")
-            ),
-            forKey = "leftBarButtonItem"
+        screen.navigationItem.leftBarButtonItem = UIBarButtonItem(
+            UIBarButtonSystemItem.UIBarButtonSystemItemClose,
+            handler,
+            NSSelectorFromString("closeTapped")
         )
-        navigationItem?.setValue(
-            UIBarButtonItem(
-                UIBarButtonSystemItem.UIBarButtonSystemItemRefresh,
-                handler,
-                NSSelectorFromString("reloadTapped")
-            ),
-            forKey = "rightBarButtonItem"
+        screen.navigationItem.rightBarButtonItem = UIBarButtonItem(
+            UIBarButtonSystemItem.UIBarButtonSystemItemRefresh,
+            handler,
+            NSSelectorFromString("reloadTapped")
         )
 
         val nav = UINavigationController(rootViewController = screen)
