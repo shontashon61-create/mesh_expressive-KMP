@@ -61,6 +61,7 @@ jobs:
           set -euo pipefail
           BUILT_PRODUCTS_DIR="$PWD/iosApp/build" CONTENTS_FOLDER_PATH=resources \
             PLATFORM_NAME=iphoneos ARCHS=arm64 ./gradlew \
+            --max-workers=1 "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=768M -XX:+UseG1GC -Dfile.encoding=UTF-8" \
             :composeApp:linkReleaseFrameworkIosArm64 :composeApp:syncComposeResourcesForIos --no-daemon
           test -s composeApp/build/bin/iosArm64/releaseFramework/ComposeApp.framework/ComposeApp
           test -n "$(find iosApp/build/resources/compose-resources -type f -name '*.ttf' -print -quit)"
