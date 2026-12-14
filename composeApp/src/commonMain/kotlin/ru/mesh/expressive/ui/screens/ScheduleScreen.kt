@@ -272,6 +272,7 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
 
     var selectedDayIndex by rememberSaveable { mutableIntStateOf(defaultSelectedDayIndex) }
     var userManuallySelectedDay by rememberSaveable { mutableStateOf(false) }
+    var showWholeWeek by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(defaultSelectedDayIndex) {
         if (!userManuallySelectedDay) {
@@ -293,37 +294,44 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
         todayDate.plus(1, DateTimeUnit.DAY).toString()
     }
 
-    LaunchedEffect(pendingScheduleSubjectScroll, scheduleToday, scheduleTomorrow, selectedDayIndex, isCollegeMode, hideExtraActivities, customClubs) {
+    fun displayLessons(dateStr: String): List<LessonScheduleItem> {
+        val raw = weekSchedule[dateStr] ?: when (dateStr) {
+            todayDateStr -> scheduleToday
+            tomorrowDateStr -> scheduleTomorrow
+            else -> emptyList()
+        }
+        val visible = if (hideExtraActivities) raw.filterNot { it.isExtraActivity }
+            .mapIndexed { index, lesson -> lesson.copy(lessonNumber = index + 1) }
+        else raw
+        val paired = if (isCollegeMode) CollegeScheduleUtils.mergeConsecutiveCollegePairs(visible) else visible
+        return CollegeScheduleUtils.mergeScheduleWithCustomClubs(paired, dateStr, customClubs)
+    }
+
+    val lessonsByDate = remember(weekDays, weekSchedule, scheduleToday, scheduleTomorrow, hideExtraActivities, isCollegeMode, customClubs) {
+        (daysDates + listOf(todayDateStr, tomorrowDateStr)).distinct().associateWith(::displayLessons)
+    }
+
+    LaunchedEffect(pendingScheduleSubjectScroll, lessonsByDate, weekOffset, selectedDayIndex, showWholeWeek) {
         val targetSubj = pendingScheduleSubjectScroll ?: return@LaunchedEffect
-        val todayBase = if (hideExtraActivities) scheduleToday.filterNot { it.isExtraActivity } else scheduleToday
-        val todayPairs = if (isCollegeMode) CollegeScheduleUtils.mergeConsecutiveCollegePairs(todayBase) else todayBase
-        val todayDisplay = CollegeScheduleUtils.mergeScheduleWithCustomClubs(todayPairs, todayDateStr, customClubs)
-
-        val tomorrowBase = if (hideExtraActivities) scheduleTomorrow.filterNot { it.isExtraActivity } else scheduleTomorrow
-        val tomorrowPairs = if (isCollegeMode) CollegeScheduleUtils.mergeConsecutiveCollegePairs(tomorrowBase) else tomorrowBase
-        val tomorrowDisplay = CollegeScheduleUtils.mergeScheduleWithCustomClubs(tomorrowPairs, tomorrowDateStr, customClubs)
-
-        val inToday = todayDisplay.indexOfFirst { it.subject.equals(targetSubj, ignoreCase = true) }
-        val inTomorrow = tomorrowDisplay.indexOfFirst { it.subject.equals(targetSubj, ignoreCase = true) }
-        if (inToday >= 0 && selectedDayIndex != todayDayOfWeekIndex) {
-            userManuallySelectedDay = true
-            weekOffset = 0
-            selectedDayIndex = todayDayOfWeekIndex
-            return@LaunchedEffect
-        } else if (inToday < 0 && inTomorrow >= 0 && selectedDayIndex != (todayDayOfWeekIndex + 1).coerceAtMost(5)) {
-            userManuallySelectedDay = true
-            weekOffset = 0
-            selectedDayIndex = (todayDayOfWeekIndex + 1).coerceAtMost(5)
-            return@LaunchedEffect
+        val target = listOf(todayDate, todayDate.plus(1, DateTimeUnit.DAY)).firstNotNullOfOrNull { date ->
+            val dayIndex = date.dayOfWeek.ordinal
+            if (dayIndex >= 6) return@firstNotNullOfOrNull null
+            val lessonIndex = lessonsByDate[date.toString()].orEmpty().indexOfFirst {
+                it.subject.equals(targetSubj, ignoreCase = true)
+            }
+            if (lessonIndex < 0) null else Triple(if (date.dayOfWeek < todayDow) 1 else 0, dayIndex, lessonIndex)
         }
-        val idx = when {
-            inToday >= 0 && selectedDayIndex == todayDayOfWeekIndex -> inToday
-            inTomorrow >= 0 -> inTomorrow
-            else -> -1
-        }
-        if (idx >= 0) {
+        if (target != null) {
+            val (targetWeekOffset, targetDayIndex, lessonIndex) = target
+            if (showWholeWeek || weekOffset != targetWeekOffset || selectedDayIndex != targetDayIndex) {
+                userManuallySelectedDay = true
+                weekOffset = targetWeekOffset
+                selectedDayIndex = targetDayIndex
+                showWholeWeek = false
+                return@LaunchedEffect
+            }
             highlightedLessonSubject = targetSubj
-            listState.animateScrollToItem(1 + idx)
+            listState.animateScrollToItem(1 + lessonIndex)
         }
         viewModel.clearPendingScheduleSubjectScroll()
     }
@@ -461,6 +469,11 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
 
                         Spacer(modifier = Modifier.height(8.dp))
 
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = !showWholeWeek, onClick = { showWholeWeek = false }, label = { Text("День") })
+                            FilterChip(selected = showWholeWeek, onClick = { showWholeWeek = true }, label = { Text("Неделя") })
+                        }
+
                         // Material 3 Connected Button Group for Weekdays (Пн–Сб)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -468,7 +481,7 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             displayedWeekDays.forEachIndexed { index, day ->
-                                val isSelected = day.dayIndex == selectedDayIndex
+                                val isSelected = !showWholeWeek && day.dayIndex == selectedDayIndex
                                 val isFirst = index == 0
                                 val isLast = index == displayedWeekDays.size - 1
                                 val isToday = day.isToday
@@ -572,6 +585,7 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 userManuallySelectedDay = true
                                                 selectedDayIndex = day.dayIndex
+                                                showWholeWeek = false
                                             }
                                         },
                                     shape = shape,
@@ -674,55 +688,56 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
                 }
             }
 
-            // Lessons List for Selected Day
-            val selectedDateStr = daysDates.getOrNull(selectedDayIndex) ?: ""
-            val rawLessons = weekSchedule[selectedDateStr]
-                ?: if (weekOffset == 0 && !isSunday) {
-                    when (selectedDayIndex) {
-                        todayDayOfWeekIndex -> scheduleToday
-                        todayDayOfWeekIndex + 1 -> scheduleTomorrow
-                        else -> emptyList()
-                    }
-                } else {
-                    emptyList()
-                }
-            val baseLessons = if (hideExtraActivities) {
-                rawLessons
-                    .filterNot { it.isExtraActivity }
-                    .mapIndexed { index, lesson -> lesson.copy(lessonNumber = index + 1) }
-            } else {
-                rawLessons
-            }
-            val pairedLessons = if (isCollegeMode) {
-                CollegeScheduleUtils.mergeConsecutiveCollegePairs(baseLessons)
-            } else {
-                baseLessons
-            }
-            val lessons = CollegeScheduleUtils.mergeScheduleWithCustomClubs(pairedLessons, selectedDateStr, customClubs)
+            val visibleDays = if (showWholeWeek) {
+                if (hideEmptyScheduleDays) {
+                    weekDays.filter { it.isToday || lessonsByDate[it.dateStr].orEmpty().isNotEmpty() }
+                } else weekDays
+            } else weekDays.filter { it.dayIndex == selectedDayIndex }
 
-            if (lessons.isEmpty()) {
-                item(key = "schedule_empty_$selectedDayIndex") {
+            if (visibleDays.none { lessonsByDate[it.dateStr].orEmpty().isNotEmpty() }) {
+                item(key = "schedule_empty") {
                     ru.mesh.expressive.ui.components.ExpressiveEmptyState(
                         title = "Здесь ничего нет",
-                        subtitle = "На выбранный день уроков в расписании нет",
+                        subtitle = if (showWholeWeek) "На выбранную неделю уроков в расписании нет"
+                            else "На выбранный день уроков в расписании нет",
                         icon = Icons.Rounded.CalendarToday
                     )
                 }
             } else {
-                itemsIndexed(
-                    items = lessons,
-                    key = { index, it -> "${index}_${it.id.ifBlank { "${selectedDayIndex}_${it.lessonNumber}_${it.startTime}_${it.subject}" }}" },
-                    contentType = { _, _ -> "lesson" }
-                ) { _, lesson ->
-                    DetailedLessonCard(
-                        lesson = lesson,
-                        isCompact = isCompactSchedule,
-                        isHighlighted = highlightedLessonSubject?.equals(lesson.subject, ignoreCase = true) == true,
-                        showRoom = showScheduleRoom,
-                        showReplacement = showScheduleReplacement,
-                        showTeacher = showScheduleTeacher,
-                        onClick = { viewModel.openLessonDetails(lesson) }
-                    )
+                visibleDays.forEach { day ->
+                    val lessons = lessonsByDate[day.dateStr].orEmpty()
+                    if (showWholeWeek) {
+                        item(key = "schedule_day_${day.dateStr}") {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                val date = LocalDate.parse(day.dateStr)
+                                val month = date.monthNumber.toString().padStart(2, '0')
+                                Text(
+                                    text = "${day.dayName}, ${day.dayNumber}.$month",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (lessons.isEmpty()) {
+                                    Text("Нет занятий", style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                    itemsIndexed(
+                        items = lessons,
+                        key = { index, _ -> "schedule_lesson_${day.dateStr}_$index" },
+                        contentType = { _, _ -> "lesson" }
+                    ) { _, lesson ->
+                        DetailedLessonCard(
+                            lesson = lesson,
+                            isCompact = isCompactSchedule,
+                            isHighlighted = !showWholeWeek && highlightedLessonSubject?.equals(lesson.subject, ignoreCase = true) == true,
+                            showRoom = showScheduleRoom,
+                            showReplacement = showScheduleReplacement,
+                            showTeacher = showScheduleTeacher,
+                            onClick = { viewModel.openLessonDetails(lesson) }
+                        )
+                    }
                 }
             }
 
