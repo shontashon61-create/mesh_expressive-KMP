@@ -3313,13 +3313,24 @@ class MeshMainViewModel(
         }
     }
 
+    private val _scheduleLoadFailedWeek = MutableStateFlow<String?>(null)
+    val scheduleLoadFailedWeek: StateFlow<String?> = _scheduleLoadFailedWeek.asStateFlow()
+    private var scheduleLoadJob: Job? = null
+
     fun loadScheduleForDates(beginDate: String, endDate: String) {
-        viewModelScope.launch {
+        scheduleLoadJob?.cancel()
+        _scheduleLoadFailedWeek.value = null
+        scheduleLoadJob = viewModelScope.launch {
             try {
-                repository.loadScheduleForDateRange(beginDate, endDate)
+                if (!repository.loadScheduleForDateRange(beginDate, endDate)) {
+                    _scheduleLoadFailedWeek.value = beginDate
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
-            } catch (e: Exception) { AppLog.w("MeshMainViewModel.loadScheduleForDates", e) }
+            } catch (e: Exception) {
+                AppLog.w("MeshMainViewModel.loadScheduleForDates", e)
+                _scheduleLoadFailedWeek.value = beginDate
+            }
         }
     }
 

@@ -138,6 +138,7 @@ private fun CollegeLegendChip(
 fun ScheduleScreen(viewModel: MeshMainViewModel) {
     val haptic = LocalHapticFeedback.current
     val weekSchedule by viewModel.weekSchedule.collectAsState()
+    val scheduleLoadFailedWeek by viewModel.scheduleLoadFailedWeek.collectAsState()
     val scheduleToday by viewModel.scheduleToday.collectAsState()
     val scheduleTomorrow by viewModel.scheduleTomorrow.collectAsState()
     val isCompactSchedule by viewModel.isCompactSchedule.collectAsState()
@@ -204,7 +205,7 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
     }
 
     // Автоматическая подгрузка расписания уроков для выбранной недели, если данных еще нет в кэше
-    LaunchedEffect(weekOffset) {
+    LaunchedEffect(weekDays.firstOrNull()?.dateStr) {
         val firstDate = weekDays.firstOrNull()?.dateStr ?: return@LaunchedEffect
         val lastDate = weekDays.lastOrNull()?.dateStr ?: return@LaunchedEffect
         val isAlreadyCached = weekDays.all { weekSchedule.containsKey(it.dateStr) }
@@ -694,7 +695,34 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
                 } else weekDays
             } else weekDays.filter { it.dayIndex == selectedDayIndex }
 
-            if (visibleDays.none { lessonsByDate[it.dateStr].orEmpty().isNotEmpty() }) {
+            val noVisibleLessons = visibleDays.none { lessonsByDate[it.dateStr].orEmpty().isNotEmpty() }
+            if (noVisibleLessons && scheduleLoadFailedWeek != null &&
+                scheduleLoadFailedWeek == weekDays.firstOrNull()?.dateStr &&
+                visibleDays.none { weekSchedule.containsKey(it.dateStr) }
+            ) {
+                // The request failed and nothing is cached for these days: say so and offer a retry instead of 'no lessons'.
+                item(key = "schedule_load_error") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        ru.mesh.expressive.ui.components.ExpressiveEmptyState(
+                            title = "Не удалось загрузить расписание",
+                            subtitle = "Проверьте интернет и попробуйте ещё раз",
+                            icon = Icons.Rounded.CloudOff
+                        )
+                        FilledTonalButton(onClick = {
+                            val firstDate = weekDays.firstOrNull()?.dateStr
+                            val lastDate = weekDays.lastOrNull()?.dateStr
+                            if (firstDate != null && lastDate != null) {
+                                viewModel.loadScheduleForDates(firstDate, lastDate)
+                            }
+                        }) {
+                            Text("Повторить")
+                        }
+                    }
+                }
+            } else if (noVisibleLessons) {
                 item(key = "schedule_empty") {
                     ru.mesh.expressive.ui.components.ExpressiveEmptyState(
                         title = "Здесь ничего нет",
