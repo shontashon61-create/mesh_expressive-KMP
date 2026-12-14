@@ -73,9 +73,9 @@ class MarkScaleTest {
         val marks = listOf(mark(1), mark(4), mark(8))
         val avg = MarkScale.average(marks, weighted = true)
         assertEquals(GradeScale.UNKNOWN, avg.scale)
-        assertEquals(3, avg.countedMarks)
-        assertFalse(avg.isPartial)
-        assertNear(13.0 / 3.0, avg.value)
+        assertEquals(0, avg.countedMarks)
+        assertEquals(3, avg.droppedMarks)
+        assertFalse(avg.hasValue)
         val summary = SubjectSummary(marks = marks, serverAverage = 7.5)
         assertEquals(GradeScale.UNKNOWN, summary.displayedAverage(true).scale)
     }
@@ -84,8 +84,9 @@ class MarkScaleTest {
     fun unknownScaleKeepsSixToTenMarksAndDisablesFivePointForecastAboveFive() {
         val summary = SubjectSummary(marks = listOf(mark(8), mark(9)))
         val shown = summary.displayedAverage(showWeighted = true)
-        assertEquals(AverageSource.LOCAL, shown.source)
-        assertNear(8.5, shown.value)
+        assertEquals(AverageSource.NONE, shown.source)
+        assertEquals(listOf("8", "9"), summary.marks.map { it.rawValue })
+        assertFalse(shown.hasValue)
         assertFalse(shown.allowsFivePointForecast)
     }
 
@@ -93,8 +94,8 @@ class MarkScaleTest {
     fun unknownScaleExpiredPointWithoutValueIsNotTurnedIntoTwo() {
         val expired = mark(0, raw = ".", isPoint = true, pointDate = "2020-01-01")
         val avg = MarkScale.average(listOf(mark(5), expired), weighted = false)
-        assertNear(5.0, avg.value)
-        assertEquals(1, avg.droppedMarks)
+        assertFalse(avg.hasValue)
+        assertEquals(2, avg.droppedMarks)
         assertTrue(avg.isPartial)
     }
 
@@ -200,13 +201,13 @@ class MarkScaleTest {
         val minus = mark(0, raw = "4-")
         val plus = mark(0, raw = "5+")
         val slash = mark(0, raw = "4/5")
-        val avg = MarkScale.average(listOf(mark(4), minus, plus, slash), weighted = true)
+        val avg = MarkScale.average(listOf(mark(4, scale = GradeScale.FIVE), minus, plus, slash), weighted = true)
         assertNear(4.0, avg.value)
         assertEquals(3, avg.droppedMarks)
         assertTrue(avg.isPartial)
         assertEquals("4-", minus.rawValue)
         assertEquals("4/5", slash.rawValue)
-        val shown = SubjectSummary(marks = listOf(mark(4), minus)).displayedAverage(true)
+        val shown = SubjectSummary(marks = listOf(mark(4, scale = GradeScale.FIVE), minus)).displayedAverage(true)
         assertTrue(shown.isPartial)
         assertEquals(1, shown.countedMarks)
         assertEquals(1, shown.droppedMarks)
@@ -214,7 +215,7 @@ class MarkScaleTest {
 
     @Test
     fun textMarksAreNotNumericAndDoNotMakeAveragePartial() {
-        val avg = MarkScale.average(listOf(mark(5), mark(0, raw = "зач")), weighted = true)
+        val avg = MarkScale.average(listOf(mark(5, scale = GradeScale.FIVE), mark(0, raw = "зач")), weighted = true)
         assertNear(5.0, avg.value)
         assertFalse(avg.isPartial)
     }
@@ -223,7 +224,7 @@ class MarkScaleTest {
 
     @Test
     fun serverAverageIsShownAsServerInWeightedMode() {
-        val summary = SubjectSummary(marks = listOf(mark(5), mark(3)), serverAverage = 4.25)
+        val summary = SubjectSummary(marks = listOf(mark(5, scale = GradeScale.FIVE), mark(3, scale = GradeScale.FIVE)), serverAverage = 4.25)
         val weighted = summary.displayedAverage(showWeighted = true)
         assertEquals(AverageSource.SERVER, weighted.source)
         assertNear(4.25, weighted.value)
@@ -294,5 +295,39 @@ class MarkScaleTest {
         assertNull(result.safetyMargin)
         assertEquals(1, result.droppedMarksCount)
         assertEquals(GradeScale.TEN, result.scale)
+    }
+
+    @Test
+    fun unknownScaleAndBadWeightsAreNotCountedAsValidMarks() {
+        val marks = listOf(mark(10, scale = GradeScale.TEN), mark(3), mark(8, scale = GradeScale.TEN, weight = 0.0))
+        val average = MarkScale.average(marks, weighted = true)
+        assertNear(10.0, average.value)
+        assertEquals(1, average.countedMarks)
+        assertEquals(2, average.droppedMarks)
+        assertTrue(average.isPartial)
+        val unknown = SubjectSummary(marks = listOf(mark(8)), serverAverage = 6.8)
+        assertEquals(AverageSource.SERVER, unknown.displayedAverage(true).source)
+        assertFalse(unknown.localAverage(false).hasValue)
+        assertFalse(SubjectSummary(averageMark = 4.1).displayedAverage(true).hasValue)
+    }
+
+    @Test
+    fun calculatorHonorsSelectedTenPointScaleAndRejectsMixedScales() {
+        val previous = MarkScale.userScale
+        val subject = SubjectSummary(marks = listOf(mark(3, scale = GradeScale.FIVE), mark(10, scale = GradeScale.TEN)))
+        fun simulate() = MarkCalculatorEngine.calculate(
+            subject, MarkCalculatorEngine.buildInitialExistingMarks(subject), emptyList(), true, RoundingLimits()
+        )
+        try {
+            MarkScale.userScale = GradeScale.UNKNOWN
+            assertNear(0.0, simulate().simAverage)
+            assertTrue(MarkCalculatorEngine.choices(GradeScale.UNKNOWN).isEmpty())
+            MarkScale.userScale = GradeScale.TEN
+            assertNear(6.5, simulate().simAverage)
+            assertEquals((10 downTo 1).toList(), MarkCalculatorEngine.choices(simulate().scale))
+            assertEquals(listOf(5, 4, 3, 2), MarkCalculatorEngine.choices(GradeScale.FIVE))
+        } finally {
+            MarkScale.userScale = previous
+        }
     }
 }

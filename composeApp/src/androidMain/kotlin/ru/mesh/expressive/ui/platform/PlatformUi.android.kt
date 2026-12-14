@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.platform
 
+import ru.mesh.expressive.util.AppLog
 import android.graphics.BitmapFactory
 import android.content.Context
 import android.content.Intent
@@ -39,7 +40,9 @@ actual fun openExternalUrl(url: String) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         ctx.startActivity(intent)
-    } catch (_: Exception) {}
+    } catch (error: Exception) {
+        AppLog.w("Android.openUrl", error)
+    }
 }
 
 @Composable
@@ -57,7 +60,9 @@ actual fun rememberImagePickerLauncher(onPicked: (pathOrUri: String?) -> Unit): 
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-            } catch (_: Exception) {}
+            } catch (error: Exception) {
+                AppLog.w("Android.imagePermission", error)
+            }
         }
         onPicked(uri?.toString())
     }

@@ -1066,7 +1066,8 @@ fun SubjectMarksCard(
     // Small caption above the pill: local value next to a server one, or a partial marker.
     val avgCaption: String? = when {
         displayedAvg.source == AverageSource.SERVER && localAverage.hasValue ->
-            "лок. " + formatDecimal(localAverage.value, 2) + if (localAverage.isPartial) "*" else ""
+            "МЭШ • лок. " + formatDecimal(localAverage.value, 2) + if (localAverage.isPartial) "*" else ""
+        displayedAvg.source == AverageSource.SERVER -> "МЭШ"
         displayedAvg.source == AverageSource.LOCAL && displayedAvg.isPartial ->
             "частично ${displayedAvg.countedMarks}/${displayedAvg.countedMarks + displayedAvg.droppedMarks}"
         else -> null
@@ -1135,7 +1136,7 @@ fun SubjectMarksCard(
                     val subtitleText = when {
                         hasFinalMark -> "${subjectSummary.marks.size} оценок • $finalMarkLabel"
                         canForecast -> "${subjectSummary.marks.size} оценок • Прогноз: $predictedMark"
-                        effAvg > 0.0 -> "${subjectSummary.marks.size} оценок"
+                        effAvg > 0.0 || subjectSummary.marks.isNotEmpty() -> "${subjectSummary.marks.size} оценок"
                         else -> "Оценок пока нет"
                     }
                     Text(

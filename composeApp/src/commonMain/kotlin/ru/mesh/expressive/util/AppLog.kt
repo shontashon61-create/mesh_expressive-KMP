@@ -1,7 +1,8 @@
 package ru.mesh.expressive.util
 
 import kotlin.coroutines.cancellation.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -11,35 +12,35 @@ import kotlinx.datetime.toLocalDateTime
  *
  * Keeps only the last [MAX_ENTRIES] lines: timestamp, fixed call-site tag and error type.
  * Exception messages, causes, request URLs and response bodies are never stored.
- * Cancellation is rethrown so coroutines keep stopping correctly (a withTimeout timeout is only logged).
+ * Cancellation is rethrown so coroutines keep stopping correctly.
  */
 object AppLog {
     const val MAX_ENTRIES = 200
     private const val MAX_MESSAGE_LENGTH = 300
 
-    // Immutable snapshot swapped on every write: a racing write may drop a line, but never crashes.
-    private var snapshot: List<String> = emptyList()
+    private val snapshot = MutableStateFlow<List<String>>(emptyList())
 
-    val entries: List<String> get() = snapshot
+    val entries: List<String> get() = snapshot.value
 
     fun w(tag: String, error: Throwable) {
-        // A withTimeout timeout used to be swallowed by these catch blocks; keep that behaviour and only log it.
-        if (error is CancellationException && error !is TimeoutCancellationException) throw error
+        if (error is CancellationException) throw error
         val type = error::class.simpleName ?: "Throwable"
         record(tag, type)
     }
 
     fun clear() {
-        snapshot = emptyList()
+        snapshot.value = emptyList()
     }
 
     internal fun record(tag: String, message: String, time: String = currentTime()) {
         try {
             val line = "[$time][W][${redact(tag)}] ${redact(message).take(MAX_MESSAGE_LENGTH)}"
-            val current = snapshot
-            snapshot = if (current.size >= MAX_ENTRIES) current.drop(current.size - MAX_ENTRIES + 1) + line else current + line
-        } catch (_: Throwable) {
-            // Logging must never break the caller.
+            snapshot.update { current ->
+                if (current.size >= MAX_ENTRIES) current.drop(1) + line else current + line
+            }
+        } catch (failure: Exception) {
+            // Do not call the logger recursively if formatting fails.
+            if (failure is CancellationException) throw failure
         }
     }
 
@@ -68,7 +69,8 @@ object AppLog {
         val mm = dt.minute.toString().padStart(2, '0')
         val ss = dt.second.toString().padStart(2, '0')
         "$hh:$mm:$ss"
-    } catch (_: Throwable) {
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
         "--:--:--"
     }
 }

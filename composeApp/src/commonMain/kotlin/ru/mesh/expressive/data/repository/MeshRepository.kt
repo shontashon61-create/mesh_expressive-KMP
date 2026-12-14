@@ -7023,6 +7023,9 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
         }
         _weekSchedule.value = emptyMap()
+        // A failed refresh must not leave the previous child's lessons on the dashboard.
+        _scheduleToday.value = emptyList()
+        _scheduleTomorrow.value = emptyList()
         _homeworkList.value = emptyList()
         _subjectSummaries.value = emptyList()
         fetchRemoteData()

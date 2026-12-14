@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.components
 
+import ru.mesh.expressive.util.AppLog
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -565,7 +566,8 @@ private suspend fun copyCdzImagesAndTextToClipboard(
                     ClipData.newUri(context.contentResolver, "ЦДЗ изображение ${idx + 1}", img.uri)
                 )
                 delay(350L)
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                AppLog.w("Android.copyImage", error)
             }
         }
         if (exportData.preparedImages.isNotEmpty()) {
@@ -616,7 +618,8 @@ private fun saveCdzImagesToGallery(
                 resolver.update(outUri, doneValues, null, null)
             }
             saved++
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            AppLog.w("Android.saveToGallery", error)
         }
     }
     return saved
@@ -943,7 +946,8 @@ private fun prepareCdzImagesForClipboard(
                     bytes = conn.inputStream.use { it.readBytes() }
                 }
                 conn.disconnect()
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                AppLog.w("Android.fetchImage", error)
             }
         }
 
@@ -956,7 +960,8 @@ private fun prepareCdzImagesForClipboard(
                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                 result.add(PreparedCdzImage(uri = uri, fileName = file.name))
                 saved = true
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                AppLog.w("Android.prepareImage", error)
             }
         }
         if (!saved && (url.startsWith("http://") || url.startsWith("https://"))) {

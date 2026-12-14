@@ -741,7 +741,7 @@ data class SubjectSummary(
                 scale = scale
             )
             // Old cache: no serverAverage field and no marks.
-            marks.isEmpty() && averageMark > 0.0 ->
+            scale != GradeScale.UNKNOWN && marks.isEmpty() && averageMark > 0.0 ->
                 DisplayedAverage(averageMark, AverageSource.LOCAL, scale = scale)
             else -> DisplayedAverage.NONE.copy(scale = scale)
         }

@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.platform
 
+import ru.mesh.expressive.util.AppLog
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -78,7 +79,9 @@ actual fun platformOpenAttachment(url: String, fileName: String) {
             }
             ctx.startActivity(intent)
             return
-        } catch (_: Exception) {}
+        } catch (error: Exception) {
+            AppLog.w("Android.openFile", error)
+        }
     }
     if (url.isNotBlank()) {
         openExternalUrl(url)
@@ -114,5 +117,7 @@ actual fun platformClearWebCookies() {
     try {
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
-    } catch (_: Exception) {}
+    } catch (error: Exception) {
+        AppLog.w("Android.clearWebData", error)
+    }
 }

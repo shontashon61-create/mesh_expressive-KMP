@@ -122,7 +122,7 @@ object MarkScale {
     fun isInRange(value: Int, scale: GradeScale): Boolean = when (scale) {
         GradeScale.FIVE -> value in FIVE_RANGE
         GradeScale.TEN -> value in TEN_RANGE
-        GradeScale.UNKNOWN -> value > 0
+        GradeScale.UNKNOWN -> false
     }
 
     private fun looksNumeric(raw: String): Boolean = raw.any { it.isDigit() }
@@ -132,7 +132,7 @@ object MarkScale {
      * - active point: pending, not counted;
      * - expired point without a value: 2 only on a confirmed five-point scale, otherwise dropped;
      * - plain integer: counted when it fits the confirmed scale (FIVE 2..5, TEN 1..10),
-     *   any positive integer when the scale is unknown;
+     *   otherwise retain the raw mark for display only;
      * - "4-", "5+", "4/5" and similar: no confirmed numeric value, dropped;
      * - text marks: not numeric.
      */
@@ -174,11 +174,13 @@ object MarkScale {
             when (val c = classify(mark)) {
                 is MarkCount.Counted -> {
                     val w = if (weighted) mark.weight else 1.0
-                    if (w > 0.0) {
+                    if (w.isFinite() && w > 0.0) {
                         sum += c.value * w
                         totalWeight += w
+                        counted++
+                    } else {
+                        dropped++
                     }
-                    counted++
                 }
                 MarkCount.PendingPoint -> pending++
                 MarkCount.Dropped -> dropped++

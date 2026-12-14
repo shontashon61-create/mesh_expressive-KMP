@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.platform
 
+import ru.mesh.expressive.util.AppLog
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.statement.readRawBytes
@@ -58,7 +59,9 @@ actual fun platformOpenAttachment(url: String, fileName: String) {
                 Desktop.getDesktop().open(localFile)
                 return
             }
-        } catch (_: Exception) {}
+        } catch (error: Exception) {
+            AppLog.w("Desktop.openFile", error)
+        }
         try {
             val os = System.getProperty("os.name")?.lowercase().orEmpty()
             val cmd = when {
@@ -68,7 +71,9 @@ actual fun platformOpenAttachment(url: String, fileName: String) {
             }
             ProcessBuilder(cmd).start()
             return
-        } catch (_: Exception) {}
+        } catch (error: Exception) {
+            AppLog.w("Desktop.openFileFallback", error)
+        }
     }
     if (url.isNotBlank()) {
         openExternalUrl(url)

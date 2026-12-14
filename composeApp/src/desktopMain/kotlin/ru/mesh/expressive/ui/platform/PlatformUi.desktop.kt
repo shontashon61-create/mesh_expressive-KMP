@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.platform
 
+import ru.mesh.expressive.util.AppLog
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
@@ -31,7 +32,9 @@ actual fun openExternalUrl(url: String) {
             Desktop.getDesktop().browse(URI(url))
             return
         }
-    } catch (_: Exception) {}
+    } catch (error: Exception) {
+        AppLog.w("Desktop.openUrl", error)
+    }
     try {
         val os = System.getProperty("os.name")?.lowercase().orEmpty()
         val cmd = when {
@@ -40,7 +43,9 @@ actual fun openExternalUrl(url: String) {
             else -> listOf("cmd", "/c", "start", url)
         }
         ProcessBuilder(cmd).start()
-    } catch (_: Exception) {}
+    } catch (error: Exception) {
+        AppLog.w("Desktop.openUrlFallback", error)
+    }
 }
 
 @Composable

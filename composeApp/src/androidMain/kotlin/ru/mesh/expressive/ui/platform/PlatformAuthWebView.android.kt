@@ -1,5 +1,6 @@
 package ru.mesh.expressive.ui.platform
 
+import ru.mesh.expressive.util.AppLog
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
@@ -87,7 +88,8 @@ actual fun PlatformAuthWebView(
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
                                     context.startActivity(intent)
-                                } catch (_: Exception) {
+                                } catch (error: Exception) {
+                                    AppLog.w("Android.openExternalAuth", error)
                                 }
                                 return true
                             }

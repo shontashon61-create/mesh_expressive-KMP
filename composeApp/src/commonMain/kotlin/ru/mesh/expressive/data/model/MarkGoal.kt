@@ -50,7 +50,7 @@ object MarkGoalPlanner {
         for (mark in marks) {
             val counted = MarkScale.countedValue(mark) ?: continue
             val mw = if (weighted) mark.weight else 1.0
-            if (mw > 0.0) {
+            if (mw.isFinite() && mw > 0.0) {
                 sum += counted * mw
                 totalWeight += mw
             }
