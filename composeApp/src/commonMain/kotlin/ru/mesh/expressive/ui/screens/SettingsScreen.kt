@@ -62,6 +62,7 @@ import ru.mesh.expressive.ui.platform.formatDecimal
 import ru.mesh.expressive.ui.platform.rememberFilePickerLauncher
 import ru.mesh.expressive.ui.platform.rememberImagePickerLauncher
 import ru.mesh.expressive.ui.platform.showPlatformToast
+import ru.mesh.expressive.ui.platform.widgetStore
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MainTab
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
@@ -576,7 +577,8 @@ fun SettingsScreen(
                     val visualStyleOptions = remember {
                         listOf(
                             ru.mesh.expressive.ui.theme.VISUAL_STYLE_CLASSIC to "Обычный",
-                            ru.mesh.expressive.ui.theme.VISUAL_STYLE_MONOCHROME to "Как в видео"
+                            ru.mesh.expressive.ui.theme.VISUAL_STYLE_MONOCHROME to "Как в видео",
+                            VISUAL_STYLE_NEW_YEAR to "Новогодний"
                         )
                     }
                     val selectedVisualStyle = visualStyleOptions.find { it.first == visualStyle } ?: visualStyleOptions.first()
@@ -586,7 +588,7 @@ fun SettingsScreen(
                         onItemSelected = { viewModel.setVisualStyle(it.first) },
                         label = { it.second },
                         showCheckmark = true,
-                        scrollable = false
+                        scrollable = true
                     )
                 }
                 ExpressiveSegmentedCard(index = 1, count = 8) {
@@ -1364,6 +1366,29 @@ fun SettingsScreen(
                             showPlatformToast("Интерактивный гид запущен")
                         }
                     )
+                }
+            }
+        }
+
+        widgetStore?.let { store ->
+            item(key = "widget_storage") {
+                var result by remember { mutableStateOf<String?>(null) }
+                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Виджет «Что сейчас»", style = MaterialTheme.typography.titleMedium)
+                        val enabled by viewModel.widgetEnabled.collectAsState()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Показывать расписание на экране «Домой»",
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(checked = enabled, onCheckedChange = { viewModel.setWidgetEnabled(it) })
+                        }
+                        FilledTonalButton(onClick = { result = store.checkStorage() }) {
+                            Text("Проверить хранилище виджета")
+                        }
+                        result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    }
                 }
             }
         }

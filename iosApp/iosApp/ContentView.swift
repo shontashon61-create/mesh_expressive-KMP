@@ -4,6 +4,7 @@ import ComposeApp
 
 struct ComposeView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIViewController {
+        MainViewControllerKt.setWidgetStore(store: WidgetBridge())
         MainViewControllerKt.setOAuthPresenter(presenter: OAuthPresenter.shared)
         return MainViewControllerKt.MainViewController(dockFactory: NativeDockFactory())
     }

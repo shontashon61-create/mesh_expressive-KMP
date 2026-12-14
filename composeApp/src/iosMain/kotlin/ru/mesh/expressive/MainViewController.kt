@@ -13,6 +13,8 @@ import ru.mesh.expressive.ui.components.IOSDockFactory
 import ru.mesh.expressive.ui.components.IOSNativeDock
 import ru.mesh.expressive.ui.components.LocalNativeDock
 import ru.mesh.expressive.ui.platform.iosEdgeSwipeBack
+import ru.mesh.expressive.ui.platform.IOSWidgetStore
+import ru.mesh.expressive.ui.platform.widgetStore
 
 fun MainViewController(dockFactory: IOSDockFactory) = ComposeUIViewController {
     val dock = remember(dockFactory) { IOSNativeDock(dockFactory) }
@@ -21,6 +23,10 @@ fun MainViewController(dockFactory: IOSDockFactory) = ComposeUIViewController {
             App()
         }
     }
+}
+
+fun setWidgetStore(store: IOSWidgetStore) {
+    widgetStore = store
 }
 
 fun setOAuthPresenter(presenter: IOSOAuthPresenter) {

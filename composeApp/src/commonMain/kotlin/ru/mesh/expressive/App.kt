@@ -134,6 +134,7 @@ fun App() {
             appFontScale = appFontScale,
             appFontWeightDelta = appFontWeightDelta
         ) {
+            ru.mesh.expressive.ui.platform.WidgetSync(mainViewModel)
             val desktopBackRegistry = remember { DesktopBackRegistry() }
             val desktopSheetOverlayState = remember { DesktopSheetOverlayState() }
             val contentBottomPadding = if (isDesktopPlatform()) 24.dp else 120.dp

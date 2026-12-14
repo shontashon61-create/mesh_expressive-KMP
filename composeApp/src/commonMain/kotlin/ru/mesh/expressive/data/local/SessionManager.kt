@@ -520,6 +520,10 @@ class SessionManager(
         get() = settings.getBoolean("widget_live_progress_bg", true)
         set(value) = settings.putBoolean("widget_live_progress_bg", value)
 
+    var widgetEnabled: Boolean
+        get() = settings.getBoolean("ios_widget_enabled", false)
+        set(value) = settings.putBoolean("ios_widget_enabled", value)
+
     var widgetShowRoom: Boolean
         get() = settings.getBoolean("widget_show_room", true)
         set(value) = settings.putBoolean("widget_show_room", value)

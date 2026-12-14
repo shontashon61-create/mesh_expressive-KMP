@@ -381,6 +381,14 @@ class MeshMainViewModel(
     private val _showScheduleTeacher = MutableStateFlow(sessionManager.showScheduleTeacher)
     val showScheduleTeacher: StateFlow<Boolean> = _showScheduleTeacher.asStateFlow()
 
+    private val _widgetEnabled = MutableStateFlow(sessionManager.widgetEnabled)
+    val widgetEnabled: StateFlow<Boolean> = _widgetEnabled.asStateFlow()
+
+    fun setWidgetEnabled(enabled: Boolean) {
+        sessionManager.widgetEnabled = enabled
+        _widgetEnabled.value = enabled
+    }
+
     private val _widgetShowRoom = MutableStateFlow(sessionManager.widgetShowRoom)
     val widgetShowRoom: StateFlow<Boolean> = _widgetShowRoom.asStateFlow()
 
@@ -1543,7 +1551,11 @@ class MeshMainViewModel(
     }
 
     fun setVisualStyle(style: String) {
-        val normalized = if (style == "MONOCHROME") "MONOCHROME" else "CLASSIC"
+        val normalized = when (style) {
+            ru.mesh.expressive.ui.theme.VISUAL_STYLE_MONOCHROME,
+            ru.mesh.expressive.ui.theme.VISUAL_STYLE_NEW_YEAR -> style
+            else -> ru.mesh.expressive.ui.theme.VISUAL_STYLE_CLASSIC
+        }
         sessionManager.visualStyle = normalized
         _visualStyle.value = normalized
     }
@@ -2388,6 +2400,7 @@ class MeshMainViewModel(
     }
 
     fun logout() {
+        setWidgetEnabled(false)
         resetOAuthState()
         platformClearWebCookies()
         repository.logout()

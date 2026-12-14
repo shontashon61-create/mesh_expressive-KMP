@@ -112,9 +112,26 @@ private val MonochromeDarkColorScheme = darkColorScheme(
     surfaceContainerLowest = Color.Black
 )
 
+private val winterNight by lazy {
+    generateM3ColorScheme(Color(0xFF55D8B9), true).copy(
+        primary = Color(0xFF89F2CC), onPrimary = Color(0xFF00382D),
+        background = Color(0xFF09192E), surface = Color(0xFF09192E),
+        surfaceContainerLowest = Color(0xFF061323), surfaceContainerLow = Color(0xFF102641),
+        surfaceContainer = Color(0xFF16304C), surfaceContainerHigh = Color(0xFF1F3C58),
+        surfaceContainerHighest = Color(0xFF294863), onSurface = Color(0xFFF2F9FF)
+    )
+}
+private val winterDay by lazy {
+    generateM3ColorScheme(Color(0xFF007E6E), false).copy(
+        background = Color(0xFFF0F8FF), surface = Color(0xFFF0F8FF),
+        surfaceContainerLow = Color(0xFFE5F3FF), onSurface = Color(0xFF102641)
+    )
+}
+
 val LocalIsDarkTheme = staticCompositionLocalOf { false }
 const val VISUAL_STYLE_CLASSIC = "CLASSIC"
 const val VISUAL_STYLE_MONOCHROME = "MONOCHROME"
+const val VISUAL_STYLE_NEW_YEAR = "NEW_YEAR"
 val LocalVisualStyle = staticCompositionLocalOf { VISUAL_STYLE_CLASSIC }
 
 @Composable
@@ -135,7 +152,9 @@ fun MeshExpressiveTheme(
     content: @Composable () -> Unit
 ) {
     val effectiveDarkTheme = darkTheme
-    val baseColorScheme = if (visualStyle == VISUAL_STYLE_MONOCHROME) {
+    val baseColorScheme = if (visualStyle == VISUAL_STYLE_NEW_YEAR) {
+        if (darkTheme) winterNight else winterDay
+    } else if (visualStyle == VISUAL_STYLE_MONOCHROME) {
         if (darkTheme) MonochromeDarkColorScheme else MonochromeLightColorScheme
     } else {
         when {

@@ -96,6 +96,9 @@ jobs:
           mkdir -p build/ipa/Payload
           cp -R iosApp/build/MeshExpressive.xcarchive/Products/Applications/MeshExpressive.app build/ipa/Payload/
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" build/ipa/Payload/MeshExpressive.app/Info.plist
+          WIDGET_PLIST=build/ipa/Payload/MeshExpressive.app/PlugIns/MeshNow.appex/Info.plist
+          test -f "$WIDGET_PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" "$WIDGET_PLIST"
           (cd build/ipa && zip -qry "../$IPA_NAME" Payload)
 
           unzip -Z1 "build/$IPA_NAME" > build/ipa/entries.txt
