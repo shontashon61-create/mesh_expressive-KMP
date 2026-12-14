@@ -37,19 +37,6 @@ jobs:
       - name: Run shared Kotlin regression tests
         run: ./gradlew :composeApp:desktopTest --no-daemon
 
-      - name: Locate Xcode with the iOS 26 SDK
-        id: swift-xcode
-        run: |
-          for xcode in /Applications/Xcode_26*.app; do
-            developer_dir="$xcode/Contents/Developer"
-            if DEVELOPER_DIR="$developer_dir" xcrun --sdk iphoneos --show-sdk-version | grep -Eq '^26\.'; then
-              echo "developer_dir=$developer_dir" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo 'Xcode with the iOS 26 SDK is required for Liquid Glass.' >&2
-          exit 1
-
       - name: Build ComposeApp Framework (iosArm64)
         run: |
           BUILT_PRODUCTS_DIR="$PWD/iosApp/build" CONTENTS_FOLDER_PATH=resources \
@@ -64,6 +51,27 @@ jobs:
       - name: Generate Xcode Project
         working-directory: iosApp
         run: xcodegen generate
+
+      - name: Select Xcode 26 with a usable iOS device destination
+        id: swift-xcode
+        working-directory: iosApp
+        run: |
+          # An installed SDK alone doesn't guarantee that the scheme can archive for iOS.
+          for developer_dir in "$(xcode-select -p)" /Applications/Xcode_26.6.app/Contents/Developer /Applications/Xcode_26*.app/Contents/Developer; do
+            [[ -x "$developer_dir/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$developer_dir"
+            xcodebuild -version | grep -Eq '^Xcode 26\.' || continue
+            xcrun --sdk iphoneos --show-sdk-version | grep -Eq '^26\.' || continue
+            if xcodebuild -project MeshExpressive.xcodeproj -scheme MeshExpressive \
+                -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+                -showBuildSettings >/dev/null; then
+              echo "Using $developer_dir for the iOS archive"
+              echo "developer_dir=$developer_dir" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo 'No Xcode 26 installation accepts the generic iOS destination for MeshExpressive.' >&2
+          exit 1
 
       - name: Archive unsigned iOS App
         working-directory: iosApp
