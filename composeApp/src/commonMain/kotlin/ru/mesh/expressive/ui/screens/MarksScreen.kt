@@ -42,6 +42,7 @@ import ru.mesh.expressive.data.model.MarkScale
 import ru.mesh.expressive.data.model.StudyPeriodOption
 import ru.mesh.expressive.data.model.SubjectPeriodInfo
 import ru.mesh.expressive.data.model.SubjectSummary
+import ru.mesh.expressive.ui.components.MarkDynamicsChart
 import ru.mesh.expressive.util.MarkHistoryOrdering
 import ru.mesh.expressive.ui.components.ExpressiveChipSegmentedToggle
 import ru.mesh.expressive.ui.components.ExpressiveMarkPlaque
@@ -1199,6 +1200,9 @@ fun SubjectMarksCard(
             AnimatedVisibility(visible = isExpanded) {
                 Column(modifier = Modifier.padding(top = 16.dp)) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    MarkDynamicsChart(marks = subjectSummary.marks, showWeighted = showWeightedGpa)
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Row(
