@@ -728,21 +728,22 @@ data class SubjectSummary(
     fun displayedAverage(showWeighted: Boolean): DisplayedAverage {
         val local = localAverage(showWeighted)
         val server = serverAverage?.takeIf { it > 0.0 }
+        val scale = MarkScale.effective(local.scale)
         return when {
             server != null && (showWeighted || !local.hasValue) ->
-                DisplayedAverage(server, AverageSource.SERVER, scale = local.scale)
+                DisplayedAverage(server, AverageSource.SERVER, scale = scale)
             local.hasValue -> DisplayedAverage(
                 value = local.value,
                 source = AverageSource.LOCAL,
                 isPartial = local.isPartial,
                 countedMarks = local.countedMarks,
                 droppedMarks = local.droppedMarks,
-                scale = local.scale
+                scale = scale
             )
             // Old cache: no serverAverage field and no marks.
             marks.isEmpty() && averageMark > 0.0 ->
-                DisplayedAverage(averageMark, AverageSource.LOCAL, scale = local.scale)
-            else -> DisplayedAverage.NONE.copy(scale = local.scale)
+                DisplayedAverage(averageMark, AverageSource.LOCAL, scale = scale)
+            else -> DisplayedAverage.NONE.copy(scale = scale)
         }
     }
 

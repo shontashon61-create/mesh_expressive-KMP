@@ -98,6 +98,46 @@ class MarkScaleTest {
         assertTrue(avg.isPartial)
     }
 
+    @Test
+    fun unknownScaleBelowFiveDoesNotEnableForecast() {
+        val subject = SubjectSummary(marks = listOf(mark(4), mark(5)), serverAverage = 4.5)
+        val shown = subject.displayedAverage(showWeighted = true)
+        assertEquals(GradeScale.UNKNOWN, shown.scale)
+        assertFalse(shown.allowsFivePointForecast)
+
+        val result = MarkCalculatorEngine.calculate(
+            subject = subject,
+            existingMarks = MarkCalculatorEngine.buildInitialExistingMarks(subject),
+            virtualMarks = emptyList(),
+            showWeighted = true,
+            limits = RoundingLimits()
+        )
+        assertFalse(result.fivePointForecast)
+        assertEquals(0, result.simFinalMark)
+        assertTrue(result.goalHints.isEmpty())
+    }
+
+    @Test
+    fun explicitFivePointSettingEnablesForecastWithoutMarkScaleData() {
+        val oldScale = MarkScale.userScale
+        try {
+            MarkScale.userScale = GradeScale.FIVE
+            val subject = SubjectSummary(marks = emptyList(), serverAverage = 4.5)
+            assertEquals(GradeScale.FIVE, subject.displayedAverage(showWeighted = true).scale)
+            assertTrue(subject.displayedAverage(showWeighted = true).allowsFivePointForecast)
+            val result = MarkCalculatorEngine.calculate(
+                subject = subject,
+                existingMarks = emptyList(),
+                virtualMarks = emptyList(),
+                showWeighted = true,
+                limits = RoundingLimits()
+            )
+            assertTrue(result.fivePointForecast)
+        } finally {
+            MarkScale.userScale = oldScale
+        }
+    }
+
     // --- confirmed five-point scale: existing rules ---
 
     @Test
@@ -221,7 +261,7 @@ class MarkScaleTest {
 
     @Test
     fun calculatorBaseMatchesSimulationWhenNothingChanged() {
-        val subject = SubjectSummary(marks = listOf(mark(5), mark(4), mark(4)), serverAverage = 3.9)
+        val subject = SubjectSummary(marks = listOf(mark(5, scale = GradeScale.FIVE), mark(4, scale = GradeScale.FIVE), mark(4, scale = GradeScale.FIVE)), serverAverage = 3.9)
         val result = MarkCalculatorEngine.calculate(
             subject = subject,
             existingMarks = MarkCalculatorEngine.buildInitialExistingMarks(subject),

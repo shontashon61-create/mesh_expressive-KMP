@@ -59,9 +59,9 @@ data class DisplayedAverage(
 ) {
     val hasValue: Boolean get() = source != AverageSource.NONE && value > 0.0
 
-    /** Five-point thresholds (4.60 -> 5 ...) make sense only outside a confirmed ten-point scale. */
+    /** Five-point thresholds require a confirmed API scale or explicit Settings choice. */
     val allowsFivePointForecast: Boolean
-        get() = hasValue && scale != GradeScale.TEN && value <= 5.0
+        get() = hasValue && scale == GradeScale.FIVE && value <= 5.0
 
     companion object {
         val NONE = DisplayedAverage(0.0, AverageSource.NONE)

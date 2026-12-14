@@ -95,7 +95,7 @@ object MarkCalculatorEngine {
         showWeighted: Boolean,
         limits: RoundingLimits
     ): SimulationResult {
-        val scale = MarkScale.scaleOf(subject.marks)
+        val scale = MarkScale.effective(MarkScale.scaleOf(subject.marks))
         var baseSum = 0.0
         var baseWeight = 0.0
         var sum = 0.0
@@ -141,7 +141,7 @@ object MarkCalculatorEngine {
 
         val baseAverage = if (baseWeight > 0.0) baseSum / baseWeight else 0.0
         val simAverage = if (weight > 0.0) sum / weight else 0.0
-        val fivePointForecast = scale != GradeScale.TEN && baseAverage <= 5.0 && simAverage <= 5.0
+        val fivePointForecast = scale == GradeScale.FIVE && baseAverage <= 5.0 && simAverage <= 5.0
         val baseFinalMark = if (fivePointForecast) limits.resolveFinalMark(baseAverage) else 0
         val simFinalMark = if (fivePointForecast) limits.resolveFinalMark(simAverage) else 0
         val delta = if (baseAverage > 0.0 && simAverage > 0.0) simAverage - baseAverage else 0.0
