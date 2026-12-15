@@ -77,15 +77,13 @@ class AiApiService(private val client: HttpClient) {
         val status = resp.status.value
         val respHeaders = resp.headers.entries().associate { it.key to it.value }
         if (status !in 200..299) {
-            val errBody = runCatching { resp.bodyAsText() }.getOrDefault("")
             return ApiResponse(
                 statusCode = status,
                 data = null,
-                errorText = errBody,
                 headers = respHeaders,
             )
         }
-        val text = runCatching { resp.bodyAsText() }.getOrDefault("")
+        val text = resp.bodyAsText()
         val parsed: T? = when (T::class) {
             JsonElement::class -> if (text.isBlank()) null else meshJson.parseToJsonElement(text) as T
             String::class -> text as T

@@ -23,6 +23,7 @@ import ru.mesh.expressive.ui.components.ExpressiveEmptyState
 import ru.mesh.expressive.ui.components.ExpressivePullToRefreshBox
 import ru.mesh.expressive.ui.components.M3ConnectedButtonGroup
 import ru.mesh.expressive.ui.theme.*
+import ru.mesh.expressive.ui.viewmodel.MainTab
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
 
 @Composable
@@ -31,12 +32,13 @@ fun EventsFeedScreen(viewModel: MeshMainViewModel) {
     val isLoading by viewModel.isEventsFeedLoading.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
 
-    LaunchedEffect(Unit) {
-        viewModel.refreshEventsFeed()
-    }
-
-    LaunchedEffect(events) {
-        viewModel.markEventsFeedAsRead(events)
+    val currentTab by viewModel.currentTab.collectAsState()
+    // Pager neighbours can be composed before the user visits them.
+    LaunchedEffect(currentTab) {
+        if (currentTab == MainTab.EVENTS_FEED) {
+            viewModel.markEventsFeedAsRead()
+            viewModel.refreshEventsFeed()
+        }
     }
 
     EventsFeedContent(

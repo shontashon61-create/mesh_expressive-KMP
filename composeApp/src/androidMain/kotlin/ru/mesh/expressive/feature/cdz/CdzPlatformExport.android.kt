@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import ru.mesh.expressive.ui.platform.androidFileOpsContext
+import ru.mesh.expressive.ui.platform.writePublishedFile
 import java.io.File
 
 internal actual suspend fun platformSaveCdzImagesToGallery(
@@ -32,19 +33,11 @@ internal actual suspend fun platformSaveCdzImagesToGallery(
                         MediaStore.Images.Media.RELATIVE_PATH,
                         Environment.DIRECTORY_PICTURES + "/MeshExpressive",
                     )
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
             }
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return@runCatching
-            resolver.openOutputStream(uri)?.use { out ->
+            if (img.bytes.isEmpty()) return@runCatching
+            resolver.writePublishedFile(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) { out ->
                 out.write(img.bytes)
-                out.flush()
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
             }
             saved++
         }

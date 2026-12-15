@@ -147,17 +147,21 @@ private class AndroidPlatformWallpaperHelper(
                 Bitmap.createBitmap(bitmap, cropLeft, cropTop, cropW, cropH)
             }
 
-            context.filesDir.listFiles { _, name ->
+            val previous = context.filesDir.listFiles { _, name ->
                 name.startsWith("custom_wallpaper_") && (name.endsWith(".jpg") || name.endsWith(".png"))
-            }?.forEach { it.delete() }
-
-            val outFile = File(context.filesDir, "custom_wallpaper_${System.currentTimeMillis()}.png")
-            FileOutputStream(outFile).use { fos ->
-                finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
-            if (finalBitmap != bitmap) {
-                finalBitmap.recycle()
+            val outFile = File.createTempFile("custom_wallpaper_", ".png", context.filesDir)
+            try {
+                FileOutputStream(outFile).use { fos ->
+                    check(finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, fos))
+                }
+            } catch (failure: Exception) {
+                outFile.delete()
+                throw failure
+            } finally {
+                if (finalBitmap != bitmap) finalBitmap.recycle()
             }
+            previous?.forEach { old -> runCatching { old.delete() } }
             outFile.absolutePath
         } catch (_: Exception) {
             null

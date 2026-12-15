@@ -322,16 +322,14 @@ fun TeacherAttachmentsSection(
     }
 }
 
-private fun videoDownloadName(title: String, url: String): String {
-    val lastSegment = url.substringBefore('?').substringAfterLast('/')
-    val extension = lastSegment.substringAfterLast('.', "")
-        .lowercase()
-        .takeIf { it in setOf("mp4", "m4v", "mov", "webm") }
-        ?: title.substringAfterLast('.', "").lowercase()
-            .takeIf { it in setOf("mp4", "m4v", "mov", "webm") }
-        ?: "mp4"
-    val base = title.trim()
-        .removeSuffix(".$extension")
+internal fun videoDownloadName(title: String, url: String): String {
+    val videoTypes = setOf("mp4", "m4v", "mov", "webm")
+    val name = title.trim()
+    val titleExtension = name.substringAfterLast('.', "").lowercase().takeIf { it in videoTypes }
+    val lastSegment = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+    val extension = lastSegment.substringAfterLast('.', "").lowercase().takeIf { it in videoTypes }
+        ?: titleExtension ?: "mp4"
+    val base = (if (titleExtension != null) name.substringBeforeLast('.') else name)
         .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
         .trim()
         .take(72)

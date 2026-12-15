@@ -78,12 +78,16 @@ fun gapAnswers(answer: JsonObject?, positions: JsonArray?): List<CdzGapAnswer> {
     for (index in 0 until items.size) {
         val item = items.optJSONObject(index) ?: continue
         val positionId = item.optString("position_id").trim()
-        val strings = item.optJSONArray("input_strings") ?: continue
+        val strings = item.optJSONArray("input_strings")
         val key = positionId.ifBlank { "item-$index" }
         val target = if (order.isEmpty() || order.containsKey(positionId)) grouped else extra
-        for (stringIndex in 0 until strings.size) {
-            val value = strings.optString(stringIndex).trim()
-            if (value.isNotBlank()) target.getOrPut(key) { linkedSetOf() }.add(value)
+        val values = strings?.mapNotNull { it.asCdzString().trim().takeIf(String::isNotBlank) }.orEmpty()
+        if (values.isNotEmpty()) {
+            target.getOrPut(key) { linkedSetOf() }.addAll(values)
+        } else {
+            // Older payloads use a scalar string, as in gapTextInputSelections.
+            val scalar = item.optString("string").trim()
+            if (scalar.isNotEmpty()) target.getOrPut(key) { linkedSetOf() }.add(scalar)
         }
     }
 

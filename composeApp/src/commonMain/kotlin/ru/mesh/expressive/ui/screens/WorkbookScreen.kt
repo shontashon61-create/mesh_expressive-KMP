@@ -136,7 +136,9 @@ import ru.mesh.expressive.ui.components.M3WavyProgressIndicator
 import ru.mesh.expressive.ui.components.PlatformFileDownloader
 import ru.mesh.expressive.ui.components.formatMarkBadgeText
 import ru.mesh.expressive.ui.components.getMarkPlaqueColors
+import ru.mesh.expressive.ui.components.rememberPlatformCameraLauncher
 import ru.mesh.expressive.ui.platform.formatDecimal
+import ru.mesh.expressive.ui.platform.isDesktopPlatform
 import ru.mesh.expressive.ui.platform.rememberImagePickerLauncher
 import ru.mesh.expressive.ui.platform.showPlatformToast
 import ru.mesh.expressive.ui.theme.ExpressiveBottomSheetShape
@@ -164,6 +166,22 @@ internal data class WorkbookOpenRequest(
     val subjectName: String,
     val lessonDate: String
 )
+
+internal fun WorkbookActiveLessonItem.isEditableAt(nowMs: Long): Boolean =
+    nowMs >= beginMs && nowMs < deadlineMs
+
+internal fun WorkbookUiState.editableFile(
+    lesson: WorkbookActiveLessonItem,
+    file: StudentWorkAttachmentInfo,
+    nowMs: Long
+): Pair<WorkbookActiveLessonItem, StudentWorkAttachmentInfo>? {
+    if (lesson.studentWorkId == null || uploadingLessonId != null) return null
+    val current = activeLessons.firstOrNull {
+        it.lessonScheduleItemId == lesson.lessonScheduleItemId &&
+            it.studentWorkId == lesson.studentWorkId && it.isEditableAt(nowMs)
+    } ?: return null
+    return current to (current.files.firstOrNull { it.id == file.id && it.isRemovable } ?: return null)
+}
 
 private data class WorkbookPhotoPreviewTarget(
     val title: String,
@@ -212,14 +230,15 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
         }
     }
 
-    var viewMode by remember { mutableStateOf(WorkbookViewMode.LATEST) }
-    var selectedPeriodId by remember { mutableStateOf<String?>(null) }
-    var selectedSubjectId by remember { mutableStateOf<Long?>(null) }
-    var pendingDetailRequest by remember { mutableStateOf<WorkbookOpenRequest?>(null) }
-    var activeUploadLessonId by remember { mutableStateOf<Long?>(null) }
-    var replaceTarget by remember { mutableStateOf<Pair<WorkbookActiveLessonItem, StudentWorkAttachmentInfo>?>(null) }
-    var editingFileTarget by remember { mutableStateOf<Pair<WorkbookActiveLessonItem, StudentWorkAttachmentInfo>?>(null) }
-    var fullscreenPhoto by remember { mutableStateOf<WorkbookPhotoPreviewTarget?>(null) }
+    val profileKey = studentProfile.id to studentProfile.contingentGuid
+    var viewMode by remember(profileKey) { mutableStateOf(WorkbookViewMode.LATEST) }
+    var selectedPeriodId by remember(profileKey) { mutableStateOf<String?>(null) }
+    var selectedSubjectId by remember(profileKey) { mutableStateOf<Long?>(null) }
+    var pendingDetailRequest by remember(profileKey) { mutableStateOf<WorkbookOpenRequest?>(null) }
+    var activeUploadLessonId by remember(profileKey) { mutableStateOf<Long?>(null) }
+    var replaceTarget by remember(profileKey) { mutableStateOf<Pair<WorkbookActiveLessonItem, StudentWorkAttachmentInfo>?>(null) }
+    var editingFileTarget by remember(profileKey) { mutableStateOf<Pair<WorkbookActiveLessonItem, StudentWorkAttachmentInfo>?>(null) }
+    var fullscreenPhoto by remember(profileKey) { mutableStateOf<WorkbookPhotoPreviewTarget?>(null) }
 
     var nowMs by remember { mutableLongStateOf(Clock.System.now().toEpochMilliseconds()) }
     LaunchedEffect(state.activeLessons) {
@@ -229,35 +248,56 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
         }
     }
 
-    val photoPickerLauncher = rememberImagePickerLauncher { uriStr ->
-        val targetLessonId = activeUploadLessonId ?: return@rememberImagePickerLauncher
-        if (uriStr.isNullOrBlank()) return@rememberImagePickerLauncher
-        val activeLesson = state.activeLessons.firstOrNull { it.lessonScheduleItemId == targetLessonId }
-        val availableSlots = (WorkbookTimeUtils.MAX_IMAGES_AMOUNT - (activeLesson?.files?.size ?: 0)).coerceAtLeast(0)
-        if (availableSlots == 0) {
-            showPlatformToast("Достигнут лимит в 10 файлов")
-            return@rememberImagePickerLauncher
-        }
-        viewModel.uploadWorkbookPhoto(targetLessonId, uriStr, activeLesson?.variant)
+    fun isCurrentStudent(): Boolean {
+        val current = viewModel.studentProfile.value
+        return profileKey == (current.id to current.contingentGuid)
     }
 
-    val replacePhotoLauncher = rememberImagePickerLauncher { uriStr ->
-        val target = replaceTarget
+    fun acceptPhoto(uri: String?) {
+        val id = activeUploadLessonId ?: return
+        activeUploadLessonId = null
+        if (uri.isNullOrBlank() || !isCurrentStudent()) return
+        val live = viewModel.workbookState.value
+        val now = Clock.System.now().toEpochMilliseconds()
+        val lesson = live.activeLessons.firstOrNull { it.lessonScheduleItemId == id && it.isEditableAt(now) }
+        if (lesson == null || live.uploadingLessonId != null) {
+            showPlatformToast("Сейчас нельзя изменить эту работу")
+            return
+        }
+        if (lesson.files.size >= WorkbookTimeUtils.MAX_IMAGES_AMOUNT) {
+            showPlatformToast("Достигнут лимит в ${WorkbookTimeUtils.MAX_IMAGES_AMOUNT} файлов")
+            return
+        }
+        viewModel.uploadWorkbookPhoto(id, uri, lesson.variant)
+    }
+
+    fun acceptReplacement(uri: String?) {
+        val (original, oldFile) = replaceTarget ?: return
         replaceTarget = null
-        if (!uriStr.isNullOrBlank() && target != null) {
-            val (lesson, file) = target
-            val swId = lesson.studentWorkId ?: return@rememberImagePickerLauncher
-            viewModel.replaceWorkbookFile(
-                lessonId = lesson.lessonScheduleItemId,
-                studentWorkId = swId,
-                oldFileUuid = file.id,
-                oldOrderNumber = file.ordinal,
-                pathOrUri = uriStr
-            )
+        if (uri.isNullOrBlank() || !isCurrentStudent()) return
+        val current = viewModel.workbookState.value.editableFile(
+            original, oldFile, Clock.System.now().toEpochMilliseconds()
+        )
+        if (current == null) {
+            showPlatformToast("Этот файл больше нельзя заменить")
+            return
         }
+        val (lesson, file) = current
+        viewModel.replaceWorkbookFile(
+            lessonId = lesson.lessonScheduleItemId,
+            studentWorkId = lesson.studentWorkId ?: return,
+            oldFileUuid = file.id,
+            oldOrderNumber = file.ordinal,
+            pathOrUri = uri
+        )
     }
 
-    LaunchedEffect(Unit) {
+    val photoPickerLauncher = rememberImagePickerLauncher { acceptPhoto(it) }
+    val cameraLauncher = rememberPlatformCameraLauncher { acceptPhoto(it) }
+    val replacePhotoLauncher = rememberImagePickerLauncher { acceptReplacement(it) }
+    val replaceCameraLauncher = rememberPlatformCameraLauncher { acceptReplacement(it) }
+
+    LaunchedEffect(profileKey) {
         if (state.subjects.isEmpty() && state.latestWorks.isEmpty() && !state.isLoading) {
             viewModel.loadWorkbookOverview()
         } else {
@@ -273,19 +313,19 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
         }
     }
 
-    LaunchedEffect(resolvedPeriods) {
-        if (resolvedPeriods.isNotEmpty() && (selectedPeriodId == null || resolvedPeriods.none { it.id == selectedPeriodId })) {
-            selectedPeriodId = pickCurrentWorkbookPeriod(resolvedPeriods)?.id ?: resolvedPeriods.first().id
+    LaunchedEffect(profileKey, resolvedPeriods) {
+        if (resolvedPeriods.none { it.id == selectedPeriodId }) {
+            selectedPeriodId = pickCurrentWorkbookPeriod(resolvedPeriods)?.id ?: resolvedPeriods.firstOrNull()?.id
         }
     }
 
-    LaunchedEffect(state.subjects) {
-        if (selectedSubjectId == null && state.subjects.isNotEmpty()) {
-            selectedSubjectId = state.subjects.first().id
+    LaunchedEffect(profileKey, state.subjects) {
+        if (state.subjects.none { it.id == selectedSubjectId }) {
+            selectedSubjectId = state.subjects.firstOrNull()?.id
         }
     }
 
-    LaunchedEffect(viewMode, selectedSubjectId, selectedPeriodId, resolvedPeriods) {
+    LaunchedEffect(profileKey, viewMode, selectedSubjectId, selectedPeriodId, resolvedPeriods) {
         if (viewMode == WorkbookViewMode.BY_SUBJECT) {
             val subjectId = selectedSubjectId ?: return@LaunchedEffect
             val period = resolvedPeriods.firstOrNull { it.id == selectedPeriodId } ?: resolvedPeriods.firstOrNull()
@@ -318,7 +358,7 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
         },
         onAttachCamera = { lesson ->
             activeUploadLessonId = lesson.lessonScheduleItemId
-            photoPickerLauncher()
+            cameraLauncher()
         },
         onSelectVariant = { lesson, variant ->
             viewModel.updateWorkbookVariant(lesson.lessonScheduleItemId, lesson.studentWorkId, variant)
@@ -366,7 +406,9 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
                 isLoading = state.isLoadingDetail,
                 isNotFound = state.isWorkNotFound,
                 error = state.error,
-                detail = state.selectedWorkDetail,
+                detail = state.selectedWorkDetail?.takeIf {
+                    it.lessonScheduleItemId == 0L || it.lessonScheduleItemId == activeRequest.lessonScheduleItemId
+                },
                 downloadedFiles = downloadedFiles,
                 downloadingUrl = downloadingUrl,
                 isFileDownloaded = { fileName ->
@@ -389,7 +431,7 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
                 onAttachCamera = {
                     matchingActiveLesson?.let { lesson ->
                         activeUploadLessonId = lesson.lessonScheduleItemId
-                        photoPickerLauncher()
+                        cameraLauncher()
                     }
                 },
                 onEditFile = { file ->
@@ -421,12 +463,9 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
         }
     }
 
-    val editTarget = editingFileTarget
+    val editTarget = editingFileTarget?.let { (lesson, file) -> state.editableFile(lesson, file, nowMs) }
     if (editTarget != null) {
-        val (editLesson, editFile) = editTarget
-        val currentLesson = state.activeLessons.firstOrNull {
-            it.lessonScheduleItemId == editLesson.lessonScheduleItemId
-        } ?: editLesson
+        val (currentLesson, editFile) = editTarget
         val removableFiles = currentLesson.files.filter { it.isRemovable }
         val fileIndex = removableFiles.indexOfFirst { it.id == editFile.id }
         val editSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -449,7 +488,7 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
                 onReplaceCamera = {
                     editingFileTarget = null
                     replaceTarget = currentLesson to editFile
-                    replacePhotoLauncher()
+                    replaceCameraLauncher()
                 },
                 onMoveLeft = {
                     if (fileIndex > 0) {
@@ -526,7 +565,7 @@ internal fun WorkbookScreenContent(
     }
 
     val visibleActiveLessons = remember(state.activeLessons, nowMs) {
-        state.activeLessons.filter { nowMs >= it.beginMs && nowMs < it.deadlineMs }
+        state.activeLessons.filter { it.isEditableAt(nowMs) }
     }
 
     ExpressivePullToRefreshBox(
@@ -952,7 +991,7 @@ private fun WorkbookActiveLessonCard(
                     )
                 }
 
-                ExpressiveIconButton(
+                if (!isDesktopPlatform()) ExpressiveIconButton(
                     tooltipText = "Сфотографировать",
                     onClick = onAttachCamera,
                     enabled = canAttach,
@@ -1114,7 +1153,8 @@ private fun WorkbookVariantChip(
     onClick: () -> Unit
 ) {
     Surface(
-        onClick = { if (enabled) onClick() },
+        onClick = onClick,
+        enabled = enabled,
         shape = PillShape,
         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
@@ -2071,7 +2111,7 @@ internal fun WorkbookWorkDetailContent(
             }
         }
 
-        if (activeLesson != null && activeLesson.timerStatus(nowMs) != WorkbookTimerStatus.EXPIRED) {
+        if (activeLesson != null && activeLesson.isEditableAt(nowMs)) {
             Spacer(modifier = Modifier.height(14.dp))
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -2107,7 +2147,8 @@ internal fun WorkbookWorkDetailContent(
                                     canEdit = f.isRemovable && !isUploading,
                                     onClick = {
                                         if (f.fileUrl.isNotBlank()) {
-                                            onPreviewImage(
+                                            val open = if (f.isImage) onPreviewImage else onOpenFile
+                                            open(
                                                 WorkbookFileItem(
                                                     fileUuid = f.id,
                                                     fileName = f.fileName,
@@ -2158,7 +2199,7 @@ internal fun WorkbookWorkDetailContent(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        ExpressiveIconButton(
+                        if (!isDesktopPlatform()) ExpressiveIconButton(
                             tooltipText = "Сфотографировать",
                             onClick = onAttachCamera,
                             enabled = canAttach,
@@ -2219,7 +2260,7 @@ private fun WorkbookFileEditSheetContent(
             subtitle = "Выбрать новое фото вместо текущего",
             onClick = onReplaceGallery
         )
-        WorkbookEditActionRow(
+        if (!isDesktopPlatform()) WorkbookEditActionRow(
             icon = Icons.Rounded.CameraAlt,
             title = "Переснять на камеру",
             subtitle = "Сделать новый снимок вместо текущего",
@@ -2553,6 +2594,7 @@ private fun WorkbookFilesSection(
                             } else {
                                 FilledTonalButton(
                                     onClick = { onDownloadFile(file) },
+                                    enabled = file.fileLink.isNotBlank(),
                                     shape = PillShape,
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                     modifier = Modifier.height(34.dp)

@@ -66,7 +66,8 @@ class ProfileSwitchTest {
 
     @Test fun logoutDoesNotLeakWeekIntoDemo() = withFamily { repo, _ ->
         repo.logout()
-        assertTrue(repo.weekSchedule.value.isEmpty())
+        assertTrue("2999-03-01" !in repo.weekSchedule.value)
+        assertTrue(repo.weekSchedule.value.values.flatten().all { it.id.startsWith("demo_") })
         assertTrue(repo.govExams.value.isEmpty())
         assertTrue(repo.scheduleToday.value.isNotEmpty())
     }

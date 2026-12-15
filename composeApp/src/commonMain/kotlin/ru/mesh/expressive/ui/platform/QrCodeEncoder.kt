@@ -249,8 +249,9 @@ object QrCodeEncoder {
         setFunc(8, 8, ((fmt ushr 7) and 1) == 1)
         setFunc(7, 8, ((fmt ushr 6) and 1) == 1)
         for (i in 9..14) setFunc(14 - i, 8, ((fmt ushr (14 - i)) and 1) == 1)
-        for (i in 0..7) setFunc(size - 1 - i, 8, ((fmt ushr (14 - i)) and 1) == 1)
-        for (i in 8..14) setFunc(8, size - 15 + i, ((fmt ushr (14 - i)) and 1) == 1)
+        // The fixed dark module at [size - 8][8] is not a format bit.
+        for (i in 0..6) setFunc(size - 1 - i, 8, ((fmt ushr (14 - i)) and 1) == 1)
+        for (i in 7..14) setFunc(8, size - 15 + i, ((fmt ushr (14 - i)) and 1) == 1)
 
         if (ver >= 7) {
             var rem = ver shl 12
@@ -282,7 +283,7 @@ fun QrCodeCanvas(
     Canvas(modifier = modifier.background(lightColor)) {
         val m = matrix ?: return@Canvas
         val n = m.size
-        val quiet = 2
+        val quiet = 4
         val cell = min(size.width, size.height) / (n + quiet * 2)
         val total = cell * (n + quiet * 2)
         val offsetX = (size.width - total) / 2f + quiet * cell

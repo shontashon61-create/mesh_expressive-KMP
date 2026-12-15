@@ -19,9 +19,8 @@ import org.jetbrains.skia.MipmapMode
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.Surface
-import platform.Foundation.NSDate
+import platform.Foundation.NSUUID
 import platform.Foundation.NSFileManager
-import platform.Foundation.timeIntervalSince1970
 import platform.UIKit.UIScreen
 import ru.mesh.expressive.ui.platform.iosDocumentsDir
 import ru.mesh.expressive.ui.platform.normalizeImageOrientation
@@ -154,16 +153,17 @@ private class IosPlatformWallpaperHelper : PlatformWallpaperHelper {
 
             val dir = iosDocumentsDir() ?: return@runCatching null
             val fm = NSFileManager.defaultManager
-            (fm.contentsOfDirectoryAtPath(dir, null) ?: emptyList<Any?>()).forEach { name ->
+            val previous = fm.contentsOfDirectoryAtPath(dir, null) ?: emptyList<Any?>()
+            val out = "$dir/custom_wallpaper_${NSUUID().UUIDString}.png"
+            val bytes = finalImage.encodeToData(EncodedImageFormat.PNG)?.bytes ?: return@runCatching null
+            if (!writeIosFileBytes(out, bytes)) return@runCatching null
+            previous.forEach { name ->
                 val file = name as? String ?: return@forEach
-                if (file.startsWith("custom_wallpaper_")) {
+                if (file.startsWith("custom_wallpaper_") && file.endsWith(".png")) {
                     fm.removeItemAtPath("$dir/$file", null)
                 }
             }
-            val stamp = (NSDate().timeIntervalSince1970 * 1000).toLong()
-            val out = "$dir/custom_wallpaper_$stamp.png"
-            val bytes = finalImage.encodeToData(EncodedImageFormat.PNG)?.bytes ?: return@runCatching null
-            if (writeIosFileBytes(out, bytes)) out else null
+            out
         }.getOrNull()
     }
 

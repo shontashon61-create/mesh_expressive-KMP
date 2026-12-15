@@ -45,15 +45,8 @@ internal fun CdzQuestionBlock(
     modifier: Modifier = Modifier,
     onDownloadVideo: ((JsonObject) -> Unit)? = null,
 ) {
-    val type = block.optString("type")
-    if (type == "content/atomic") {
-        CdzAtomicMedia(block, modifier, onDownloadVideo)
-        return
-    }
-    if (type.startsWith("content/math") || block.optString("atomic_type") == "math") {
-        val math = parseMathContent(
-            block.optString("content").ifBlank { block.optString("text") }
-        )
+    val math = cdzQuestionMath(block)
+    if (math != null) {
         if (math.isNotBlank()) {
             CdzRichText(
                 text = math,
@@ -63,6 +56,11 @@ internal fun CdzQuestionBlock(
                 color = MaterialTheme.colorScheme.onSurface,
             )
         }
+        return
+    }
+
+    if (!block.optString("type").startsWith("content/text") && cdzAtomicMediaType(block).isNotBlank()) {
+        CdzAtomicMedia(block, modifier, onDownloadVideo)
         return
     }
 
@@ -84,15 +82,11 @@ internal fun CdzQuestionBlock(
     for (partIndex in 0 until content.size) {
         val part = content.optJSONObject(partIndex) ?: continue
         val partType = part.optString("type")
-        if (partType.startsWith("content/math") ||
-            part.optString("atomic_type") == "math"
-        ) {
-            val math = parseMathContent(
-                part.optString("content").ifBlank { part.optString("text") }
-            )
-            if (math.isNotBlank()) {
+        val partMath = cdzQuestionMath(part)
+        if (partMath != null) {
+            if (partMath.isNotBlank()) {
                 CdzRichText(
-                    text = math,
+                    text = partMath,
                     spans = emptyList(),
                     modifier = modifier,
                     style = MaterialTheme.typography.bodyLarge,
@@ -175,10 +169,7 @@ private fun CdzAtomicVideo(
 
 @Composable
 private fun CdzAtomicImage(block: JsonObject, modifier: Modifier = Modifier) {
-    val url = cdzAbsoluteUrl(
-        block.optString("relative_url")
-            .ifBlank { block.optString("preview_url") }
-    )
+    val url = cdzImageUrl(block)
     CdzRemoteImage(
         url = url,
         description = block.optString("description").trim(),

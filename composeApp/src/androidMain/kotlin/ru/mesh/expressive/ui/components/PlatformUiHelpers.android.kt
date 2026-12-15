@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -52,6 +53,7 @@ actual fun rememberPlatformImagePicker(onPicked: (String?) -> Unit): () -> Unit 
 @Composable
 actual fun rememberPlatformCameraLauncher(onCaptured: (String?) -> Unit): () -> Unit {
     val context = LocalContext.current
+    val latestCapture = rememberUpdatedState(onCaptured)
     var pendingUriStr by rememberSaveable { mutableStateOf<String?>(null) }
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
@@ -66,14 +68,17 @@ actual fun rememberPlatformCameraLauncher(onCaptured: (String?) -> Unit): () -> 
     }
     return remember(context, launcher) {
         {
-            val tempFile = File(context.cacheDir, "IMG_${System.currentTimeMillis()}.jpg")
-            val uri: Uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                tempFile
-            )
-            pendingUriStr = uri.toString()
-            launcher.launch(uri)
+            try {
+                val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+                val tempFile = File.createTempFile("IMG_", ".jpg", dir)
+                val uri: Uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
+                pendingUriStr = uri.toString()
+                launcher.launch(uri)
+            } catch (_: Exception) {
+                pendingUriStr = null
+                latestCapture.value(null)
+                Toast.makeText(context, "Не удалось открыть камеру", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 }
@@ -83,7 +88,7 @@ actual fun rememberBrokenCameraJpegProvider(): () -> String? {
     val context = LocalContext.current
     return remember(context) {
         {
-            val tempFile = File(context.cacheDir, "BROKEN_IMG_${System.currentTimeMillis()}.jpg")
+            val tempFile = File(File(context.cacheDir, "camera").apply { mkdirs() }, "BROKEN_IMG_${System.currentTimeMillis()}.jpg")
             tempFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x00, 0x00))
             FileProvider.getUriForFile(
                 context,

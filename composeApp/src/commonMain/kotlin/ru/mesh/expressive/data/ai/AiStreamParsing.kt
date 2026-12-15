@@ -68,18 +68,17 @@ internal class AiSseChunkDecoder(
 
         val chunk = runCatching {
             json.decodeFromString<AiChatStreamChunk>(trimmed)
-        }.getOrNull() ?: return AiSseDelta()
+        }.getOrNull() ?: return AiSseDelta(error = AI_INCOMPLETE)
 
-        chunk.error?.message?.takeIf { it.isNotBlank() }?.let {
-            return AiSseDelta(error = it)
-        }
+        if (chunk.error != null) return AiSseDelta(error = AI_PROVIDER_ERROR)
         val choice = chunk.choices.firstOrNull() ?: return AiSseDelta()
         val text = choice.delta?.content?.streamText()
             ?: choice.message?.content?.contentText()
             ?: choice.text?.takeIf { it.isNotEmpty() }
         return AiSseDelta(
             text = text,
-            done = choice.finishReason != null,
+            done = !choice.finishReason.isNullOrBlank(),
+            error = aiFinishError(choice.finishReason),
         )
     }
 }
@@ -89,3 +88,12 @@ internal data class AiSseDelta(
     val done: Boolean = false,
     val error: String? = null,
 )
+
+internal const val AI_PROVIDER_ERROR = "Сервис ИИ вернул ошибку. Проверьте модель и повторите позже."
+internal const val AI_INCOMPLETE = "Ответ ИИ получен не полностью. Повторите запрос."
+
+internal fun aiFinishError(reason: String?): String? = when (reason) {
+    "length" -> "Ответ обрезан по лимиту модели. Попробуйте отправить меньше заданий."
+    "content_filter" -> "Сервис ИИ остановил ответ из-за ограничений содержимого."
+    else -> null
+}

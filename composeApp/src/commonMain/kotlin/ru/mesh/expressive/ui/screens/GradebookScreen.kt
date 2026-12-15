@@ -22,8 +22,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.LocalDate
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import ru.mesh.expressive.data.model.StudentProfile
@@ -46,6 +44,11 @@ enum class GradebookCategory(
     GIA("gia", "ГИА", listOf("GIA"))
 }
 
+internal fun GradebookCategory.keyForYear(yearId: Int?): String = "$cacheKey:${yearId ?: "current"}"
+
+internal fun List<AttestationSemesterDTO>.forGradebookYear(yearId: Int?): List<AttestationSemesterDTO> =
+    if (yearId == null) this else filter { it.academicYearId == null || it.academicYearId == yearId }
+
 @Composable
 fun GradebookScreen(
     viewModel: MeshMainViewModel,
@@ -58,64 +61,45 @@ fun GradebookScreen(
     val isPdfDownloading by viewModel.isAttestationPdfDownloading.collectAsState()
 
     var activeCategory by remember { mutableStateOf(GradebookCategory.EXAMS_AND_TESTS) }
-    var selectedYearId by remember { mutableStateOf<Int?>(null) }
-    var isManualRefreshing by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    var selectedYearId by remember(profile.id) { mutableStateOf<Int?>(null) }
+    // ГИА has no year selector. Do not retain a hidden year filter on this tab.
+    val yearId = selectedYearId.takeUnless { activeCategory == GradebookCategory.GIA }
+    val cacheKey = activeCategory.keyForYear(yearId)
+    val currentData = attestationsMap[cacheKey]
+    val years = currentData?.years.orEmpty().ifEmpty {
+        // Keep the selector usable if loading the chosen year failed.
+        attestationsMap.entries.firstOrNull {
+            it.key.startsWith("${activeCategory.cacheKey}:") && !it.value.years.isNullOrEmpty()
+        }?.value?.years.orEmpty()
+    }
 
-    val currentData = attestationsMap[activeCategory.cacheKey]
-
-    LaunchedEffect(activeCategory, selectedYearId) {
+    fun load(force: Boolean) {
         viewModel.loadCollegeAttestation(
-            cacheKey = activeCategory.cacheKey,
+            cacheKey = cacheKey,
             attestationForms = activeCategory.forms,
-            academicYearId = selectedYearId,
-            isCurrentYear = if (selectedYearId == null) true else null,
-            forceRefresh = currentData == null
+            academicYearId = yearId,
+            isCurrentYear = if (yearId == null) true else null,
+            forceRefresh = force
         )
+    }
+
+    LaunchedEffect(profile.id, cacheKey) {
+        load(force = currentData == null || yearId == null)
     }
 
     GradebookContent(
         profile = profile,
         activeCategory = activeCategory,
-        selectedYearId = selectedYearId,
+        selectedYearId = yearId,
         data = currentData,
+        years = years,
         isLoading = isLoading,
-        isManualRefreshing = isManualRefreshing,
+        isManualRefreshing = isLoading && currentData != null,
         error = error,
         isPdfDownloading = isPdfDownloading,
-        onCategorySelected = { category ->
-            activeCategory = category
-        },
-        onYearSelected = { yearId ->
-            selectedYearId = yearId
-            viewModel.loadCollegeAttestation(
-                cacheKey = activeCategory.cacheKey,
-                attestationForms = activeCategory.forms,
-                academicYearId = yearId,
-                isCurrentYear = null,
-                forceRefresh = true
-            )
-        },
-        onRefresh = {
-            if (!isManualRefreshing) {
-                scope.launch {
-                    isManualRefreshing = true
-                    try {
-                        withTimeoutOrNull(8000L) {
-                            viewModel.loadCollegeAttestation(
-                                cacheKey = activeCategory.cacheKey,
-                                attestationForms = activeCategory.forms,
-                                academicYearId = selectedYearId,
-                                isCurrentYear = if (selectedYearId == null) true else null,
-                                forceRefresh = true
-                            )
-                        }
-                    } finally {
-                        isManualRefreshing = false
-                    }
-                }
-            }
-        },
+        onCategorySelected = { activeCategory = it },
+        onYearSelected = { selectedYearId = it },
+        onRefresh = { if (!isLoading) load(force = true) },
         onDownloadPdf = { viewModel.downloadAttestationPdf() },
         modifier = modifier
     )
@@ -135,9 +119,9 @@ fun GradebookContent(
     onYearSelected: (Int) -> Unit,
     onRefresh: () -> Unit,
     onDownloadPdf: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    years: List<AttestationYearDTO> = data?.years.orEmpty()
 ) {
-    val years = remember(data?.years) { data?.years.orEmpty() }
     val activeYearId = remember(years, selectedYearId, data?.semesters) {
         selectedYearId
             ?: years.firstOrNull { it.isCurrentYear == true }?.academicYearId
@@ -145,9 +129,7 @@ fun GradebookContent(
             ?: years.firstOrNull()?.academicYearId
     }
     val semesters = remember(data?.semesters, activeYearId) {
-        val all = data?.semesters.orEmpty()
-        if (activeYearId == null) all
-        else all.filter { it.academicYearId == null || it.academicYearId == activeYearId }.ifEmpty { all }
+        data?.semesters.orEmpty().forGradebookYear(activeYearId)
     }
     var selectedSemesterIdx by remember(activeCategory, activeYearId, semesters) {
         mutableIntStateOf(0)
@@ -303,10 +285,10 @@ fun GradebookContent(
                             )
                         }
                     } else {
-                        forms.forEach { form ->
+                        forms.forEachIndexed { formIndex, form ->
                             val sectionLabel = attestationFormTitle(form.attestationFormName)
                             if (sectionLabel != null) {
-                                item(key = "header_${activeSemester?.attestationPeriodsId}_${form.attestationFormName}") {
+                                item(key = "header_${formIndex}_${activeSemester?.attestationPeriodsId}_${form.attestationFormName}") {
                                     Text(
                                         text = sectionLabel,
                                         style = MaterialTheme.typography.titleSmall,
@@ -320,7 +302,7 @@ fun GradebookContent(
                             itemsIndexed(
                                 items = subjects,
                                 key = { idx, subj ->
-                                    "${activeSemester?.attestationPeriodsId}_${form.attestationFormName}_${subj.subjectId}_${idx}"
+                                    "${formIndex}_${activeSemester?.attestationPeriodsId}_${form.attestationFormName}_${subj.subjectId}_${idx}"
                                 }
                             ) { idx, subj ->
                                 GradebookSubjectRow(
@@ -683,7 +665,7 @@ private fun GradebookDetailLine(label: String, value: String) {
     }
 }
 
-private data class MarkDisplay(
+internal data class MarkDisplay(
     val badgeText: String,
     val fullText: String,
     val containerColor: Color? = null,
@@ -722,7 +704,7 @@ private fun GradebookMarkBadge(markDisplay: MarkDisplay) {
     }
 }
 
-private fun formatAttestationMark(mark: AttestationMarkDTO?): MarkDisplay {
+internal fun formatAttestationMark(mark: AttestationMarkDTO?): MarkDisplay {
     if (mark == null) {
         return MarkDisplay(badgeText = "—", fullText = "Не выставлена", isNeutral = true)
     }
@@ -733,6 +715,9 @@ private fun formatAttestationMark(mark: AttestationMarkDTO?): MarkDisplay {
         "approve" -> {
             if (mark.value == 1) {
                 MarkDisplay(badgeText = "Зачет", fullText = "Зачет", isPositive = true)
+            } else if (mark.value == null && mark.attested != false) {
+                val description = mark.description?.takeIf { it.isNotBlank() }
+                MarkDisplay(badgeText = description ?: "—", fullText = description ?: "Не выставлена", isNeutral = true)
             } else {
                 MarkDisplay(
                     badgeText = mark.description?.takeIf { it.isNotBlank() } ?: "Незачет",

@@ -518,8 +518,8 @@ private fun CustomColorPickerDialog(
         argbToHsv(initialArgb)
     }
     var hue by remember { mutableFloatStateOf(initialHsv[0]) }
-    var saturation by remember { mutableFloatStateOf(initialHsv[1].coerceAtLeast(0.2f)) }
-    var value by remember { mutableFloatStateOf(initialHsv[2].coerceAtLeast(0.3f)) }
+    var saturation by remember { mutableFloatStateOf(initialHsv[1]) }
+    var value by remember { mutableFloatStateOf(initialHsv[2]) }
 
     val currentArgb = remember(hue, saturation, value) {
         Color.hsv(hue, saturation, value).toArgb()
@@ -708,6 +708,7 @@ private fun CustomColorPickerDialog(
                     Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = { onConfirm(currentArgb) },
+                        enabled = hexInput.matches(Regex("^#?[0-9A-F]{6}$")),
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) {
                         Text("Применить")
@@ -1753,7 +1754,7 @@ fun AppIconPickerCard(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val changed = switcher.setAppIcon(option)
-                                activeIcon = option
+                                activeIcon = if (changed) option else switcher.getActiveIcon()
                                 if (changed) {
                                     showToast("Иконка изменена на «${option.title}». Лаунчер обновит её через пару секунд")
                                 }

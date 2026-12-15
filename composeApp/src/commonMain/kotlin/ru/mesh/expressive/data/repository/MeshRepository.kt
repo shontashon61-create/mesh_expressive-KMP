@@ -19,6 +19,7 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +32,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.DayOfWeek
 import kotlinx.datetime.Instant
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
@@ -276,7 +278,8 @@ internal fun mergeHomeworkLists(
         if (!isPrimary && entryId == null) {
             val primaryKeys = primaryBySubjectDate[subjectDateKey]
             if (!primaryKeys.isNullOrEmpty()) {
-                if (primaryKeys.size == 1) {
+                val primaryLesson = primaryKeys.singleOrNull()?.let { merged[it]?.lessonId }
+                if (primaryKeys.size == 1 && (item.lessonId == null || primaryLesson == null || primaryLesson == item.lessonId)) {
                     val pk = primaryKeys.first()
                     val existing = merged[pk]
                     if (existing != null) {
@@ -289,12 +292,13 @@ internal fun mergeHomeworkLists(
                             type = existing.type ?: item.type
                         )
                     }
+                    return
                 }
-                return
+                if (isCombinedDuplicate(item, subjectDateKey)) return
             }
         }
 
-        val existingKey = (entryId?.let { entryIdToKey[it] })
+        val existingKey = (entryId?.let { entryIdToKey[it] ?: "entry:$it" })
             ?: (if (entryId == null) lessonKey?.let { lessonSubjectToKey[it] } else null)
             ?: fallbackKey
 
@@ -473,6 +477,33 @@ object DemoMockDataProvider {
             isDone = true
         )
     )
+
+    /** Keep the examples visible in the calendar and assignment filters on any date. */
+    internal fun diary(today: LocalDate): Pair<Map<String, List<LessonScheduleItem>>, List<HomeworkItem>> {
+        val todayIso = today.toString()
+        val daysUntilSchool = when (today.dayOfWeek) {
+            DayOfWeek.FRIDAY -> 3
+            DayOfWeek.SATURDAY -> 2
+            else -> 1
+        }
+        val next = today.plus(daysUntilSchool, DateTimeUnit.DAY).toString()
+        val schedule = mapOf(
+            todayIso to scheduleToday.map { lesson ->
+                lesson.copy(date = todayIso, pointDate = lesson.pointDate?.let { next })
+            },
+            next to scheduleToday.take(4).map { lesson ->
+                lesson.copy(id = "${lesson.id}_next", date = next,
+                    mark = null, rawMark = null, isPoint = false, pointDate = null,
+                    isPointCorrected = false, hasCorrection = false, markControlForm = null, markComment = null)
+            },
+        )
+        val tasks = homeworkList.map { item ->
+            item.copy(date = KmpDateHelpers.formatDayMonthRu(todayIso),
+                targetDate = KmpDateHelpers.formatDayMonthRu(next), dueDate = KmpDateHelpers.formatDayMonthRu(next),
+                assignedDate = todayIso, rawTargetDate = next, rawDueDate = next)
+        }
+        return schedule to tasks
+    }
 
     val subjectSummaries = listOf(
         SubjectSummary(
@@ -773,7 +804,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
     private val _cachedSubjectRanksMap = mutableMapOf<Long, List<AcademicClassRankItem>>()
     private val _cachedLessonRanksMap = mutableMapOf<String, List<AcademicClassRankItem>>()
-    private val personDataNameCache = mutableMapOf<String, String>()
+    private val personDataNameCache = MutableStateFlow<Map<String, String>>(emptyMap())
     @Volatile private var isGamificationProfileEndpointUnavailable = false
 
     private data class ResolvedClassmateIdentity(
@@ -836,7 +867,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
 
         if (name.isBlank()) {
-            val cached = personDataNameCache[guid.lowercase()]
+            val cached = personDataNameCache.value[guid.lowercase()]
             if (!cached.isNullOrBlank()) {
                 name = cached
             } else {
@@ -848,7 +879,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     if (pdResp.isSuccessful && pdResp.body() != null) {
                         val parsed = extractPersonNameFromJson(pdResp.body())
                         if (parsed.isNotBlank()) {
-                            personDataNameCache[guid.lowercase()] = parsed
+                            personDataNameCache.update { it + (guid.lowercase() to parsed) }
                             name = parsed
                         }
                     }
@@ -866,17 +897,17 @@ class MeshRepository(val sessionManager: SessionManager) {
             if (el != null && el !is JsonNull && el is JsonPrimitive) {
                 val s = el.jsonPrimitive.content.trim()
                 if (s.isNotBlank()) parts.add(s)
-            } else if (el != null && el is JsonObject) {
+            } else if (el is JsonObject) {
                 val obj = el.jsonObject
                 val d = (obj["description"] ?: obj["text"])?.takeIf { it !is JsonNull }?.strOrNull()?.trim()
                 if (!d.isNullOrBlank()) parts.add(d)
                 obj.arr("descriptions")?.forEach { descEl ->
-                    if (descEl is JsonPrimitive && descEl.jsonPrimitive.content.isNotBlank()) parts.add(descEl.jsonPrimitive.content.trim())
+                    if (descEl is JsonPrimitive && descEl !is JsonNull && descEl.content.isNotBlank()) parts.add(descEl.jsonPrimitive.content.trim())
                 }
             }
         }
         lObj.arr("homeworks")?.forEach { hwEl ->
-            if (hwEl is JsonPrimitive && hwEl.jsonPrimitive.content.isNotBlank()) {
+            if (hwEl is JsonPrimitive && hwEl !is JsonNull && hwEl.content.isNotBlank()) {
                 parts.add(hwEl.jsonPrimitive.content.trim())
             } else if (hwEl is JsonObject) {
                 val d = (hwEl.jsonObject["description"] ?: hwEl.jsonObject["homework"])?.takeIf { it !is JsonNull }?.strOrNull()?.trim()
@@ -1002,10 +1033,8 @@ class MeshRepository(val sessionManager: SessionManager) {
 
     // A profile switch must not split a refresh between two children.
     private val profileDataMutex = Mutex()
-    private val fetchStateMutex = Mutex()
-    @Volatile
-    private var isFetchingRemote = false
-    private var pendingForceRefresh = false
+    private val refreshGate = ProfileRefreshGate()
+    private val isFetchingRemote: Boolean get() = refreshGate.running
 
     init {
         MeshNetworkClient.onUnauthorizedListener = {
@@ -1193,7 +1222,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         if (dName.isBlank()) return@forEach
                         val dCat = dishObj.str("categoryName")?.trim().orEmpty().ifBlank { "Буфет" }
                         val dPrice = dishObj.longVal("price")
-                        val line = if (dPrice != null && dPrice > 0) "$dName — ${dPrice / 100} ₽" else dName
+                        val line = if (dPrice != null && dPrice > 0) "$dName — ${formatBuffetPrice(dPrice)}" else dName
                         byCategory.getOrPut(dCat) { mutableListOf() }.add(line)
                     }
                     byCategory.entries
@@ -1693,22 +1722,35 @@ class MeshRepository(val sessionManager: SessionManager) {
     private fun mergeScheduleWeekAndCache(
         eventMap: Map<String, List<LessonScheduleItem>>,
         todayStr: String,
-        tomorrowStr: String
+        tomorrowStr: String,
+        completeRange: ClosedRange<LocalDate>? = null,
     ) {
-        if (eventMap.isEmpty()) return
-        val cutoffStr = KmpDateHelpers.today().minus(21, DateTimeUnit.DAY).toString()
-        val merged = _weekSchedule.value
-            .filterKeys { it >= cutoffStr }
-            .toMutableMap()
-        eventMap.forEach { (dateKey, lessons) ->
-            merged[dateKey] = deduplicateDayLessons(lessons)
+        val cutoff = LocalDate.parse(todayStr).minus(21, DateTimeUnit.DAY).toString()
+        val cached = _weekSchedule.value.filterKeys { it >= cutoff }
+        val events = eventMap.mapValues { (_, lessons) -> deduplicateDayLessons(lessons) }
+        val merged = if (completeRange == null) cached + events else {
+            replaceScheduleRange(cached, events, completeRange)
         }
         _weekSchedule.value = merged
         sessionManager.cachedWeekSchedule = merged
-        _scheduleToday.value = merged[todayStr].orEmpty()
-        _scheduleTomorrow.value = merged[tomorrowStr].orEmpty()
-        sessionManager.cachedScheduleToday = _scheduleToday.value
-        sessionManager.cachedScheduleTomorrow = _scheduleTomorrow.value
+        if (todayStr in merged) {
+            _scheduleToday.value = merged[todayStr].orEmpty()
+            sessionManager.cachedScheduleToday = _scheduleToday.value
+        }
+        if (tomorrowStr in merged) {
+            _scheduleTomorrow.value = merged[tomorrowStr].orEmpty()
+            sessionManager.cachedScheduleTomorrow = _scheduleTomorrow.value
+        }
+    }
+
+    private fun replaceAndPublishScheduleRange(
+        eventMap: Map<String, List<LessonScheduleItem>>,
+        range: ClosedRange<LocalDate>,
+    ) {
+        val today = KmpDateHelpers.today()
+        mergeScheduleWeekAndCache(
+            eventMap, today.toString(), today.plus(1, DateTimeUnit.DAY).toString(), range,
+        )
     }
 
     fun loadCachedData() {
@@ -1786,7 +1828,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             val myGuid = sessionManager.cachedProfile?.contingentGuid.orEmpty()
             _academicClassRanks.value = sortServerRankItems(cachedRanks, myGuid)
         }
-        sessionManager.cachedAttendance?.let { _attendance.value = it }
+        sessionManager.cachedAttendance?.let { _attendance.value = it.withoutSyntheticCertificates() }
         sessionManager.cachedPeriodsSchedules?.let { raw ->
             val sanitized = sanitizePeriodSchedule(raw)
             _periodsSchedules.value = sanitized
@@ -1843,7 +1885,9 @@ class MeshRepository(val sessionManager: SessionManager) {
         _mealsBalance.value = MealsBalance()
         _ratingInfo.value = RatingInfo()
         _academicClassRanks.value = emptyList()
+        _cachedSubjectRanksMap.clear()
         _cachedLessonRanksMap.clear()
+        personDataNameCache.value = emptyMap()
         _eventsFeed.value = emptyList()
         _periodsSchedules.value = emptyList()
         _corePeriods.value = emptyList()
@@ -1978,50 +2022,30 @@ class MeshRepository(val sessionManager: SessionManager) {
         forceRefresh: Boolean = false,
         onCriticalDataReady: (() -> Unit)? = null
     ) = withContext(Dispatchers.IO) {
-        val alreadyRunning = fetchStateMutex.withLock {
-            if (isFetchingRemote && forceRefresh) pendingForceRefresh = true
-            isFetchingRemote
-        }
-        if (!alreadyRunning) profileDataMutex.withLock {
-            refreshCurrentProfile(forceRefresh, onCriticalDataReady)
-        }
-    }
-
-    private suspend fun refreshCurrentProfile(forceRefresh: Boolean, onCriticalDataReady: (() -> Unit)?) {
-        fetchStateMutex.withLock { isFetchingRemote = true }
+        if (!refreshGate.tryStart(forceRefresh)) return@withContext
+        var ownsRefresh = true
         try {
-            fetchRemoteDataInternal(
-                forceRefresh = forceRefresh,
-                onCriticalDataReady = onCriticalDataReady
-            )
-            while (true) {
-                val hasPending = fetchStateMutex.withLock {
-                    val pending = pendingForceRefresh
-                    pendingForceRefresh = false
-                    if (!pending) isFetchingRemote = false
-                    pending
-                }
-                if (!hasPending) break
-                fetchRemoteDataInternal(forceRefresh = true)
-            }
-            _isOffline.value = false
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            _isOffline.value = shouldMarkOffline(failure)
-            runCatching {
-                ru.mesh.expressive.util.RegionDiagnosticsLog.log(
-                    "REMOTE_REFRESH",
-                    failure::class.simpleName ?: "Exception"
-                )
+            profileDataMutex.withLock {
+                var firstPass = true
+                do {
+                    try {
+                        fetchRemoteDataInternal(
+                            forceRefresh = !firstPass || forceRefresh,
+                            onCriticalDataReady = if (firstPass) onCriticalDataReady else null
+                        )
+                        if (!RegionRegistry.currentRegion.isGosuslugiProvider) _isOffline.value = false
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        _isOffline.value = shouldMarkOffline(failure)
+                        runCatching { RegionDiagnosticsLog.log("REMOTE_REFRESH", failure::class.simpleName ?: "Exception") }
+                    }
+                    firstPass = false
+                    ownsRefresh = refreshGate.finishAndRepeat()
+                } while (ownsRefresh)
             }
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable) {
-                fetchStateMutex.withLock {
-                    isFetchingRemote = false
-                    pendingForceRefresh = false
-                }
-            }
+            if (ownsRefresh) refreshGate.abort()
         }
     }
 
@@ -2788,7 +2812,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
                     eventsList.sortedBy { it.startAt }.forEach { ev ->
                         val startIso = ev.startAt ?: ""
-                        val dateKey = if (startIso.length >= 10) startIso.substring(0, 10) else todayStr
+                        val dateKey = startIso.take(10).takeIf { runCatching { LocalDate.parse(it) }.isSuccess } ?: return@forEach
                         val startTime = if (startIso.length >= 16) startIso.substring(11, 16) else ""
                         val finishIso = ev.finishAt ?: ""
                         val endTime = if (finishIso.length >= 16) finishIso.substring(11, 16) else ""
@@ -2884,11 +2908,14 @@ class MeshRepository(val sessionManager: SessionManager) {
                         }
                     }
 
-                    if (eventMap.isNotEmpty()) {
-                        mergeScheduleWeekAndCache(eventMap, todayStr, tomorrowStr)
-                    }
+                    mergeScheduleWeekAndCache(
+                        eventMap, todayStr, tomorrowStr,
+                        LocalDate.parse(mondayStr)..LocalDate.parse(twoWeeksSundayStr),
+                    )
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
 
         // 3. Домашние задания (Mobile API + Web fallback + EventCalendar)
@@ -2989,7 +3016,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             .thenBy { if (it.rawDueDate.isNotBlank()) it.rawDueDate else "9999-99-99" }
                             .thenBy { it.subject }
                     )
-                if (combinedHw.isNotEmpty()) {
+                if (combinedHw.isNotEmpty() || (hwResp.isSuccessful && hwResp.body()?.payload != null)) {
                     _homeworkList.value = combinedHw
                     sessionManager.cachedHomeworkList = combinedHw
                 }
@@ -3620,7 +3647,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 }
 
                 val ordersResp = MeshNetworkClient.mealsApi.getOrders(
-                    bearerToken, "familymp", "diary-mobile", clientIdObjectJson, "2026-01-01", todayStr, limit = 30
+                    bearerToken, "familymp", "diary-mobile", clientIdObjectJson, "${todayLocal.year}-01-01", todayStr, limit = 30
                 )
                 val txList = if (ordersResp.isSuccessful && ordersResp.body() != null) {
                     ordersResp.body()!!.orders.mapNotNull { order ->
@@ -3630,7 +3657,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         val priceRub = (order.price ?: order.totalPrice ?: 0).toDouble() / 100.0
                         val isPreferentialOrder = order.orderType == 0 || priceRub <= 0.0
                         val rawDate = order.deliveredAt ?: order.createdAt ?: ""
-                        val dateFormatted = if (rawDate.length >= 10) rawDate.substring(5, 10).replace("-", ".") else rawDate
+                        val dateFormatted = formatMealOrderDate(rawDate)
                         MealTransaction(
                             id = order.orderId?.toString() ?: "",
                             title = firstItemName,
@@ -3894,7 +3921,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
         // 9. ЕМИАС (Медицинские рекомендации и справки: GET /api/ej/core/family/v1/emias_medical_recommendations)
         try {
-            val emiasPersonId = if (activeGuid.isNotEmpty()) activeGuid else dynamicProfileId.toString()
+            val emiasPersonId = activeGuid.ifBlank { dynamicStudentId.toString() }
             val emiasResp = MeshNetworkClient.emiasApi.getEmiasMedicalRecommendations(
                 token = bearerToken,
                 subsystem = "familymp",
@@ -3902,60 +3929,15 @@ class MeshRepository(val sessionManager: SessionManager) {
                 profileId = dynamicProfileId,
                 personIds = emiasPersonId,
                 classUnitId = if (_studentProfile.value.classUnitId > 0) _studentProfile.value.classUnitId else null,
-                studentProfileId = if (dynamicProfileId > 0) dynamicProfileId else null,
-                startDate = "2025-09-01",
+                studentProfileId = dynamicStudentId.takeIf { it > 0L },
+                startDate = ru.mesh.expressive.util.DateUtils.getAcademicYearStart(),
                 endDate = todayStr,
                 page = 1,
                 perPage = 100
             )
             if (emiasResp.isSuccessful && emiasResp.body() != null) {
-                val recommendations = emiasResp.body()!!
-                val sickDates = recommendations.filter { it.type == "SICK" }.mapNotNull { it.date.takeIf { d -> d.isNotBlank() } }.sorted()
-                val exemptDates = recommendations.filter { it.type == "EXEMPT" }.mapNotNull { it.date.takeIf { d -> d.isNotBlank() } }.sorted()
-
-                // Group illness dates with <= 3 day gap (handling weekends)
-                val sickIntervals = mutableListOf<Pair<String, String>>()
-                if (sickDates.isNotEmpty()) {
-                    var start = sickDates[0]
-                    var prev = sickDates[0]
-                    for (i in 1 until sickDates.size) {
-                        val curr = sickDates[i]
-                        val diffDays = KmpDateHelpers.daysBetween(prev, curr)?.toLong() ?: 10L
-
-                        if (diffDays <= 3) {
-                            prev = curr
-                        } else {
-                            sickIntervals.add(start to prev)
-                            start = curr
-                            prev = curr
-                        }
-                    }
-                    sickIntervals.add(start to prev)
-                }
-
-                val records = sickIntervals.mapIndexed { idx, (startD, endD) ->
-                    val linkedExempt = exemptDates.filter { ed -> ed >= startD }
-                    val exemptEnd = linkedExempt.maxOrNull()
-                    val isRecentOrActive = (KmpDateHelpers.daysBetween(todayStr, endD) ?: -1) >= 0
-
-                    val peExemptionText = if (exemptEnd != null) "до $exemptEnd" else "Не требуется"
-
-                    EmiasRecord(
-                        id = "emias_${startD}_$idx",
-                        certificateNumber = "Справка 095/у (ЕМИАС)",
-                        clinicName = "Детская городская поликлиника ДЗМ",
-                        startDate = startD,
-                        endDate = endD,
-                        diagnosis = "Освобождение по болезни (ОРВИ)",
-                        physicalCultureExemptionUntil = peExemptionText,
-                        status = if (isRecentOrActive) "Действительна" else "Закрыта"
-                    )
-                }
-
-                if (records.isNotEmpty()) {
-                    val currentYearRecords = records.filter { it.startDate >= ru.mesh.expressive.util.DateUtils.getAcademicYearStart() }
-                    updateMergedAttendance(emias = currentYearRecords)
-                }
+                val records = recommendationRecords(emiasResp.body()!!, todayLocal, dynamicStudentId)
+                updateMergedAttendance(emias = records)
             }
         } catch (_: Exception) {}
 
@@ -4128,9 +4110,12 @@ class MeshRepository(val sessionManager: SessionManager) {
 
     private fun loadDemoData() {
         _studentProfile.value = DemoMockDataProvider.studentProfile
-        _scheduleToday.value = DemoMockDataProvider.scheduleToday
-        _scheduleTomorrow.value = emptyList()
-        _homeworkList.value = DemoMockDataProvider.homeworkList
+        val today = KmpDateHelpers.today()
+        val (schedule, tasks) = DemoMockDataProvider.diary(today)
+        _weekSchedule.value = schedule
+        _scheduleToday.value = schedule[today.toString()].orEmpty()
+        _scheduleTomorrow.value = schedule[today.plus(1, DateTimeUnit.DAY).toString()].orEmpty()
+        _homeworkList.value = tasks
         _subjectSummaries.value = DemoMockDataProvider.subjectSummaries
         _gamificationProfile.value = DemoMockDataProvider.gamificationProfile
         _starLeaders.value = DemoMockDataProvider.starLeaders
@@ -4169,16 +4154,12 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
                 return@withContext "150 звезд успешно зачислены на ваш баланс!"
             } else {
-                _gamificationProfile.value = _gamificationProfile.value.copy(
-                    dailyGiftAvailable = false
-                )
-                return@withContext "Ежедневный подарок уже был получен ранее."
+                return@withContext "Не удалось получить подарок (HTTP ${resp.code()})."
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
-            _gamificationProfile.value = _gamificationProfile.value.copy(
-                dailyGiftAvailable = false
-            )
-            return@withContext "Ежедневный подарок уже был получен ранее."
+            return@withContext "Не удалось подтвердить получение подарка."
         }
     }
 
@@ -4450,7 +4431,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 val intervalId = ru.mesh.expressive.data.remote.GosuslugiIntervalHelper.intervalIdForDate(parsedDate)
                 val nowIso = KmpDateHelpers.nowIsoUtc()
                 CoroutineScope(Dispatchers.IO).launch {
-                    runCatching {
+                    val result = runCatching {
                         executeGosuslugiWithRefresh {
                             gosuslugiApi.completeHomework(
                                 EpguHomeworkCompleteRequest(
@@ -4469,8 +4450,15 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 )
                             )
                         }
-                    }.onFailure {
-                        ru.mesh.expressive.util.RegionDiagnosticsLog.log("HOMEWORK", "epgu completeHomework failed: ${it.message}")
+                    }.getOrNull()
+                    if (result?.isSuccessful != true && sessionManager.epguStudentId == epguSid) {
+                        _homeworkList.update { list ->
+                            list.map { item ->
+                                if (item === hwItem) item.copy(isDone = !hwItem.isDone) else item
+                            }
+                        }
+                        sessionManager.cachedHomeworkList = _homeworkList.value
+                        _epguSyncError.value = "Не удалось изменить статус задания на Госуслугах."
                     }
                 }
             }
@@ -4497,7 +4485,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             fun revertOptimisticToggle(desiredDone: Boolean) {
                 val reverted = _homeworkList.value.map {
-                    if (it.id == id) it.copy(isDone = !desiredDone) else it
+                    if (it.id == id && it.isDone == desiredDone) it.copy(isDone = !desiredDone) else it
                 }
                 _homeworkList.value = reverted
                 sessionManager.cachedHomeworkList = reverted
@@ -4530,14 +4518,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 to = dateKey
                             )
                         }.getOrNull()
-                        val targetDescNorm = hwItem.description.trim().lowercase().replace(Regex("\\s+"), " ")
-                        val matchedDto = freshResp?.body()?.payload.orEmpty().firstOrNull { dto ->
-                            val sameLesson = hwItem.lessonId != null && dto.lessonId == hwItem.lessonId
-                            val sameSubject = dto.subjectName.equals(hwItem.subject, ignoreCase = true)
-                            val dtoDescNorm = dto.description.orEmpty().trim().lowercase().replace(Regex("\\s+"), " ")
-                            val sameDesc = dtoDescNorm == targetDescNorm
-                            (sameLesson && sameSubject) || (sameSubject && sameDesc)
-                        }
+                        val matchedDto = matchHomeworkEntry(hwItem, freshResp?.body()?.payload.orEmpty())
                         val resolvedId = matchedDto?.homeworkEntryStudentId?.takeIf { it > 0L } ?: return null
                         return resolvedId to matchedDto.type
                     }
@@ -4564,7 +4545,10 @@ class MeshRepository(val sessionManager: SessionManager) {
                             )
                         }.getOrNull() ?: return null
                         if (!resp.isSuccessful) return null
-                        return resp.body()?.lessonHomeworks?.firstOrNull()?.homeworkEntryStudentId?.takeIf { it > 0L }
+                        val entries = resp.body()?.lessonHomeworks.orEmpty()
+                        val matched = entries.singleOrNull { it.homework?.trim() == hwItem.description.trim() }
+                            ?: entries.singleOrNull()
+                        return matched?.homeworkEntryStudentId?.takeIf { it > 0L }
                     }
 
                     var hId = hwItem.homeworkEntryStudentId ?: id.toLongOrNull()
@@ -4593,9 +4577,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
 
                     var resp = sendMark(hId, hwType)
-                    if (!resp.isSuccessful && (resp.code() == 400 || resp.code() == 404 || resp.code() == 500)) {
+                    if (!resp.isSuccessful && (resp.code() == 400 || resp.code() == 404)) {
                         val fromShort = resolveFromHomeworksShort()
-                        if (fromShort != null && (fromShort.first != hId || !fromShort.second.isNullOrBlank())) {
+                        if (fromShort != null && (fromShort.first != hId || (!fromShort.second.isNullOrBlank() && fromShort.second != hwType))) {
                             val freshId = fromShort.first
                             val freshType = fromShort.second?.takeIf { it.isNotBlank() } ?: hwType
                             val patchedList = _homeworkList.value.map {
@@ -4890,13 +4874,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         val activeGuid = _studentProfile.value.contingentGuid
         val token = sessionManager.authToken
         if (token.isNullOrBlank() || activeGuid.isBlank()) {
-            val updated = _studentProfile.value.copy(
-                avatarUrl = "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=400",
-                avatarId = 777L
-            )
-            _studentProfile.value = updated
-            sessionManager.cachedProfile = updated
-            return@withContext true to null
+            return@withContext false to "Для загрузки аватара нужен профиль МЭШ."
         }
 
         val bearerToken = if (token.startsWith("Bearer ", ignoreCase = true)) token else "Bearer $token"
@@ -4926,7 +4904,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                             isDefault = true
                         )
                     }.getOrNull()
-                    if (patchResp != null && !patchResp.isSuccessful) {
+                    if (patchResp == null) return@withContext false to "Не удалось назначить загруженный аватар."
+                    if (!patchResp.isSuccessful) {
                         val err = extractAvatarApiError(patchResp.code(), patchResp.errorBodyString())
                         return@withContext false to err
                     }
@@ -4953,13 +4932,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         val token = sessionManager.authToken
 
         if (token.isNullOrBlank() || activeGuid.isBlank() || currentAvatarId == 0L) {
-            val updated = _studentProfile.value.copy(
-                avatarUrl = null,
-                avatarId = 0L
-            )
-            _studentProfile.value = updated
-            sessionManager.cachedProfile = updated
-            return@withContext true to null
+            return@withContext false to "Для удаления нужен профиль МЭШ с загруженным аватаром."
         }
 
         val bearerToken = if (token.startsWith("Bearer ", ignoreCase = true)) token else "Bearer $token"
@@ -5573,11 +5546,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                     val isExplicitFile = !isExplicitTest && (type == "attachments" || type == "attachment" || type == "file" || hasFileLink || hasFileExtension)
 
                     if (isExplicitFile) {
-                        val directFileUrl = mat.urls?.find { it.type == "file_link" }?.url
-                            ?: mat.urls?.firstOrNull { it.url?.contains("/attachments/files/") == true }?.url
-                            ?: mat.urls?.firstOrNull { !it.url.isNullOrBlank() }?.url
-
-                        val cleanTitle = mat.title?.takeIf { it.isNotBlank() } ?: "Файл к уроку"
+                        val directFileUrl = lessonFileUrl(mat.urls, detailed?.urls)
+                        val cleanTitle = detailed?.title?.takeIf { it.isNotBlank() }
+                            ?: mat.title?.takeIf { it.isNotBlank() } ?: "Файл к уроку"
                         val ext = cleanTitle.substringAfterLast('.', "").lowercase()
                         val cleanTypeName = when (ext) {
                             "pdf" -> "PDF документ"
@@ -5595,7 +5566,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 LessonMaterialItem(
                                     title = cleanTitle,
                                     typeName = cleanTypeName,
-                                    url = directFileUrl,
+                                    url = RegionRegistry.rewriteUrl(directFileUrl),
                                     isFile = true
                                 )
                             )
@@ -5623,7 +5594,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                                 ?: mat.urls?.firstOrNull { !it.url.isNullOrBlank() }?.url
 
                             val isGosuslugiLink = rawLink?.contains("gosuslugi.ru") == true
-                            val launchHwEntryIds = listOfNotNull(hwIds.second, hwIds.first).distinct()
+                            val launchHwEntryIds = listOfNotNull(hwIds.second, hwIds.first).filter { it > 0L }.distinct()
+                            var launchEntryId = launchHwEntryIds.firstOrNull()
                             val partnerLaunchUrl = if (isHw && !isGosuslugiLink && !materialUuid.isNullOrBlank() && !bearerToken.isNullOrBlank()) {
                                 launchHwEntryIds.firstNotNullOfOrNull { entryId ->
                                     fetchHomeworkLaunchUrl(
@@ -5631,7 +5603,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                                         homeworkEntryId = entryId,
                                         bearerToken = bearerToken,
                                         profileId = dynamicProfileId
-                                    )
+                                    )?.also { launchEntryId = entryId }
                                 }
                             } else null
 
@@ -5665,7 +5637,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                                     isFile = false,
                                     isDone = lrsStatus?.isDone == true,
                                     needsReview = lrsStatus?.needsReview == true,
-                                    resultScoreText = lrsStatus?.scoreText
+                                    resultScoreText = lrsStatus?.scoreText,
+                                    materialUuid = materialUuid,
+                                    homeworkEntryId = launchEntryId
                                 )
                             )
                         } else {
@@ -5841,8 +5815,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             val isExplicitFile = !isExplicitTest && (type == "attachments" || type == "attachment" || type == "file" || hasFileLink || hasFileExtension)
 
                             if (isExplicitFile) {
-                                val directUrl = dMat.urls?.find { it.type == "file_link" }?.url
-                                    ?: dMat.urls?.firstOrNull { !it.url.isNullOrBlank() }?.url
+                                val directUrl = lessonFileUrl(null, dMat.urls)
                                 if (!directUrl.isNullOrBlank()) {
                                     fileMaterials.add(
                                         LessonMaterialItem(
@@ -5899,7 +5872,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                                             isFile = false,
                                             isDone = lrsStatus?.isDone == true,
                                             needsReview = lrsStatus?.needsReview == true,
-                                            resultScoreText = lrsStatus?.scoreText
+                                            resultScoreText = lrsStatus?.scoreText,
+                                            materialUuid = materialUuid,
+                                            homeworkEntryId = hwEntryId
                                         )
                                     )
                                 } else {
@@ -6231,9 +6206,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                 }
                 if (lessonId != null && lessonId > 0L && token.isNotBlank() && pid > 0L) {
                     val lessonDetails = runCatching { fetchLessonDetails(lessonId) }.getOrNull()
-                    val matchedMat = lessonDetails?.testMaterials?.firstOrNull { mat ->
-                        resolvedMaterialUuid != null && mat.materialUuid.equals(resolvedMaterialUuid, ignoreCase = true)
-                    } ?: lessonDetails?.testMaterials?.firstOrNull { it.homeworkEntryId != null }
+                    val matchedMat = matchLaunchMaterial(
+                        lessonDetails?.testMaterials.orEmpty(), resolvedMaterialUuid, resolvedEntryId, rawUrl,
+                    )
                     val realEntryId = matchedMat?.homeworkEntryId?.takeIf { it > 0L }
                     val realUuid = matchedMat?.materialUuid?.takeIf { it.isNotBlank() } ?: resolvedMaterialUuid
                     if (realEntryId != null && !realUuid.isNullOrBlank() && realEntryId != resolvedEntryId) {
@@ -6345,7 +6320,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 mimeType = mimeType
             )
             if (resp.isSuccessful) {
-                fetchRemoteData()
+                fetchRemoteData(forceRefresh = true)
                 return@withContext true
             }
         } catch (_: Exception) {}
@@ -6368,7 +6343,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 attachmentIds = fileId
             )
             if (resp.isSuccessful) {
-                fetchRemoteData()
+                fetchRemoteData(forceRefresh = true)
                 return@withContext true
             }
         } catch (_: Exception) {}
@@ -6411,6 +6386,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                     "EPGU_SYNC",
                     "getStudents failed: HTTP ${studentsResp.code()}"
                 )
+                _isOffline.value = studentsResp.code() == 0 && shouldMarkOffline(IllegalStateException(studentsResp.errorBodyString()))
                 _epguSyncError.value = "Ошибка ЕПГУ v2/auth/student: HTTP ${studentsResp.code()}"
                 if (studentsResp.code() == 401) notifyUnauthorized()
                 return@withContext
@@ -6451,16 +6427,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             sessionManager.studentId = studentId.toLongOrNull() ?: 0L
 
             if (activeStudent.permissionMark == false) {
-                runCatching {
-                    executeGosuslugiWithRefresh {
-                        gosuslugiApi.agreeParticipation(
-                            ru.mesh.expressive.data.remote.EpguAgreeParticipationRequest(
-                                studentId = studentId,
-                                prnMark = true
-                            )
-                        )
-                    }
-                }
+                _epguSyncError.value = "Проверьте согласие на участие в сервисе «Моя школа» на Госуслугах и обновите дневник."
+                return@withContext
             }
 
             val schoolRegionActive = activeStudent.regionActive == true
@@ -6793,26 +6761,15 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             if (hasLessons || lessons.isNotEmpty()) {
                 val mappedLessons = GosuslugiMapper.mapLessons(lessons, marks, homeworks)
-                val weekMap = mappedLessons.groupBy { it.date }.toMutableMap()
-                var cursor = rangeStart
-                while (cursor <= rangeEnd) {
-                    val dStr = cursor.toString()
-                    if (!weekMap.containsKey(dStr)) {
-                        weekMap[dStr] = emptyList()
-                    }
-                    cursor = cursor.plus(1, DateTimeUnit.DAY)
+                val complete = hasFullLessonSnapshot(dmList, lessonsObjType, studentId, weekIntervalIds, lessons.size)
+                val events = mappedLessons.filter { it.date in rangeStart.toString()..rangeEnd.toString() }
+                    .groupBy { it.date }
+                mergeScheduleWeekAndCache(events, todayStr, tomorrowStr, if (complete) rangeStart..rangeEnd else null)
+                if (complete || lessons.isNotEmpty()) {
+                    val attendanceSummary = GosuslugiMapper.mapAttendance(lessons)
+                    _attendance.value = attendanceSummary
+                    sessionManager.cachedAttendance = attendanceSummary
                 }
-                _weekSchedule.value = weekMap
-                sessionManager.cachedWeekSchedule = weekMap
-
-                _scheduleToday.value = weekMap[todayStr].orEmpty()
-                _scheduleTomorrow.value = weekMap[tomorrowStr].orEmpty()
-                sessionManager.cachedScheduleToday = _scheduleToday.value
-                sessionManager.cachedScheduleTomorrow = _scheduleTomorrow.value
-
-                val attendanceSummary = GosuslugiMapper.mapAttendance(lessons)
-                _attendance.value = attendanceSummary
-                sessionManager.cachedAttendance = attendanceSummary
             }
 
             if (hasHomeworks || homeworks.isNotEmpty()) {
@@ -6992,8 +6949,12 @@ class MeshRepository(val sessionManager: SessionManager) {
         return EpguWelcomeResult(lastCode, null)
     }
 
-    suspend fun loadScheduleForDateRange(beginDate: String, endDate: String): Boolean =
-        profileDataMutex.withLock { loadCurrentSchedule(beginDate, endDate) }
+    suspend fun loadScheduleForDateRange(beginDate: String, endDate: String): Boolean {
+        val start = runCatching { LocalDate.parse(beginDate.take(10)) }.getOrNull() ?: return false
+        val end = runCatching { LocalDate.parse(endDate.take(10)) }.getOrNull() ?: return false
+        if (start.daysUntil(end) !in 0..366) return false
+        return profileDataMutex.withLock { loadCurrentSchedule(start.toString(), end.toString()) }
+    }
 
     private suspend fun loadCurrentSchedule(beginDate: String, endDate: String): Boolean = withContext(Dispatchers.IO) {
         if (ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.isGosuslugiProvider) {
@@ -7019,7 +6980,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
                 eventsList.sortedBy { it.startAt }.forEach { ev ->
                     val startIso = ev.startAt ?: ""
-                    val dateKey = if (startIso.length >= 10) startIso.substring(0, 10) else beginDate
+                    val dateKey = startIso.take(10).takeIf { runCatching { LocalDate.parse(it) }.isSuccess } ?: return@forEach
                     val startTime = if (startIso.length >= 16) startIso.substring(11, 16) else ""
                     val finishIso = ev.finishAt ?: ""
                     val endTime = if (finishIso.length >= 16) finishIso.substring(11, 16) else ""
@@ -7087,24 +7048,11 @@ class MeshRepository(val sessionManager: SessionManager) {
                     currentDayLessons.add(lessonItem)
                 }
 
-                val updated = _weekSchedule.value.toMutableMap()
-                try {
-                    var walkDate = LocalDate.parse(beginDate)
-                    val endLocalDate = LocalDate.parse(endDate)
-                    while (walkDate <= endLocalDate) {
-                        val dStr = walkDate.toString()
-                        if (!eventMap.containsKey(dStr) && !updated.containsKey(dStr)) {
-                            updated[dStr] = emptyList()
-                        }
-                        walkDate = walkDate.plus(1, DateTimeUnit.DAY)
-                    }
-                } catch (_: Exception) {}
-
-                updated.putAll(eventMap)
-                _weekSchedule.value = updated
-                sessionManager.cachedWeekSchedule = updated
+                replaceAndPublishScheduleRange(eventMap, LocalDate.parse(beginDate)..LocalDate.parse(endDate))
                 return@withContext true
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {}
         false
     }
@@ -7177,21 +7125,17 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
 
             val mapped = GosuslugiMapper.mapLessons(lessons, marks, homeworks)
-            val eventMap = mapped.groupBy { it.date }
-
-            val updated = _weekSchedule.value.toMutableMap()
-            var cursor = startLocal
-            while (cursor <= endLocal) {
-                val dStr = cursor.toString()
-                if (!eventMap.containsKey(dStr) && !updated.containsKey(dStr)) {
-                    updated[dStr] = emptyList()
-                }
-                cursor = cursor.plus(1, DateTimeUnit.DAY)
+            val eventMap = mapped.filter { it.date in beginDate..endDate }.groupBy { it.date }
+            if (hasFullLessonSnapshot(dmList, lessonsObjType, studentId, intervalIds, lessons.size)) {
+                replaceAndPublishScheduleRange(eventMap, startLocal..endLocal)
+            } else {
+                if (eventMap.isEmpty()) return@withContext false
+                val today = KmpDateHelpers.today()
+                mergeScheduleWeekAndCache(eventMap, today.toString(), today.plus(1, DateTimeUnit.DAY).toString())
             }
-            updated.putAll(eventMap)
-            _weekSchedule.value = updated
-            sessionManager.cachedWeekSchedule = updated
             return@withContext true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             false
         }
@@ -7270,10 +7214,12 @@ class MeshRepository(val sessionManager: SessionManager) {
         // Planned Absences
         val plannedList = mutableListOf<PlannedAbsenceItem>()
         attDays.forEach { day ->
-            val isPlanned = day.reasonId == 6 || day.reasonId == 9 || day.notified == true ||
-                day.lessons.any { it.notified == true || it.reasonId == 6 || it.reasonId == 9 }
-            if (isPlanned) {
-                val missed = day.lessons.map { l ->
+            val wholeDayPlanned = day.reasonId == 6 || day.reasonId == 9 || day.notified == true
+            val plannedLessons = if (wholeDayPlanned) day.lessons else day.lessons.filter {
+                it.notified == true || it.reasonId == 6 || it.reasonId == 9
+            }
+            if (wholeDayPlanned || plannedLessons.isNotEmpty()) {
+                val missed = plannedLessons.map { l ->
                     val sched = findLessonInSchedule(day.date, l.scheduleItemId, l.subjectName, l.bellId)
                     val tStr = when {
                         !l.beginTime.isNullOrBlank() && !l.endTime.isNullOrBlank() -> "${l.beginTime}—${l.endTime}"
@@ -7292,8 +7238,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                         isPlanned = true
                     )
                 }
-                val cnt = if (missed.isNotEmpty()) missed.size else 1
+                val cnt = if (missed.isNotEmpty()) missed.size else _weekSchedule.value[day.date].orEmpty().count { !it.isCanceled }
                 val cntFormatted = when {
+                    cnt == 0 -> "Весь день"
                     cnt % 10 == 1 && cnt % 100 != 11 -> "$cnt урок"
                     cnt % 10 in 2..4 && (cnt % 100 < 10 || cnt % 100 >= 20) -> "$cnt урока"
                     else -> "$cnt уроков"
@@ -7335,7 +7282,8 @@ class MeshRepository(val sessionManager: SessionManager) {
                     sched != null && sched.startTime.isNotBlank() -> "${sched.startTime}—${sched.endTime}"
                     else -> ""
                 }
-                val isPlan = l.reasonId == 6 || l.reasonId == 9 || l.notified == true || attDay?.notified == true
+                val isPlan = l.reasonId == 6 || l.reasonId == 9 || l.notified == true || attDay?.notified == true ||
+                    attDay?.reasonId == 6 || attDay?.reasonId == 9
                 MissedLessonItem(
                     lessonNumber = sched?.lessonNumber ?: 1,
                     subjectName = l.subjectName ?: sched?.subject ?: "Урок",
@@ -7350,7 +7298,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
 
             val plan = sortedPlanned.find { it.date == dStr }
-            val hasIll = attDay?.lessons?.any { it.healthStatus != null } == true ||
+            val hasIll = attDay?.lessons?.any { it.isIllness() } == true ||
                 attDay?.reasonId == 1 || attDay?.reasonId == 5
             val allExcused = missed.isEmpty() || missed.all { it.isExcused }
 
@@ -7369,6 +7317,18 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
         }
 
+        // A visit/recommendation refresh cannot establish that cached absences disappeared.
+        if (attDto == null) {
+            val current = _attendance.value
+            val days = (timelineDays + current.days).associateBy { it.rawDate }.values
+                .sortedByDescending { it.rawDate }
+                .map { day -> day.copy(visit = visitsByDate[day.rawDate]) }
+            val updated = current.copy(days = days, visits = visits, emiasCertificates = emias)
+            _attendance.value = updated
+            sessionManager.cachedAttendance = updated
+            return
+        }
+
         // Real attendance stats (up to today)
         var totalMissed = 0
         var excused = 0
@@ -7380,22 +7340,21 @@ class MeshRepository(val sessionManager: SessionManager) {
                     totalMissed++
                     val isEx = isAttendanceExcused(l.reasonId ?: day.reasonId, l.healthStatus, l.notified ?: day.notified)
                     if (isEx) excused++ else unexcused++
-                    if (l.healthStatus != null || l.reasonId == 1 || l.reasonId == 5) illness++
+                    if (l.isIllness() || day.reasonId == 1 || day.reasonId == 5) illness++
                 }
             } else if (day.reasonId != null || day.notified == true) {
-                totalMissed += 6
+                // No per-lesson breakdown: use known non-cancelled lessons, not a fictional six.
+                val count = _weekSchedule.value[day.date].orEmpty().count { !it.isCanceled }
+                totalMissed += count
                 val isEx = isAttendanceExcused(day.reasonId, null, day.notified)
-                if (isEx) excused += 6 else unexcused += 6
-                if (day.reasonId == 1 || day.reasonId == 5) illness += 6
+                if (isEx) excused += count else unexcused += count
+                if (day.reasonId == 1 || day.reasonId == 5) illness += count
             }
         }
 
         val updated = AttendanceSummary(
-            totalLessons = totalMissed,
-            attendedLessons = if (totalMissed > 0) 100 else 0,
             excusedAbsences = excused,
             unexcusedAbsences = unexcused,
-            percentage = 100.0,
             totalAbsenceLessons = totalMissed,
             illnessAbsences = illness,
             plannedAbsencesCount = sortedPlanned.size,
@@ -7958,6 +7917,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             achievements.add(
                 PortfolioAchievementItem(
                     id = ev.id,
+                    sourceId = ev.id,
                     title = ev.name.ifBlank { "Мероприятие" },
                     category = ev.category?.value ?: if (isOlympiad) "Наука" else "Мероприятие",
                     subcategory = ev.subcategory.orEmpty(),
@@ -7998,6 +7958,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             achievements.add(
                 PortfolioAchievementItem(
                     id = r.id + 10_000_000L,
+                    sourceId = r.id,
                     title = r.name.ifBlank { "Награда" },
                     category = r.category?.value ?: "Достижение",
                     subcategory = r.subcategory?.value.orEmpty(),
@@ -8144,7 +8105,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 studentId = studentId
             )
             if (resp.isSuccessful && resp.body() != null) {
-                val qr = resp.body()!!
+                val qr = resp.body()!!.withExpiryAtReceipt()
                 _collegeStudentCardQr.value = qr
                 sessionManager.cachedCollegeStudentCardQr = qr
                 qr
@@ -8933,6 +8894,15 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
     }
 
+    // A previous subject/detail request may return after another one has started.
+    // Re-check the request on every CAS retry, including error publication.
+    private fun CoroutineScope.publishWorkbookRead(transform: (WorkbookUiState) -> WorkbookUiState) {
+        _workbookState.update { state ->
+            ensureActive()
+            transform(state)
+        }
+    }
+
     suspend fun fetchWorkbookSubjectWorks(
         subjectId: Long,
         startDate: String,
@@ -8940,14 +8910,17 @@ class MeshRepository(val sessionManager: SessionManager) {
     ): List<WorkbookSubjectWorkItem> = withContext(Dispatchers.IO) {
         if (RegionRegistry.currentRegion.isGosuslugiProvider) return@withContext emptyList()
         val ctx = resolveWorkbookContext() ?: run {
-            _workbookState.value = _workbookState.value.copy(
-                isLoadingWorks = false,
-                error = "Профиль или токен авторизации не найден"
-            )
+            publishWorkbookRead {
+                it.copy(
+                    isLoadingWorks = false,
+                    subjectWorks = emptyList(),
+                    error = "Профиль или токен авторизации не найден"
+                )
+            }
             return@withContext emptyList()
         }
 
-        _workbookState.value = _workbookState.value.copy(isLoadingWorks = true, error = null)
+        publishWorkbookRead { it.copy(isLoadingWorks = true, subjectWorks = emptyList(), error = null) }
         try {
             val resp = ru.mesh.expressive.data.remote.MeshExtendedNetworkClient.workbookApi.getSubjectWorks(
                 token = ctx.bearer,
@@ -8960,24 +8933,30 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
             if (resp.isSuccessful) {
                 val mapped = WorkbookDataMapper.mapSubjectWorks(resp.body())
-                _workbookState.value = _workbookState.value.copy(
-                    isLoadingWorks = false,
-                    subjectWorks = mapped
-                )
+                publishWorkbookRead {
+                    it.copy(
+                        isLoadingWorks = false,
+                        subjectWorks = mapped
+                    )
+                }
                 mapped
             } else {
-                _workbookState.value = _workbookState.value.copy(
-                    isLoadingWorks = false,
-                    subjectWorks = emptyList(),
-                    error = "Не удалось загрузить работы (HTTP ${resp.code()})"
-                )
+                publishWorkbookRead {
+                    it.copy(
+                        isLoadingWorks = false,
+                        subjectWorks = emptyList(),
+                        error = "Не удалось загрузить работы (HTTP ${resp.code()})"
+                    )
+                }
                 emptyList()
             }
         } catch (e: Exception) {
-            _workbookState.value = _workbookState.value.copy(
-                isLoadingWorks = false,
-                error = "Ошибка загрузки работ: ${e.message ?: e::class.simpleName}"
-            )
+            publishWorkbookRead {
+                it.copy(
+                    isLoadingWorks = false,
+                    error = "Ошибка загрузки работ: ${e.message ?: e::class.simpleName}"
+                )
+            }
             emptyList()
         }
     }
@@ -8988,18 +8967,25 @@ class MeshRepository(val sessionManager: SessionManager) {
     ): WorkbookWorkDetail? = withContext(Dispatchers.IO) {
         if (RegionRegistry.currentRegion.isGosuslugiProvider) return@withContext null
         val ctx = resolveWorkbookContext() ?: run {
-            _workbookState.value = _workbookState.value.copy(
-                isLoadingDetail = false,
-                error = "Профиль или токен авторизации не найден"
-            )
+            publishWorkbookRead {
+                it.copy(
+                    isLoadingDetail = false,
+                    selectedWorkDetail = null,
+                    isWorkNotFound = false,
+                    error = "Профиль или токен авторизации не найден"
+                )
+            }
             return@withContext null
         }
 
-        _workbookState.value = _workbookState.value.copy(
-            isLoadingDetail = true,
-            isWorkNotFound = false,
-            error = null
-        )
+        publishWorkbookRead {
+            it.copy(
+                isLoadingDetail = true,
+                selectedWorkDetail = null,
+                isWorkNotFound = false,
+                error = null
+            )
+        }
         try {
             val resp = ru.mesh.expressive.data.remote.MeshExtendedNetworkClient.workbookApi.getWorkDetail(
                 token = ctx.bearer,
@@ -9012,44 +8998,55 @@ class MeshRepository(val sessionManager: SessionManager) {
             when {
                 resp.isSuccessful && resp.body() != null -> {
                     val detail = WorkbookDataMapper.mapWorkDetail(resp.body()!!)
-                    _workbookState.value = _workbookState.value.copy(
-                        isLoadingDetail = false,
-                        selectedWorkDetail = detail,
-                        isWorkNotFound = false
-                    )
+                    publishWorkbookRead {
+                        it.copy(
+                            isLoadingDetail = false,
+                            selectedWorkDetail = detail,
+                            isWorkNotFound = false
+                        )
+                    }
                     detail
                 }
                 resp.code() == 404 -> {
-                    _workbookState.value = _workbookState.value.copy(
-                        isLoadingDetail = false,
-                        selectedWorkDetail = null,
-                        isWorkNotFound = true
-                    )
+                    publishWorkbookRead {
+                        it.copy(
+                            isLoadingDetail = false,
+                            selectedWorkDetail = null,
+                            isWorkNotFound = true
+                        )
+                    }
                     null
                 }
                 else -> {
-                    _workbookState.value = _workbookState.value.copy(
-                        isLoadingDetail = false,
-                        error = "Не удалось загрузить работу (HTTP ${resp.code()})"
-                    )
+                    publishWorkbookRead {
+                        it.copy(
+                            isLoadingDetail = false,
+                            error = "Не удалось загрузить работу (HTTP ${resp.code()})"
+                        )
+                    }
                     null
                 }
             }
         } catch (e: Exception) {
-            _workbookState.value = _workbookState.value.copy(
-                isLoadingDetail = false,
-                error = "Ошибка загрузки работы: ${e.message ?: e::class.simpleName}"
-            )
+            publishWorkbookRead {
+                it.copy(
+                    isLoadingDetail = false,
+                    error = "Ошибка загрузки работы: ${e.message ?: e::class.simpleName}"
+                )
+            }
             null
         }
     }
 
     fun clearWorkbookDetail() {
-        _workbookState.value = _workbookState.value.copy(
-            selectedWorkDetail = null,
-            isWorkNotFound = false,
-            error = null
-        )
+        _workbookState.update {
+            it.copy(
+                isLoadingDetail = false,
+                selectedWorkDetail = null,
+                isWorkNotFound = false,
+                error = null
+            )
+        }
     }
 
     fun clearWorkbookUploadError() {
@@ -9114,7 +9111,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         val existingLesson = _workbookState.value.activeLessons.firstOrNull { it.lessonScheduleItemId == lessonScheduleItemId }
         val existingFiles = existingLesson?.files.orEmpty()
         val availableSlots = (WorkbookTimeUtils.MAX_IMAGES_AMOUNT - existingFiles.size).coerceAtLeast(0)
-        if (availableSlots == 0) {
+        if (files.size > availableSlots) {
             val err = "Можно прикрепить не более ${WorkbookTimeUtils.MAX_IMAGES_AMOUNT} файлов"
             _workbookState.value = _workbookState.value.copy(uploadError = err)
             return@withContext Result.failure(IllegalStateException(err))
@@ -9130,7 +9127,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
         val uploaded = mutableListOf<String>()
         var lastError: Throwable? = null
-        for ((fileName, bytes, mimeType) in files.take(availableSlots)) {
+        for ((fileName, bytes, mimeType) in files) {
             val res = uploadStudentWorkPhoto(
                 lessonScheduleItemId = lessonScheduleItemId,
                 fileName = fileName,
@@ -9180,6 +9177,8 @@ class MeshRepository(val sessionManager: SessionManager) {
         studentWorkId: Long?,
         variant: Int?
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        val token = sessionManager.authToken
+            ?: return@withContext Result.failure(IllegalStateException("Не выполнена авторизация"))
         val prevVariant = _workbookState.value.activeLessons
             .firstOrNull { it.lessonScheduleItemId == lessonScheduleItemId }
             ?.variant
@@ -9193,8 +9192,6 @@ class MeshRepository(val sessionManager: SessionManager) {
         if (effectiveWorkId == null || effectiveWorkId <= 0L) {
             return@withContext Result.success(Unit)
         }
-        val token = sessionManager.authToken
-            ?: return@withContext Result.failure(IllegalStateException("Не выполнена авторизация"))
         val bearer = if (token.startsWith("Bearer ")) token else "Bearer $token"
         val profileId = sessionManager.profileId.toLongOrNull() ?: 0L
         val bodyJson = buildJsonObject {
@@ -9256,15 +9253,11 @@ class MeshRepository(val sessionManager: SessionManager) {
             return@withContext Result.failure(IllegalArgumentException("Некорректный файл или работа"))
         }
 
-        _workbookState.value = _workbookState.value.copy(
-            uploadingLessonId = lessonScheduleItemId,
-            uploadError = null
-        )
-
         workbookUploadMutex.lock()
         return@withContext try {
             val token = sessionManager.authToken
                 ?: return@withContext Result.failure(IllegalStateException("Не выполнена авторизация"))
+            _workbookState.update { it.copy(uploadingLessonId = lessonScheduleItemId, uploadError = null) }
             val bearer = if (token.startsWith("Bearer ")) token else "Bearer $token"
             val profileId = sessionManager.profileId.toLongOrNull() ?: 0L
 
@@ -9320,6 +9313,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
             Result.failure(e)
         } finally {
+            _workbookState.update { it.copy(uploadingLessonId = null) }
             workbookUploadMutex.unlock()
         }
     }

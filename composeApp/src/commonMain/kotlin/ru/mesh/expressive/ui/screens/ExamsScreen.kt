@@ -9,6 +9,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -42,8 +44,22 @@ import ru.mesh.expressive.ui.components.M3WavyProgressIndicator
 import ru.mesh.expressive.ui.components.expressiveBounceClick
 import kotlinx.datetime.LocalDate
 import ru.mesh.expressive.ui.platform.formatDecimal
+import ru.mesh.expressive.ui.platform.showPlatformToast
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
+
+// Only compare scores after converting them to a common scale. A credit isn't a score.
+internal fun GovExamItem.scoreFraction(): Float? {
+    if (isCredit) return null
+    percentMarkValue?.takeIf { it in 0..100 }?.let { return it / 100f }
+    val score = numericMark ?: return null
+    val maximum = numericBasis?.takeIf { it > 0 } ?: when {
+        formaGia.equals("ЕГЭ", ignoreCase = true) -> 100
+        formaGia.equals("ОГЭ", ignoreCase = true) -> 5
+        else -> return null
+    }
+    return if (score in 0..maximum) score.toFloat() / maximum else null
+}
 
 private enum class ExamsSubTab(val title: String) {
     RESULTS("Результаты"),
@@ -56,7 +72,7 @@ private enum class ExamsSubTab(val title: String) {
 fun ExamsScreen(viewModel: MeshMainViewModel) {
     val govExams by viewModel.govExams.collectAsState()
     val egeOgeExams by viewModel.egeOgeExams.collectAsState()
-    val isRefreshing by viewModel.isRefreshing.collectAsState()
+    val profile by viewModel.studentProfile.collectAsState()
     val isExamsLoading by viewModel.isExamsLoading.collectAsState()
     val subjectSummaries by viewModel.subjectSummaries.collectAsState()
     val academicRanks by viewModel.academicClassRanks.collectAsState()
@@ -68,14 +84,14 @@ fun ExamsScreen(viewModel: MeshMainViewModel) {
     val isTaskMaterialsLoading by viewModel.isTaskMaterialsLoading.collectAsState()
 
     var activeSubTab by remember { mutableStateOf(ExamsSubTab.RESULTS) }
-    var selectedExamDetail by remember { mutableStateOf<GovExamItem?>(null) }
-    var activePrepExam by remember { mutableStateOf<EgeOgeExamDTO?>(null) }
-    var activePrepTask by remember { mutableStateOf<EgeOgeTaskDTO?>(null) }
-    var hasRequestedInitial by remember { mutableStateOf(false) }
+    var selectedExamDetail by remember(profile.id, profile.contingentGuid) { mutableStateOf<GovExamItem?>(null) }
+    var activePrepExam by remember(profile.id, profile.contingentGuid) { mutableStateOf<EgeOgeExamDTO?>(null) }
+    var activePrepTask by remember(profile.id, profile.contingentGuid) { mutableStateOf<EgeOgeTaskDTO?>(null) }
+    var hasRequestedInitial by remember(profile.id, profile.contingentGuid) { mutableStateOf(false) }
     var isManualRefreshing by remember { mutableStateOf(false) }
     val pullRefreshScope = rememberCoroutineScope()
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(profile.id, profile.contingentGuid) {
         if (!hasRequestedInitial) {
             hasRequestedInitial = true
             if (govExams.isEmpty() && egeOgeExams.isEmpty()) {
@@ -133,6 +149,7 @@ fun ExamsScreen(viewModel: MeshMainViewModel) {
                 ExamsSubTab.RESULTS -> ExamsResultsTab(
                     exams = govExams,
                     onOpenDetail = { selectedExamDetail = it },
+                    onDownload = { url, name -> viewModel.downloadAttachment(url, name, openAfterDownload = true) },
                     onGoToPrep = { activeSubTab = ExamsSubTab.PREP },
                     onGoToRating = { activeSubTab = ExamsSubTab.RATING }
                 )
@@ -159,18 +176,18 @@ fun ExamsScreen(viewModel: MeshMainViewModel) {
     }
 
     // Детальная шторка результатов экзамена (ГИА / ЕГЭ / ОГЭ / Пробник)
-    if (selectedExamDetail != null) {
+    selectedExamDetail?.let { exam ->
         GovExamDetailBottomSheet(
-            exam = selectedExamDetail!!,
+            exam = exam,
             viewModel = viewModel,
             onDismiss = { selectedExamDetail = null }
         )
     }
 
     // Шторка подготовки (задания и материалы предмета ЕГЭ/ОГЭ)
-    if (activePrepExam != null) {
+    activePrepExam?.let { exam ->
         PrepExamBottomSheet(
-            exam = activePrepExam!!,
+            exam = exam,
             detail = selectedPrepDetail,
             isDetailLoading = isPrepDetailLoading,
             activeTask = activePrepTask,
@@ -179,7 +196,7 @@ fun ExamsScreen(viewModel: MeshMainViewModel) {
             viewModel = viewModel,
             onSelectTask = { task ->
                 activePrepTask = task
-                viewModel.loadPrepTaskMaterials(activePrepExam!!.examId, task.effectiveId)
+                viewModel.loadPrepTaskMaterials(exam.examId, task.effectiveId)
             },
             onBackToTasks = {
                 activePrepTask = null
@@ -198,10 +215,10 @@ fun ExamsScreen(viewModel: MeshMainViewModel) {
 private fun ExamsResultsTab(
     exams: List<GovExamItem>,
     onOpenDetail: (GovExamItem) -> Unit,
+    onDownload: (String, String) -> Unit,
     onGoToPrep: () -> Unit,
     onGoToRating: () -> Unit
 ) {
-    val scope = rememberCoroutineScope()
     val tags = remember(exams) {
         val dynamicTags = exams.map { it.tagLabel }.distinct()
         listOf("Все") + dynamicTags
@@ -275,7 +292,7 @@ private fun ExamsResultsTab(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Сервер МЭШ вернул пустой список ГИА/ОГЭ/ЕГЭ для этого профиля. Используйте вкладку «Подготовка» для тренировки или «Рейтинг» для оценки готовности по предметам.",
+                            text = "Используйте вкладку «Подготовка» для тренировки или «Рейтинг» для оценки готовности по предметам.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -294,16 +311,14 @@ private fun ExamsResultsTab(
                 }
             }
         } else {
-            items(filtered, key = { "${it.id}_${it.examsId}_${it.date}" }) { exam ->
+            items(filtered) { exam ->
                 GovExamCard(
                     exam = exam,
                     onClick = { onOpenDetail(exam) },
                     onDownloadClick = { url ->
-                        scope.launch {
-                            val fileName = "Результаты_${exam.tagLabel}_${exam.name}_${exam.date}.pdf"
-                                .replace(" ", "_")
-                            ru.mesh.expressive.ui.components.PlatformFileDownloader.openDownloadedOrUrl(fileName, url)
-                        }
+                        val fileName = "Результаты_${exam.tagLabel}_${exam.name}_${exam.date}.pdf"
+                            .replace(" ", "_")
+                        onDownload(url, fileName)
                     }
                 )
             }
@@ -317,9 +332,9 @@ private fun ExamsHeroSummaryCard(exams: List<GovExamItem>) {
     val passedCount = results.count { it }
     val egeScores = exams
         .filter { it.formaGia.equals("ЕГЭ", ignoreCase = true) || it.percentMarkValue != null }
-        .mapNotNull { it.percentMarkValue ?: it.numericMark }
+        .mapNotNull { it.scoreFraction()?.times(100.0) }
     val ogeScores = exams
-        .filter { !it.formaGia.equals("ЕГЭ", ignoreCase = true) && !it.isCredit && it.percentMarkValue == null }
+        .filter { it.formaGia.equals("ОГЭ", ignoreCase = true) && !it.isCredit && it.percentMarkValue == null && (it.numericBasis ?: 5) == 5 }
         .mapNotNull { it.numericMark }
         .filter { it in 2..5 }
 
@@ -577,23 +592,7 @@ private fun ExamCircularBadge(
     color: Color,
     sizeDp: Int = 60
 ) {
-    val targetFraction = remember(exam) {
-        when {
-            exam.isCredit -> {
-                if (exam.passed == true) 1f else 0f
-            }
-            exam.percentMarkValue != null && exam.isApprobation -> {
-                (exam.percentMarkValue.toFloat() / 100f).coerceIn(0f, 1f)
-            }
-            exam.numericMark != null && exam.numericBasis != null && exam.numericBasis!! > 0 -> {
-                (exam.numericMark!!.toFloat() / exam.numericBasis!!.toFloat()).coerceIn(0f, 1f)
-            }
-            exam.numericMark != null && exam.numericMark!! in 1..5 -> {
-                (exam.numericMark!!.toFloat() / 5f).coerceIn(0f, 1f)
-            }
-            else -> 0f
-        }
-    }
+    val targetFraction = if (exam.isCredit && exam.passed == true) 1f else exam.scoreFraction() ?: 0f
 
     val animatedFraction by animateFloatAsState(
         targetValue = targetFraction,
@@ -610,7 +609,7 @@ private fun ExamCircularBadge(
                     null -> "—"
                 }
             }
-            exam.percentMarkValue != null && exam.isApprobation -> "${exam.percentMarkValue}%"
+            exam.percentMarkValue != null && (exam.isApprobation || exam.normalizedMarkValue.isBlank()) -> "${exam.percentMarkValue}%"
             exam.normalizedMarkValue.isNotBlank() -> exam.normalizedMarkValue
             else -> "—"
         }
@@ -676,6 +675,8 @@ private fun GovExamDetailBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -840,8 +841,11 @@ private fun GovExamDetailBottomSheet(
                         scope.launch {
                             val fileName = "Результаты_${exam.tagLabel}_${exam.name}_${exam.date}.pdf"
                                 .replace(" ", "_")
-                            viewModel.downloadAttachment(exam.resultUrl, fileName, openAfterDownload = true)
-                            isDownloading = false
+                            try {
+                                viewModel.downloadAttachment(exam.resultUrl, fileName, openAfterDownload = true).join()
+                            } finally {
+                                isDownloading = false
+                            }
                         }
                     },
                     shape = PillShape,
@@ -941,7 +945,7 @@ private fun ExamsPrepTab(
                 )
             }
         } else {
-            items(filtered, key = { it.examId }) { exam ->
+            items(filtered) { exam ->
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1179,8 +1183,10 @@ private fun PrepExamBottomSheet(
                                                     materialType = mat.materialType ?: mat.type ?: "test",
                                                     materialId = mat.effectiveId
                                                 )
-                                                if (!resolved.isNullOrBlank()) {
-                                                    uriHandler.openUri(resolved)
+                                                if (resolved.isNullOrBlank() ||
+                                                    runCatching { uriHandler.openUri(resolved) }.isFailure
+                                                ) {
+                                                    showPlatformToast("Не удалось открыть материал")
                                                 }
                                             }
                                         },
@@ -1249,7 +1255,8 @@ private fun ExamsRatingTab(
         exams.filter { it.numericMark != null || it.percentMarkValue != null }
     }
     val bestExam = remember(scoredExams) {
-        scoredExams.maxByOrNull { it.percentMarkValue ?: it.numericMark ?: 0 }
+        scoredExams.mapNotNull { exam -> exam.scoreFraction()?.let { exam to it } }
+            .maxByOrNull { it.second }?.first
     }
 
     LazyColumn(
@@ -1327,20 +1334,12 @@ private fun ExamsRatingTab(
                 }
 
                 items(scoredExams) { exam ->
-                    val fraction = when {
-                        exam.percentMarkValue != null -> (exam.percentMarkValue / 100f).coerceIn(0f, 1f)
-                        exam.numericMark != null && exam.numericBasis != null && exam.numericBasis!! > 0 -> {
-                            (exam.numericMark!!.toFloat() / exam.numericBasis!!.toFloat()).coerceIn(0f, 1f)
-                        }
-                        exam.numericMark != null && exam.numericMark!! in 1..5 -> {
-                            (exam.numericMark!!.toFloat() / 5f).coerceIn(0f, 1f)
-                        }
-                        else -> 0f
-                    }
+                    val fraction = exam.scoreFraction()
                     val color = resolveExamColor(exam, isDark)
                     val matchingSubj = subjectSummaries.find {
-                        it.subject.equals(exam.name, ignoreCase = true) ||
-                            it.subject.contains(exam.name.substringBefore(" "), ignoreCase = true)
+                        exam.subjectId > 0 && it.subjectId == exam.subjectId
+                    } ?: subjectSummaries.find {
+                        exam.name.isNotBlank() && it.subject.equals(exam.name.trim(), ignoreCase = true)
                     }
 
                     Card(
@@ -1380,7 +1379,7 @@ private fun ExamsRatingTab(
                                 )
                             }
                             Spacer(modifier = Modifier.height(10.dp))
-                            LinearProgressIndicator(
+                            if (fraction != null) LinearProgressIndicator(
                                 progress = { fraction },
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1408,9 +1407,12 @@ private fun ExamsRatingTab(
                     .filter { it.averageMark > 0.0 }
                     .sortedByDescending { it.averageMark }
 
-                items(rankedSubjects, key = { it.subjectId }) { subj ->
-                    val subjFraction = (subj.averageMark.toFloat() / 5f).coerceIn(0f, 1f)
+                items(rankedSubjects) { subj ->
+                    val scale = subj.localAverage(showWeighted = true).scale
+                    val tenPoint = scale == GradeScale.TEN || subj.averageMark > 5.0
+                    val subjFraction = (subj.averageMark.toFloat() / if (tenPoint) 10f else 5f).coerceIn(0f, 1f)
                     val subjColor = when {
+                        tenPoint -> MaterialTheme.colorScheme.primary
                         subj.averageMark >= fiveColorThreshold -> if (isDark) ScoreGreenDark else ScoreGreenLight
                         subj.averageMark >= 3.5 -> if (isDark) ScoreOrangeDark else ScoreOrangeLight
                         else -> if (isDark) ScoreRedDark else ScoreRedLight

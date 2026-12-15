@@ -37,12 +37,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
-import kotlinx.datetime.Clock
+import ru.mesh.expressive.data.repository.remainingMillis
 import ru.mesh.expressive.ui.platform.QrCodeCanvas
 import ru.mesh.expressive.ui.viewmodel.MainTab
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
@@ -54,21 +53,20 @@ fun MoskvenokScreen(viewModel: MeshMainViewModel) {
     val snapshot = state.snapshot
     val error = state.error
     val payload = snapshot.barcodePayload
-    var remainingMs by remember { mutableLongStateOf(0L) }
+    var remainingMs by remember(snapshot) { mutableLongStateOf(snapshot.remainingMillis()) }
 
     LaunchedEffect(canUseCard) {
         if (canUseCard) viewModel.loadMoskvenok()
     }
 
-    LaunchedEffect(payload, snapshot.validTimeMs) {
+    LaunchedEffect(snapshot) {
         val total = snapshot.validTimeMs
         if (total <= 0L || payload.isNullOrBlank()) {
             remainingMs = 0L
             return@LaunchedEffect
         }
-        val startedAt = Clock.System.now().toEpochMilliseconds()
         while (true) {
-            val left = (total - (Clock.System.now().toEpochMilliseconds() - startedAt)).coerceAtLeast(0L)
+            val left = snapshot.remainingMillis()
             remainingMs = left
             if (left <= 0L) break
             delay(250L)
@@ -388,13 +386,14 @@ private fun MoskvenokQrCard(
                     .aspectRatio(1f),
                 contentAlignment = Alignment.Center
             ) {
-                if (!payload.isNullOrBlank()) {
+                if (expired) {
+                    Text("Срок действия кода истёк. Обновите QR-код.")
+                } else if (!payload.isNullOrBlank()) {
                     QrCodeCanvas(
                         payload = payload,
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(8.dp)
-                            .alpha(if (expired) 0.35f else 1f)
                     )
                 } else {
                     Text(

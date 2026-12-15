@@ -2,6 +2,7 @@ package ru.mesh.expressive.ui.components
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import ru.mesh.expressive.ui.platform.PlatformMessages
 import ru.mesh.expressive.ui.platform.RegisterDesktopBackHandler
 import java.awt.FileDialog
 import java.awt.Frame
@@ -17,7 +18,7 @@ actual fun isPlatformImeVisible(): Boolean = false
 
 @Composable
 actual fun rememberPlatformToast(): (String) -> Unit {
-    return remember { { _: String -> } }
+    return remember { { message: String -> PlatformMessages.emit(message) } }
 }
 
 @Composable

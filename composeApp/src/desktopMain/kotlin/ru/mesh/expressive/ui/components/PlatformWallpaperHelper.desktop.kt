@@ -89,15 +89,27 @@ private class DesktopPlatformWallpaperHelper : PlatformWallpaperHelper {
             }
 
             val dir = File(System.getProperty("user.home"), ".mesh_expressive/wallpapers").apply { mkdirs() }
-            dir.listFiles { _, name ->
-                name.startsWith("custom_wallpaper_") && name.endsWith(".png")
-            }?.forEach { it.delete() }
-
-            val outFile = File(dir, "custom_wallpaper_${System.currentTimeMillis()}.png")
-            ImageIO.write(outImg, "png", outFile)
-            outFile.absolutePath
+            saveDesktopWallpaper(dir) { outFile -> ImageIO.write(outImg, "png", outFile) }
         }.getOrNull()
     }
+}
+
+internal fun saveDesktopWallpaper(dir: File, write: (File) -> Boolean): String? {
+    val previous = dir.listFiles { _, name ->
+        name.startsWith("custom_wallpaper_") && name.endsWith(".png")
+    }
+    val outFile = File.createTempFile("custom_wallpaper_", ".png", dir)
+    try {
+        if (!write(outFile) || outFile.length() == 0L) {
+            outFile.delete()
+            return null
+        }
+    } catch (failure: Exception) {
+        outFile.delete()
+        throw failure
+    }
+    previous?.forEach { old -> runCatching { old.delete() } }
+    return outFile.absolutePath
 }
 
 @Composable

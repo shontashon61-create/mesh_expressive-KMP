@@ -10,7 +10,7 @@ import kotlin.system.exitProcess
 
 private class DesktopPlatformAppUpdater : PlatformAppUpdater {
     private val isWindows: Boolean =
-        System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        System.getProperty("os.name").orEmpty().lowercase().startsWith("windows")
 
     override val supportsInAppInstall: Boolean = isWindows
     override fun hasDownloadedUpdate(): Boolean = false

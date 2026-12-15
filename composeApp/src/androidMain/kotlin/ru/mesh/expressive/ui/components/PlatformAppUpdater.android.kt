@@ -29,17 +29,21 @@ private class AndroidPlatformAppUpdater(
 
     private var downloadedApk: File? = null
 
-    override val supportsInAppInstall: Boolean = true
+    // Fall back to the release page if this build has no installer permission.
+    override val supportsInAppInstall: Boolean = runCatching {
+        context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+            .requestedPermissions?.contains(android.Manifest.permission.REQUEST_INSTALL_PACKAGES) == true
+    }.getOrDefault(false)
 
     override fun hasDownloadedUpdate(): Boolean =
         downloadedApk?.exists() == true
 
     override fun canRequestInstall(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-            context.packageManager.canRequestPackageInstalls()
+        supportsInAppInstall && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            context.packageManager.canRequestPackageInstalls())
 
     override fun requestInstallPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (supportsInAppInstall && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}")
@@ -53,7 +57,7 @@ private class AndroidPlatformAppUpdater(
         tagName: String,
         onProgress: (Float) -> Unit
     ): UpdateActionResult {
-        if (downloadUrl.isNullOrBlank()) return UpdateActionResult.FallbackBrowser
+        if (!supportsInAppInstall || downloadUrl.isNullOrBlank()) return UpdateActionResult.FallbackBrowser
 
         val existing = downloadedApk
         if (existing != null && existing.exists()) {
@@ -155,7 +159,7 @@ private class AndroidPlatformAppUpdater(
             val currentDigests = extractPackageSignatureDigests(currentInfo)
             val archiveDigests = extractPackageSignatureDigests(archiveInfo)
             if (currentDigests.isEmpty() || archiveDigests.isEmpty()) {
-                true
+                false
             } else {
                 archiveDigests.any { it in currentDigests }
             }

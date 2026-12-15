@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -232,12 +233,12 @@ internal fun AiEndpointEditorDialog(
     var baseUrl by remember(existing?.id) { mutableStateOf(existing?.baseUrl.orEmpty()) }
     var apiKey by remember(existing?.id) { mutableStateOf(existing?.apiKey.orEmpty()) }
     var model by remember(existing?.id) { mutableStateOf(existing?.model.orEmpty()) }
-    var keyVisible by remember { mutableStateOf(false) }
-    var models by remember(existing?.id) { mutableStateOf<List<String>>(emptyList()) }
-    var loadingModels by remember { mutableStateOf(false) }
-    var modelsError by remember { mutableStateOf<String?>(null) }
+    var keyVisible by remember(existing?.id) { mutableStateOf(false) }
+    var models by remember(existing?.id, baseUrl, apiKey) { mutableStateOf<List<String>>(emptyList()) }
+    var loadingModels by remember(existing?.id, baseUrl, apiKey) { mutableStateOf(false) }
+    var modelsError by remember(existing?.id, baseUrl, apiKey) { mutableStateOf<String?>(null) }
     val repository = remember { AiRepository() }
-    val scope = rememberCoroutineScope()
+    val scope = key(existing?.id, baseUrl, apiKey) { rememberCoroutineScope() }
 
     val normalizedBase = normalizeAiBaseUrl(baseUrl)
     val baseUrlValid = isValidAiBaseUrl(baseUrl)
@@ -247,14 +248,9 @@ internal fun AiEndpointEditorDialog(
         if (loadingModels || !baseUrlValid) return
         loadingModels = true
         modelsError = null
+        val endpoint = AiEndpoint(name = name, baseUrl = baseUrl, apiKey = apiKey)
         scope.launch {
-            val result = repository.listModels(
-                AiEndpoint(
-                    name = name,
-                    baseUrl = baseUrl,
-                    apiKey = apiKey,
-                ),
-            )
+            val result = repository.listModels(endpoint)
             val loaded = result.getOrNull()
             if (loaded == null) {
                 modelsError = result.exceptionOrNull()?.message ?: "Не удалось получить модели"
@@ -364,7 +360,7 @@ internal fun AiEndpointEditorDialog(
                     )
                     OutlinedButton(
                         onClick = ::loadModels,
-                        enabled = normalizedBase.isNotBlank() && !loadingModels,
+                        enabled = baseUrlValid && !loadingModels,
                         shape = PillShape,
                     ) {
                         if (loadingModels) {

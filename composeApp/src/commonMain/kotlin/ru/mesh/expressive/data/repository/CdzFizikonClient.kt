@@ -91,7 +91,6 @@ class CdzFizikonClient private constructor(
     suspend fun sendAnswer(taskId: Long, answer: JsonObject) = withContext(Dispatchers.IO) {
         val meta = metas[taskId] ?: throw CdzSolveException("Задание Облака знаний не найдено.")
         val eval = evaluateAnswer(meta, answer)
-        scoredResults[taskId] = eval.success to eval.rawScore
 
         val statement = buildJsonObject {
             put("context", buildJsonObject {
@@ -123,6 +122,7 @@ class CdzFizikonClient private constructor(
             })
         }
         postResultTc(statement)
+        scoredResults[taskId] = eval.success to eval.rawScore
     }
 
     suspend fun completeAttempt(): JsonObject = withContext(Dispatchers.IO) {
@@ -180,7 +180,7 @@ class CdzFizikonClient private constructor(
                 )
             )
         }
-        val text = runCatching { resp.bodyAsText() }.getOrDefault("")
+        val text = resp.bodyAsText()
         if (resp.status.value !in 200..299) {
             throw CdzSolveException("Не удалось сохранить ответ Облака знаний (HTTP ${resp.status.value}).")
         }
@@ -316,8 +316,9 @@ class CdzFizikonClient private constructor(
                 }
             }
 
-            if (tasks.isEmpty()) {
-                throw CdzSolveException("Не удалось разобрать задания Облака знаний. Откройте в браузере.")
+            if (tasks.size != manifestItems.size || metas.size != tasks.size) {
+                client.close()
+                throw CdzSolveException("Не удалось загрузить все задания Облака знаний. Откройте в браузере.")
             }
 
             CdzFizikonClient(
@@ -353,7 +354,7 @@ class CdzFizikonClient private constructor(
             val launchPageUrl = if (startUrl.contains("/launcher/api/v1/launch") || startUrl.contains("/launcher/api/v2/launch")) {
                 startUrl
             } else {
-                val cmsUrl = extractCmsUrlFromLauncher(startUrl) ?: startUrl
+                val cmsUrl = CdzSolveClient.derivePageUrl(startUrl) ?: startUrl
                 val resp = client.get(cmsUrl) {
                     header("Auth-Token", token)
                     if (profileId.isNotBlank()) header("Profile-Id", profileId)
@@ -553,6 +554,7 @@ class CdzFizikonClient private constructor(
                             put("type", "option_type/default")
                         }
                     }
+                    if (validIds.isEmpty()) return null
                     val answerObj = buildJsonObject {
                         put("@answer_type", cdzType)
                         put("options", JsonArray(options))
@@ -590,24 +592,15 @@ class CdzFizikonClient private constructor(
                             }
                         }
                     }
+                    if (validStrings.isEmpty()) return null
                     val cdzType = if (subtype == "valueanswer") "answer/number" else "answer/string"
                     val answerObj = buildJsonObject { put("@answer_type", cdzType) }
                     val task = CdzTask(taskId, 0, order, cdzType, JsonArray(qList), answerObj, null)
                     val meta = ItemMeta(taskId, manifestItem.dir, subtype, manifestItem.points, validStrings = validStrings)
                     return task to meta
                 }
-                else -> {
-                    if (qList.isEmpty() && manifestItem.title.isNotBlank()) {
-                        qList += buildJsonObject {
-                            put("type", "content/text")
-                            put("text", manifestItem.title)
-                        }
-                    }
-                    val answerObj = buildJsonObject { put("@answer_type", "answer/string") }
-                    val task = CdzTask(taskId, 0, order, "answer/string", JsonArray(qList), answerObj, null)
-                    val meta = ItemMeta(taskId, manifestItem.dir, subtype, manifestItem.points)
-                    return task to meta
-                }
+                // Не подменяем неизвестное задание текстовым полем без допустимых ответов.
+                else -> return null
             }
         }
 
@@ -635,25 +628,6 @@ class CdzFizikonClient private constructor(
                 .replace(Regex(" ?\n ?"), "\n")
                 .replace(Regex("\n{3,}"), "\n\n")
                 .trim()
-        }
-
-        private fun extractCmsUrlFromLauncher(startUrl: String): String? {
-            val query = startUrl.substringAfter('?', "")
-            if (query.isBlank()) return null
-            val params = LinkedHashMap<String, String>()
-            query.split('&').forEach { pair ->
-                if (pair.isBlank()) return@forEach
-                val k = runCatching { urlDecodeUtf8(pair.substringBefore('=')) }.getOrNull()
-                val v = runCatching { urlDecodeUtf8(pair.substringAfter('=', "")) }.getOrNull()
-                if (!k.isNullOrBlank() && v != null) params[k] = v
-            }
-            val activity = params.remove("activity_url")?.takeIf {
-                it.startsWith("http://") || it.startsWith("https://")
-            } ?: return null
-            val rest = params.entries.joinToString("&") { (k, v) ->
-                "${urlEncodeUtf8(k)}=${urlEncodeUtf8(v)}"
-            }
-            return activity + if (rest.isBlank()) "" else "?$rest"
         }
 
         private fun sanitizeActivityId(url: String): String {

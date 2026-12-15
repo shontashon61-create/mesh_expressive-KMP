@@ -42,6 +42,7 @@ import coil3.request.crossfade
 import ru.mesh.expressive.data.model.AcademicClassRankItem
 import ru.mesh.expressive.data.model.LessonScheduleItem
 import ru.mesh.expressive.data.model.MarkDateFormatter
+import ru.mesh.expressive.data.model.WorkbookTimeUtils
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
 
@@ -111,19 +112,17 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
     val isUploadingWorkPhoto by viewModel.isUploadingWorkPhoto.collectAsState()
     val uploadedWorkPhotosMap by viewModel.uploadedWorkPhotos.collectAsState()
     val workPhotoUploadError by viewModel.workPhotoUploadError.collectAsState()
-    val launchPhotoPicker = rememberPlatformImagePicker { uriStr ->
-        val lessonId = selectedLesson?.id?.replace("ev_", "")?.substringBefore("_")?.toLongOrNull()
-        if (uriStr != null && lessonId != null) {
-            viewModel.uploadLessonWorkPhoto(lessonId, uriStr)
+    var pendingPhotoLessonId by remember(selectedLesson?.id) { mutableStateOf<Long?>(null) }
+    fun acceptPhoto(path: String?) {
+        val targetId = pendingPhotoLessonId ?: return
+        pendingPhotoLessonId = null
+        val current = viewModel.selectedLessonForDetails.value ?: return
+        if (!path.isNullOrBlank() && WorkbookTimeUtils.parseScheduleLessonId(current.id) == targetId) {
+            viewModel.uploadLessonWorkPhoto(targetId, path)
         }
     }
-
-    val launchCamera = rememberPlatformCameraLauncher { uriStr ->
-        val lessonId = selectedLesson?.id?.replace("ev_", "")?.substringBefore("_")?.toLongOrNull()
-        if (uriStr != null && lessonId != null) {
-            viewModel.uploadLessonWorkPhoto(lessonId, uriStr)
-        }
-    }
+    val launchPhotoPicker = rememberPlatformImagePicker { acceptPhoto(it) }
+    val launchCamera = rememberPlatformCameraLauncher { acceptPhoto(it) }
 
     val provideBrokenCameraJpeg = rememberBrokenCameraJpegProvider()
 
@@ -208,14 +207,14 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                             val hasMarkOrPoint = lesson.marks.isNotEmpty() || lesson.mark != null || lesson.isPoint || !lesson.rawMark.isNullOrBlank()
                             if (hasMarkOrPoint) {
                                 val isDark = ru.mesh.expressive.ui.theme.LocalIsDarkTheme.current
-                                if (lesson.marks.size > 1) {
+                                if (lesson.marks.isNotEmpty()) {
                                     val badgeSize = if (lesson.marks.size > 2) 44.dp else 52.dp
                                     Row(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         lesson.marks.forEach { markItem ->
-                                            val isPoint = markItem.isPoint || markItem.rawValue.endsWith(".") || markItem.rawValue == "."
+                                            val isPoint = markItem.isPointLike
                                             val baseMarkText = formatMarkBadgeText(
                                                 rawValue = markItem.rawValue,
                                                 numericValue = markItem.value,
@@ -263,7 +262,7 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                                         }
                                     }
                                 } else {
-                                    val isPoint = lesson.isPoint || lesson.rawMark?.endsWith(".") == true || lesson.rawMark == "."
+                                    val isPoint = lesson.isPoint || !lesson.pointDate.isNullOrBlank() || lesson.rawMark?.endsWith(".") == true
                                     val baseMarkText = formatMarkBadgeText(
                                         rawValue = lesson.rawMark,
                                         numericValue = lesson.mark,
@@ -576,7 +575,7 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                             .then(
                                 if (!lesson.homework.isNullOrBlank()) {
                                     Modifier.clickable {
-                                        val lessonIdLong = lesson.id.replace("ev_", "").substringBefore("_").toLongOrNull()
+                                        val lessonIdLong = WorkbookTimeUtils.parseScheduleLessonId(lesson.id)
                                         viewModel.openHomeworkDetails(
                                             ru.mesh.expressive.data.model.HomeworkItem(
                                                 id = lesson.id,
@@ -738,7 +737,7 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
 
                         val sourceItems = lesson.mergedLessons?.takeIf { it.isNotEmpty() } ?: listOf(lesson)
                         val uploadedForLesson = sourceItems.flatMap { part ->
-                            val idLong = part.id.replace("ev_", "").substringBefore("_").toLongOrNull()
+                            val idLong = WorkbookTimeUtils.parseScheduleLessonId(part.id)
                             if (idLong != null) uploadedWorkPhotosMap[idLong].orEmpty() else emptyList()
                         }.distinct()
                         if (uploadedForLesson.isNotEmpty()) {
@@ -781,9 +780,10 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                         ) {
                             FilledTonalButton(
                                 onClick = {
+                                    pendingPhotoLessonId = WorkbookTimeUtils.parseScheduleLessonId(lesson.id)
                                     launchPhotoPicker()
                                 },
-                                enabled = !isUploadingWorkPhoto,
+                                enabled = !isUploadingWorkPhoto && WorkbookTimeUtils.parseScheduleLessonId(lesson.id) != null,
                                 shape = PillShape,
                                 modifier = Modifier
                                     .weight(1f)
@@ -798,12 +798,13 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                                 Text(if (isUploadingWorkPhoto) "Загрузка..." else "Прикрепить фото")
                             }
 
-                            ExpressiveIconButton(
+                            if (!ru.mesh.expressive.ui.platform.isDesktopPlatform()) ExpressiveIconButton(
                                 tooltipText = "Сделать фото",
                                 onClick = {
+                                    pendingPhotoLessonId = WorkbookTimeUtils.parseScheduleLessonId(lesson.id)
                                     launchCamera()
                                 },
-                                enabled = !isUploadingWorkPhoto,
+                                enabled = !isUploadingWorkPhoto && WorkbookTimeUtils.parseScheduleLessonId(lesson.id) != null,
                                 shape = RoundedCornerShape(16.dp),
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -819,13 +820,13 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                             ExpressiveIconButton(
                                 tooltipText = "Ломанный файл",
                                 onClick = {
-                                    val lessonId = lesson.id.replace("ev_", "").substringBefore("_").toLongOrNull()
+                                    val lessonId = WorkbookTimeUtils.parseScheduleLessonId(lesson.id)
                                     val brokenUri = provideBrokenCameraJpeg()
                                     if (lessonId != null && brokenUri != null) {
                                         viewModel.uploadLessonWorkPhoto(lessonId, brokenUri)
                                     }
                                 },
-                                enabled = !isUploadingWorkPhoto,
+                                enabled = !isUploadingWorkPhoto && WorkbookTimeUtils.parseScheduleLessonId(lesson.id) != null,
                                 shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.size(48.dp),
                                 border = BorderStroke(
@@ -899,10 +900,10 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                 // If Mark exists or is point, card(s) to view Mark details and class statistics
                 val hasMarkCard = lesson.marks.isNotEmpty() || lesson.mark != null || lesson.isPoint || !lesson.rawMark.isNullOrBlank()
                 if (hasMarkCard) {
-                    if (lesson.marks.size > 1) {
+                    if (lesson.marks.isNotEmpty()) {
                         lesson.marks.forEach { markItem ->
                             Spacer(modifier = Modifier.height(12.dp))
-                            val isPt = markItem.isPoint || markItem.rawValue.endsWith(".") || markItem.rawValue == "."
+                            val isPt = markItem.isPointLike
                             val baseDisplayMark = when {
                                 markItem.rawValue.isNotBlank() -> markItem.rawValue
                                 isPt -> if (markItem.value > 0) "${markItem.value}." else "•"
@@ -984,7 +985,7 @@ fun LessonDetailBottomSheet(viewModel: MeshMainViewModel) {
                         }
                     } else {
                         Spacer(modifier = Modifier.height(12.dp))
-                        val isPt = lesson.isPoint || lesson.rawMark?.endsWith(".") == true || lesson.rawMark == "."
+                        val isPt = lesson.isPoint || !lesson.pointDate.isNullOrBlank() || lesson.rawMark?.endsWith(".") == true
                         val baseDisplayMark = when {
                             !lesson.rawMark.isNullOrBlank() -> lesson.rawMark!!
                             isPt -> if (lesson.mark != null) "${lesson.mark}." else "•"
@@ -1083,7 +1084,9 @@ fun MarkDetailBottomSheet(viewModel: MeshMainViewModel) {
     if (selectedMarkLesson != null) {
         val lesson = selectedMarkLesson!!
         val isDark = ru.mesh.expressive.ui.theme.LocalIsDarkTheme.current
-        val isPoint = lesson.isPoint || (detailedMark?.isPoint == true) || lesson.rawMark?.endsWith(".") == true || (detailedMark?.value?.endsWith(".") == true) || lesson.rawMark == "."
+        val rawVal = detailedMark?.value?.takeIf { it.isNotBlank() } ?: lesson.rawMark
+        val isPoint = detailedMark?.isPoint ?: (lesson.isPoint || !lesson.pointDate.isNullOrBlank() ||
+            !detailedMark?.pointDate.isNullOrBlank() || rawVal?.endsWith(".") == true)
         val isPointCorrected = detailedMark?.isPointCorrected == true || lesson.isPointCorrected || (detailedMark?.history.orEmpty().any { it.before?.isPoint == true || it.before?.value == "." })
         val markHistory = detailedMark?.history.orEmpty()
         val pointDateRaw = detailedMark?.pointDate ?: lesson.pointDate
@@ -1091,18 +1094,17 @@ fun MarkDetailBottomSheet(viewModel: MeshMainViewModel) {
         val isExpired = lesson.isPointExpired || (detailedMark?.isPointExpired == true)
         val weightVal = detailedMark?.weight ?: lesson.markWeight
 
-        val rawVal = detailedMark?.value ?: lesson.rawMark
+        val currentNumeric = rawVal?.trim()?.removeSuffix(".")?.removeSuffix("*")?.toIntOrNull()
+            ?.takeIf { it > 0 }
+        val myMarkNumeric = currentNumeric
+            ?: lesson.mark?.takeIf { it > 0 && rawVal.isNullOrBlank() }
+            ?: lesson.marks.singleOrNull()?.effectiveValue?.takeIf { it > 0 && isPoint && isExpired }
         val displayVal = when {
-            isPoint && isExpired -> if ((lesson.mark ?: 0) > 0) "${lesson.mark}" else "2"
+            isPoint && isExpired -> myMarkNumeric?.toString() ?: "•"
             !rawVal.isNullOrBlank() -> rawVal
             isPoint -> if (lesson.mark != null) "${lesson.mark}." else "•"
             lesson.mark != null -> "${lesson.mark}"
             else -> "—"
-        }
-
-        val myMarkNumeric = when {
-            isPoint && isExpired -> if ((lesson.mark ?: 0) > 0) lesson.mark else 2
-            else -> lesson.mark ?: displayVal.removeSuffix(".").toIntOrNull()
         }
 
         val badgeVal = formatMarkBadgeText(
@@ -1971,7 +1973,7 @@ fun MarkDetailBottomSheet(viewModel: MeshMainViewModel) {
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
                     ) {
                         Text(
-                            text = "Оценки других учеников класса за эту работу ещё не выставлены",
+                            text = "Нет данных об оценках класса за эту работу",
                             modifier = Modifier.padding(16.dp),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

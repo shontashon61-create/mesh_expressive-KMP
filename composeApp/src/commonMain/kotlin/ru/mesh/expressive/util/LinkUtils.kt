@@ -27,9 +27,8 @@ object LinkUtils {
             val trimmed = trimTrailingPunctuation(match.value)
             if (trimmed.isBlank()) continue
             // Require at least one dot in host and avoid bare "http://" without host
-            val withoutScheme = trimmed
-                .removePrefix("https://")
-                .removePrefix("http://")
+            val withoutScheme = (if (trimmed.startsWith("www.", ignoreCase = true)) trimmed
+                else trimmed.substringAfter("://"))
                 .substringBefore('/')
                 .substringBefore('?')
                 .substringBefore('#')

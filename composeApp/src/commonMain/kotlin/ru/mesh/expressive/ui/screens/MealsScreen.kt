@@ -24,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -35,13 +36,20 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.datetime.Clock
+import ru.mesh.expressive.data.model.MealMenuItem
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import ru.mesh.expressive.ui.platform.formatDecimal
 import ru.mesh.expressive.ui.platform.showPlatformToast
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
+
+internal fun List<MealMenuItem>.menuForDay(date: String): List<MealMenuItem> =
+    filter { it.date.isBlank() || it.date == date }
+
+private fun mealDate(): String = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date.toString()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -50,14 +58,17 @@ fun MealsScreen(viewModel: MeshMainViewModel) {
     val uriHandler = LocalUriHandler.current
     val clipboardManager = LocalClipboardManager.current
     var showTodayMenuSheet by remember { mutableStateOf(false) }
-    val todayStr = remember {
-        Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date.toString()
+    val todayStr by produceState(initialValue = mealDate()) {
+        while (true) {
+            delay(60_000L)
+            value = mealDate()
+        }
     }
     val menuList = meals.menuItems.orEmpty()
     val todayMenu = remember(menuList, todayStr) {
-        menuList.filter { it.date.isBlank() || it.date == todayStr }.ifEmpty { menuList }
+        menuList.menuForDay(todayStr)
     }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(todayStr) {
         viewModel.refreshMealsMenu()
     }
     val copyCardId = {
@@ -141,7 +152,7 @@ fun MealsScreen(viewModel: MeshMainViewModel) {
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Лимит: ${if (meals.dailyLimitRub != null && meals.dailyLimitRub!! > 0) "${meals.dailyLimitRub!!.toInt()} ₽/день" else "Не установлен"}",
+                            text = "Лимит: ${if (meals.dailyLimitRub != null && meals.dailyLimitRub!! > 0) "${formatDecimal(meals.dailyLimitRub!!, 2)} ₽/день" else "Не установлен"}",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = Color(0xFF0277BD)
@@ -279,7 +290,7 @@ fun MealsScreen(viewModel: MeshMainViewModel) {
                             ) {
                                 Text(
                                     text = if (preorder.priceRub > 0.0) {
-                                        "$statusLabel • ${preorder.priceRub.toInt()} ₽"
+                                        "$statusLabel • ${formatDecimal(preorder.priceRub, 2)} ₽"
                                     } else {
                                         statusLabel
                                     },
@@ -453,8 +464,8 @@ fun MealsScreen(viewModel: MeshMainViewModel) {
                         icon = Icons.Rounded.Restaurant
                     )
                 } else {
-                    var menuFilter by remember { mutableStateOf("ALL") }
-                    var menuQuery by remember { mutableStateOf("") }
+                    var menuFilter by remember(todayMenu) { mutableStateOf("ALL") }
+                    var menuQuery by remember(todayMenu) { mutableStateOf("") }
                     val hasBuffet = remember(todayMenu) {
                         todayMenu.any { it.category.equals("Буфет", ignoreCase = true) }
                     }
@@ -525,7 +536,7 @@ fun MealsScreen(viewModel: MeshMainViewModel) {
                     } else {
                         filteredMenu.forEach { menu ->
                             val isLargeList = menu.dishes.size > 8 && q.isBlank()
-                            var expanded by remember(menu.category, menu.title, q) {
+                            var expanded by remember(menu.category, menu.title, isLargeList, q) {
                                 mutableStateOf(!isLargeList)
                             }
                             Surface(
@@ -565,7 +576,7 @@ fun MealsScreen(viewModel: MeshMainViewModel) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             menu.priceRub?.let { price ->
                                                 Text(
-                                                    text = "${formatDecimal(price, 0)} ₽",
+                                                    text = "${formatDecimal(price, 2)} ₽",
                                                     style = MaterialTheme.typography.titleSmall,
                                                     fontWeight = FontWeight.Bold,
                                                     color = MaterialTheme.colorScheme.primary

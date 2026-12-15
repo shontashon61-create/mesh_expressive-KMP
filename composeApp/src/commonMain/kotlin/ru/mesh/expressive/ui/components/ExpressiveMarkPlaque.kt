@@ -68,7 +68,7 @@ fun formatMarkBadgeText(
     effectiveValue: Int = 0
 ): String {
     if (isPoint && isExpired) {
-        return if (effectiveValue > 0) "$effectiveValue" else "2"
+        return if (effectiveValue > 0) "$effectiveValue" else "•"
     }
     if (isPoint) {
         return if (numericValue != null && numericValue > 0) "$numericValue" else "•"

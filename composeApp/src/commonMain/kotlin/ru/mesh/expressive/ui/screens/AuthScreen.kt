@@ -318,12 +318,12 @@ fun AuthScreen(
                     HowItWorksInfoItem(
                         number = "1",
                         title = "Официальный OAuth 2.0 PKCE",
-                        description = "Вход происходит через системный браузер (Chrome Custom Tabs). Ваши пароли вводятся только на защищенной странице mos.ru."
+                        description = "Вход проходит на странице выбранного сервиса. В зависимости от региона это может быть mos.ru или Госуслуги."
                     )
                     HowItWorksInfoItem(
                         number = "2",
                         title = "Поддержка автозаполнения и биометрии",
-                        description = "В браузере работают все ваши сохраненные пароли Google Chrome, ключи доступа (Passkeys) и двухфакторная аутентификация."
+                        description = "Способы подтверждения входа зависят от устройства, браузера и выбранного сервиса."
                     )
                     HowItWorksInfoItem(
                         number = "3",
@@ -379,6 +379,7 @@ private fun OAuthWaitingView(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -407,7 +408,7 @@ private fun OAuthWaitingView(
                     )
 
                     Text(
-                        text = "В открывшемся окне браузера выполните вход на mos.ru. После завершения вы автоматически вернетесь в приложение.",
+                        text = "Завершите вход в открывшемся окне браузера. После подтверждения вы вернётесь в приложение.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -538,6 +539,7 @@ private fun WelcomeLandingView(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
@@ -656,7 +658,7 @@ private fun WelcomeLandingView(
             )
         }
 
-        // Bottom: primary action buttons without scroll
+        // Primary actions remain reachable in landscape and at large font sizes.
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1112,6 +1114,7 @@ private fun InAppAuthWebView(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
                         .padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center

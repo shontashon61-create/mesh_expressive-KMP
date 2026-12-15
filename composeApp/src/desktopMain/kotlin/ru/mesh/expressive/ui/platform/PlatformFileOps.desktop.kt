@@ -1,18 +1,14 @@
 package ru.mesh.expressive.ui.platform
 
-import io.ktor.client.request.get
-import io.ktor.client.request.header
-import io.ktor.client.statement.readRawBytes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ru.mesh.expressive.data.local.SessionManager
-import ru.mesh.expressive.data.remote.createConfiguredHttpClient
 import java.awt.Desktop
 import java.io.File
 import java.nio.file.Files
-
-private fun sanitizeFileName(name: String): String =
-    name.replace(Regex("[^a-zA-Zа-яА-Я0-9._\\- ]"), "_").trim().ifBlank { "file" }
+import java.nio.file.StandardCopyOption
+import java.net.URI
 
 private fun downloadsDir(): File {
     val dir = File(System.getProperty("user.home"), "Downloads/MeshExpressive")
@@ -27,32 +23,32 @@ actual suspend fun platformDownloadFile(
     openAfterDownload: Boolean
 ): PlatformDownloadResult = withContext(Dispatchers.IO) {
     try {
-        val client = createConfiguredHttpClient()
-        val response = client.get(url) {
-            val token = sessionManager?.authToken
-            if (!token.isNullOrBlank()) {
-                val clean = if (token.startsWith("Bearer ")) token else "Bearer $token"
-                header("Authorization", clean)
-                header("Auth-Token", clean.removePrefix("Bearer ").trim())
-            }
+        val bytes = fetchAttachment(url, sessionManager)
+        val safeName = safeAttachmentName(suggestedFileName)
+        val dir = downloadsDir()
+        val outFile = File(dir, safeName)
+        val staged = File.createTempFile(".mesh-", ".part", dir)
+        try {
+            staged.writeBytes(bytes)
+            Files.move(staged.toPath(), outFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            staged.delete()
         }
-        val bytes = response.readRawBytes()
-        val safeName = sanitizeFileName(suggestedFileName)
-        val outFile = File(downloadsDir(), safeName)
-        outFile.writeBytes(bytes)
         if (openAfterDownload) {
             platformOpenAttachment(url, safeName)
         }
         PlatformDownloadResult.Success(safeName, outFile.absolutePath)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (e: Exception) {
         PlatformDownloadResult.Error(e.message ?: "Ошибка загрузки файла")
     }
 }
 
 actual fun platformOpenAttachment(url: String, fileName: String) {
-    val safeName = sanitizeFileName(fileName)
+    val safeName = safeAttachmentName(fileName)
     val localFile = File(downloadsDir(), safeName)
-    if (localFile.exists()) {
+    if (localFile.isFile) {
         try {
             if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
                 Desktop.getDesktop().open(localFile)
@@ -76,14 +72,15 @@ actual fun platformOpenAttachment(url: String, fileName: String) {
 }
 
 actual fun platformGetDownloadedFileNames(): Set<String> {
-    return downloadsDir().listFiles()?.map { it.name }?.toSet() ?: emptySet()
+    return downloadsDir().listFiles()?.filter { it.isFile && !it.name.startsWith(".mesh-") }
+        ?.map { it.name }?.toSet() ?: emptySet()
 }
 
 actual suspend fun platformReadBytesFromUriOrPath(uriOrPath: String): Pair<String, Pair<String, ByteArray>>? =
     withContext(Dispatchers.IO) {
         try {
-            val file = File(uriOrPath)
-            if (!file.exists()) return@withContext null
+            val file = if (uriOrPath.startsWith("file:", ignoreCase = true)) File(URI(uriOrPath)) else File(uriOrPath)
+            if (!file.isFile) return@withContext null
             val mime = Files.probeContentType(file.toPath()) ?: "image/jpeg"
             val bytes = file.readBytes()
             file.name to (mime to bytes)

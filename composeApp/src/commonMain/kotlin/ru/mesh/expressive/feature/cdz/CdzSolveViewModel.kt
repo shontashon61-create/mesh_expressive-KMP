@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.datetime.Clock
 import kotlinx.datetime.DateTimeUnit
@@ -36,8 +37,6 @@ import ru.mesh.expressive.ui.platform.platformDownloadFile
 import kotlin.random.Random
 
 enum class CdzPhase { Loading, Choice, Game }
-
-data class CdzSolveResult(val score: Int, val max: Int)
 
 /** Завершённая попытка для списка истории. */
 data class CdzHistoryEntry(
@@ -98,12 +97,14 @@ class CdzSolveViewModel(
     /** Настройки ИИ читаются экраном ЦДЗ для кнопки молнии. */
     val aiEndpoints = AiEndpointStore(sessionManager)
 
+    private val ownerPersonId = sessionManager.personId
     private var client: CdzSolveClient? = null
     private var fizikonClient: CdzFizikonClient? = null
     private var challenge = ""
     private var attemptStartedAt = ""
     private val maxPrefillAttempts = 10
 
+    val supportsAttemptHistory: Boolean get() = client != null
     val total: Int get() = tasks.size
     val challengeCode: String get() = challenge
     val pageUrl: String get() = client?.pageUrl.orEmpty()
@@ -140,6 +141,8 @@ class CdzSolveViewModel(
     fun isDone(taskId: Long): Boolean = isSaved(taskId) && isAnswered(taskId)
 
     fun openChallenge() {
+        if (busy) return
+        cancelAutoFinish()
         phase = CdzPhase.Loading
         error = null
         viewModelScope.launch {
@@ -204,6 +207,7 @@ class CdzSolveViewModel(
                     )
                 ) {
                     is PlatformDownloadResult.Success -> "Видео сохранено: ${dlResult.fileName}"
+                    PlatformDownloadResult.OpenedExternally -> "Ссылка на видео открыта. Сохраните его в открывшемся приложении."
                     is PlatformDownloadResult.Error -> "Не удалось скачать видео: ${dlResult.message}"
                 }
             } catch (cancelled: CancellationException) {
@@ -295,13 +299,20 @@ class CdzSolveViewModel(
         val fiz = fizikonClient
         if (api == null && fiz == null) return
         val answer = answerOf(task.id)
+        val requestedAttempt = attemptId
         viewModelScope.launch {
             busy = true
             try {
                 if (fiz != null) {
                     fiz.sendAnswer(task.id, answer)
                 } else {
-                    api!!.sendAnswer(task.id, attemptId, answer)
+                    api!!.sendAnswer(task.id, requestedAttempt, answer)
+                }
+                if (!isCdzSaveCurrent(requestedAttempt, attemptId, answer, draft[task.id])) {
+                    if (requestedAttempt == attemptId) {
+                        message = "Ответ изменён после отправки. Новая версия не сохранена."
+                    }
+                    return@launch
                 }
                 saved = saved + task.id
                 persistDraft()
@@ -486,9 +497,9 @@ class CdzSolveViewModel(
     }
 
     fun showHistory() {
+        val api = client ?: return
         historyVisible = true
         if (historyLoading) return
-        val api = client ?: return
         historyLoading = true
         historyError = null
         historyAttempts = historyEntriesFor(readLocalAttempts())
@@ -525,7 +536,7 @@ class CdzSolveViewModel(
     }
 
     fun finishAttempt() {
-        if (busy) return
+        if (busy || phase != CdzPhase.Game || result != null) return
         val api = client
         val fiz = fizikonClient
         if (api == null && fiz == null) return
@@ -534,13 +545,15 @@ class CdzSolveViewModel(
             try {
                 if (fiz != null) {
                     val summary = fiz.completeAttempt()
+                    cancelAutoFinish()
                     result = CdzSolveResult(
-                        score = summary.optInt("raw", -1),
-                        max = summary.optInt("max", -1),
+                        score = summary.optDouble("raw", -1.0),
+                        max = summary.optDouble("max", -1.0),
                     )
                     return@launch
                 }
                 api!!.completeAttempt(challenge)
+                cancelAutoFinish()
                 storeLocalAttempt(
                     buildJsonObject {
                         put("attempt_id", attemptId)
@@ -562,9 +575,7 @@ class CdzSolveViewModel(
                 }
                 val info = raw.optJSONObject("attempt_info")
                 if (info != null) storeLocalAttempt(info)
-                val score = info?.optInt("got_score", -1) ?: -1
-                val max = info?.optInt("max_score", -1) ?: -1
-                result = CdzSolveResult(score = score, max = max)
+                result = cdzAttemptScore(info)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -671,7 +682,10 @@ class CdzSolveViewModel(
         }
     }
 
-    private fun scopeKey(): String = sessionManager.personId.toString()
+    private fun scopeKey(): String = ownerPersonId.toString()
+
+    private fun canWriteLocalData(): Boolean =
+        viewModelScope.isActive && ownerPersonId == sessionManager.personId
 
     private fun historyKey(): String = "cdz_history_${scopeKey()}_$challenge"
 
@@ -686,6 +700,7 @@ class CdzSolveViewModel(
     }
 
     private fun writeLocalAttempts(attempts: List<JsonObject>) {
+        if (!canWriteLocalData()) return
         val array = buildJsonArray { attempts.forEach { add(it) } }
         sessionManager.putCdzRaw(historyKey(), meshJson.encodeToString(array))
     }
@@ -743,26 +758,13 @@ class CdzSolveViewModel(
             .mapNotNull { it.toLongOrNull() }
             .toSet()
 
-        val answers = LinkedHashMap<Long, JsonObject>()
-        val savedIds = linkedSetOf<Long>()
-        tasks.forEach { task ->
-            val localAnswer = local.optJSONObject(task.id.toString())
-            when {
-                localAnswer != null -> {
-                    answers[task.id] = localAnswer
-                    if (task.id in localSaved) savedIds += task.id
-                }
-                task.serverAnswer != null -> {
-                    answers[task.id] = task.serverAnswer
-                    savedIds += task.id
-                }
-            }
-        }
-        draft = answers
-        saved = savedIds
+        val restored = restoreCdzDraft(tasks, local, localSaved)
+        draft = restored.answers
+        saved = restored.saved
     }
 
     private fun persistDraft() {
+        if (!canWriteLocalData()) return
         val json = buildJsonObject {
             draft.forEach { (taskId, answer) -> put(taskId.toString(), answer) }
         }

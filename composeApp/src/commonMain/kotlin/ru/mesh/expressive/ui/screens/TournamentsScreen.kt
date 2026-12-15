@@ -111,7 +111,7 @@ fun TournamentsScreen(viewModel: MeshMainViewModel) {
     val errorMessage by viewModel.tournamentsError.collectAsState()
     val gamification by viewModel.gamificationProfile.collectAsState()
 
-    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var statusMessage by remember(selectedTournament?.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         if (tournaments.isEmpty() && !isLoading) {
@@ -125,6 +125,7 @@ fun TournamentsScreen(viewModel: MeshMainViewModel) {
 
     AnimatedContent(
         targetState = selectedTournament,
+        contentKey = { it?.id },
         transitionSpec = {
             fadeIn(spring(dampingRatio = 0.8f, stiffness = 400f)) togetherWith
                 fadeOut(spring(dampingRatio = 0.8f, stiffness = 400f))
@@ -673,7 +674,9 @@ private fun TournamentDetailContent(
                             ExpressiveEmptyState(
                                 icon = Icons.Rounded.Assignment,
                                 title = "Задания пока недоступны",
-                                subtitle = if (!tournament.hasSignedUp) {
+                                subtitle = if (tournament.isCompleted) {
+                                    "Турнир завершён"
+                                } else if (!tournament.hasSignedUp) {
                                     "Нажмите «Принять участие», чтобы открыть задания турнира"
                                 } else {
                                     "Задания появятся после начала турнира"
@@ -728,7 +731,9 @@ private fun TournamentDetailContent(
                             ExpressiveEmptyState(
                                 icon = Icons.Rounded.EmojiEvents,
                                 title = "Рейтинг пока пуст",
-                                subtitle = if (!tournament.hasSignedUp) {
+                                subtitle = if (tournament.isCompleted) {
+                                    "Для завершённого турнира нет данных рейтинга"
+                                } else if (!tournament.hasSignedUp) {
                                     "Примите участие, чтобы увидеть таблицу лидеров"
                                 } else {
                                     "Результаты появятся после старта турнира"

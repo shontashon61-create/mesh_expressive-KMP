@@ -35,7 +35,7 @@ actual fun platformCreateBrokenCameraJpegUri(bytes: ByteArray): String? {
     val ctx = platformAppContext ?: return null
     return try {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val file = File(ctx.cacheDir, "IMG_${timestamp}.jpg")
+        val file = File(File(ctx.cacheDir, "camera").apply { mkdirs() }, "IMG_${timestamp}.jpg")
         file.writeBytes(bytes)
         FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file).toString()
     } catch (_: Exception) {

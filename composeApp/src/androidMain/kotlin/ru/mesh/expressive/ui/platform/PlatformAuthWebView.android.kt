@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import ru.mesh.expressive.isMeshCallback
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -77,7 +78,7 @@ actual fun PlatformAuthWebView(
                             request: WebResourceRequest?
                         ): Boolean {
                             val reqUri = request?.url ?: return false
-                            if (reqUri.scheme == "dnevnik-mes" || reqUri.scheme == "diary-po" || reqUri.scheme == "gosuslugi-school") {
+                            if (reqUri.isMeshCallback()) {
                                 onDeepLinkCaptured(reqUri.toString())
                                 return true
                             }
@@ -144,9 +145,7 @@ actual fun PlatformAuthWebView(
 
                     webViewRef = this
                     lastLoadedUrl = url
-                    if (!webViewStateBundle.isEmpty) {
-                        restoreState(webViewStateBundle)
-                    } else {
+                    if (webViewStateBundle.isEmpty || restoreState(webViewStateBundle) == null) {
                         loadUrl(url)
                     }
                 }

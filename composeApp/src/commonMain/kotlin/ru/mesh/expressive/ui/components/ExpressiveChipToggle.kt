@@ -14,6 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,7 +46,7 @@ fun <T> ExpressiveChipSegmentedToggle(
     val selectedIndex = items.indexOf(selectedItem).coerceIn(0, (items.size - 1).coerceAtLeast(0))
 
     // Map of item index to Pair(leftPx, widthPx)
-    val itemBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
+    val itemBounds = remember(items.size) { mutableStateMapOf<Int, Pair<Float, Float>>() }
 
     val currentBounds = itemBounds[selectedIndex]
     val targetLeft = currentBounds?.first ?: 0f
@@ -60,7 +61,7 @@ fun <T> ExpressiveChipSegmentedToggle(
     var dragLeftPx by remember { mutableFloatStateOf(0f) }
     var hoveredIndex by remember { mutableIntStateOf(selectedIndex) }
 
-    LaunchedEffect(targetLeft, targetWidth) {
+    LaunchedEffect(targetLeft, targetWidth, isDragging) {
         if (targetWidth > 0f) {
             if (!isInitialized) {
                 animLeft.snapTo(targetLeft)
@@ -105,29 +106,15 @@ fun <T> ExpressiveChipSegmentedToggle(
                             }
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onItemSelected(items[finalIndex])
-                        } else {
-                            coroutineScope.launch {
-                                animLeft.animateTo(
-                                    targetValue = targetLeft,
-                                    animationSpec = spring(dampingRatio = 0.78f, stiffness = 450f)
-                                )
-                            }
                         }
                     },
-                    onDragCancel = {
-                        isDragging = false
-                        coroutineScope.launch {
-                            animLeft.animateTo(
-                                targetValue = targetLeft,
-                                animationSpec = spring(dampingRatio = 0.78f, stiffness = 450f)
-                            )
-                        }
-                    },
+                    onDragCancel = { isDragging = false },
                     onHorizontalDrag = { change, dragAmount ->
                         change.consume()
-                        val minLeft = itemBounds[0]?.first ?: 0f
-                        val maxLeft = itemBounds[items.size - 1]?.first ?: 0f
-                        dragLeftPx = (dragLeftPx + dragAmount).coerceIn(minLeft, maxLeft)
+                        // positionInParent returns physical coordinates, also in RTL.
+                        val first = itemBounds[0]?.first ?: return@detectHorizontalDragGestures
+                        val last = itemBounds[items.lastIndex]?.first ?: return@detectHorizontalDragGestures
+                        dragLeftPx = (dragLeftPx + dragAmount).coerceIn(minOf(first, last), maxOf(first, last))
 
                         val curW = animWidth.value
                         val center = dragLeftPx + curW / 2f
@@ -163,7 +150,8 @@ fun <T> ExpressiveChipSegmentedToggle(
             if (animWidth.value > 0f) {
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(displayLeft.roundToInt(), 0) }
+                        .align(AbsoluteAlignment.TopLeft)
+                        .absoluteOffset { IntOffset(displayLeft.roundToInt(), 0) }
                         .width(density.run { animWidth.value.toDp() })
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(9.dp))

@@ -2,6 +2,9 @@ package ru.mesh.expressive.ui.platform
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import ru.mesh.expressive.util.requestIosOpenUrl
 import platform.Foundation.NSData
 import platform.Foundation.NSDate
 import platform.Foundation.NSHTTPCookie
@@ -20,10 +23,16 @@ actual suspend fun platformDownloadFile(
     sessionManager: SessionManager?,
     openAfterDownload: Boolean
 ): PlatformDownloadResult {
-    if (openAfterDownload && url.isNotBlank()) {
-        openExternalUrl(url)
+    // iOS delegates these links to the system. Never report success as a local download.
+    if (url.isBlank()) return PlatformDownloadResult.Error("Нет ссылки на файл")
+    val opened = suspendCancellableCoroutine<Boolean> { continuation ->
+        val queued = requestIosOpenUrl(url) { ok ->
+            if (continuation.isActive) continuation.resume(ok)
+        }
+        if (!queued) continuation.resume(false)
     }
-    return PlatformDownloadResult.Error("Загрузка файлов на iOS пока не поддерживается")
+    return if (opened) PlatformDownloadResult.OpenedExternally
+    else PlatformDownloadResult.Error("Не удалось открыть ссылку на файл")
 }
 
 actual fun platformOpenAttachment(url: String, fileName: String) {

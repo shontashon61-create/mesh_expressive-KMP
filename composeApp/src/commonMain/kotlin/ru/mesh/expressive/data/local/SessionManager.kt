@@ -944,6 +944,9 @@ class SessionManager(
     }
 
     fun logout() {
+        // Local homework content is account data, unlike the timer preference.
+        settings.keys.filter { it.startsWith("cdz_draft_") || it.startsWith("cdz_history_") }
+            .forEach { settings.remove(it) }
         listOf(
             "auth_token", "auth_cookies", "cookie_session_login", "profile_id", "person_id", "student_id", "class_uid",
             "class_unit_id", "college_role_id", "mos_access_token", "mos_refresh_token",
@@ -964,7 +967,7 @@ class SessionManager(
             "cached_gamification_profile", "cached_star_leaders", "cached_classmates",
             "cached_works", "cached_rewards", "cached_profile_rewards",
             "cached_meals_balance", "cached_rating_info", "cached_academic_ranks",
-            "cached_attendance", "cached_periods_schedules", "cached_core_periods",
+            "cached_attendance", "cached_periods_schedules", "cached_core_periods", "cached_soft_skills_periods",
             "cached_portfolio_achievements", "cached_portfolio_diagnostics",
             "cached_gov_exams", "cached_ege_oge_exams", "cached_college_student_card",
             "cached_college_student_card_qr", "cached_events_feed", "events_feed_seen_ids_ordered",

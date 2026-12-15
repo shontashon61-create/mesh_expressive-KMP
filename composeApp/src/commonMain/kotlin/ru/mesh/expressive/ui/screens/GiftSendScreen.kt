@@ -38,11 +38,18 @@ import ru.mesh.expressive.ui.components.M3CircularWavyLoader
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
 
-private enum class GiftFilterCategory(val label: String) {
+internal enum class GiftFilterCategory(val label: String) {
     ALL("Все"),
     BUDGET("До 50"),
-    MEDIUM("100-200"),
-    PREMIUM("250+")
+    MEDIUM("51–200"),
+    PREMIUM("201+");
+
+    fun includes(price: Int): Boolean = when (this) {
+        ALL -> true
+        BUDGET -> price <= 50
+        MEDIUM -> price in 51..200
+        PREMIUM -> price > 200
+    }
 }
 
 data class RecipientOption(
@@ -110,29 +117,24 @@ fun GiftSendScreen(
         }
     }
 
-    var customWish by remember { mutableStateOf("") }
-    var isAnonymous by remember { mutableStateOf(false) }
+    var customWish by remember(studentProfile.id) { mutableStateOf("") }
+    var isAnonymous by remember(studentProfile.id) { mutableStateOf(false) }
     var selectedCategory by remember { mutableStateOf(GiftFilterCategory.ALL) }
 
     var isSending by remember { mutableStateOf(false) }
     var resultDialogText by remember { mutableStateOf<String?>(null) }
     var isSuccessResult by remember { mutableStateOf(false) }
 
-    val selectedGift = if (selectedGiftId == null) rewards.firstOrNull() else rewards.find { it.id == selectedGiftId }
+    val selectedGift = rewards.find { it.id == selectedGiftId }
     val giftCost = selectedGift?.costStars ?: 0
 
     val filteredGifts = remember(rewards, selectedCategory) {
-        when (selectedCategory) {
-            GiftFilterCategory.ALL -> rewards
-            GiftFilterCategory.BUDGET -> rewards.filter { it.costStars <= 50 }
-            GiftFilterCategory.MEDIUM -> rewards.filter { it.costStars in 51..200 }
-            GiftFilterCategory.PREMIUM -> rewards.filter { it.costStars >= 250 }
-        }
+        rewards.filter { selectedCategory.includes(it.costStars) }
     }
 
     // Comprehensive list of all available classmates
     val allRecipients = remember(classmates, starLeaders, viewModel.isLoggedIn) {
-        val fromClass = classmates.filter { !it.isCurrentUser }.map {
+        val fromClass = classmates.filter { !it.isCurrentUser && it.gamificationId.isNotBlank() }.map {
             RecipientOption(
                 id = it.gamificationId,
                 name = "${it.firstName} ${it.lastName}".trim(),
@@ -162,7 +164,7 @@ fun GiftSendScreen(
 
     val schoolRecipients = remember(schoolClassStudents, selectedSchoolClassUid, schoolClasses) {
         val clsName = schoolClasses.firstOrNull { it.uid == selectedSchoolClassUid }?.displayName.orEmpty()
-        schoolClassStudents.filter { !it.isCurrentUser }.map {
+        schoolClassStudents.filter { !it.isCurrentUser && it.gamificationId.isNotBlank() }.map {
             RecipientOption(
                 id = it.gamificationId,
                 name = "${it.firstName} ${it.lastName}".trim(),

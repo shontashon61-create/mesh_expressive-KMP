@@ -43,15 +43,17 @@ fun ClassmatesScreen(viewModel: MeshMainViewModel) {
     val isRefreshing by viewModel.isRefreshing.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
-    var selectedClassmateForModal by remember { mutableStateOf<ClassmateItem?>(null) }
+    var selectedClassmateForModal by remember(profile.id, classmates) { mutableStateOf<ClassmateItem?>(null) }
 
     val filteredList = remember(classmates, searchQuery) {
-        if (searchQuery.isBlank()) {
+        val query = searchQuery.trim()
+        if (query.isBlank()) {
             classmates
         } else {
             classmates.filter {
-                "${it.firstName} ${it.lastName}".contains(searchQuery, ignoreCase = true) ||
-                it.gamificationId.contains(searchQuery, ignoreCase = true)
+                "${it.firstName} ${it.lastName}".contains(query, ignoreCase = true) ||
+                "${it.lastName} ${it.firstName}".contains(query, ignoreCase = true) ||
+                it.gamificationId.contains(query, ignoreCase = true)
             }
         }
     }

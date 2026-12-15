@@ -56,7 +56,7 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
     val rawRanks = remember(selectedRatingSubjectId, ratingPeriodMode, subjectAcademicRanks, semesterAcademicRanks, academicRanks) {
         when {
             selectedRatingSubjectId != null -> subjectAcademicRanks
-            ratingPeriodMode == RatingPeriodMode.SEMESTER && semesterAcademicRanks.isNotEmpty() -> semesterAcademicRanks
+            ratingPeriodMode == RatingPeriodMode.SEMESTER -> semesterAcademicRanks
             else -> academicRanks
         }
     }
@@ -116,21 +116,20 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
                     )
                 ) {
                     val myRankItem = currentRanks.find { it.isCurrentUser }
+                    val useYearSummary = selectedRatingSubjectId == null && ratingPeriodMode == RatingPeriodMode.YEAR
                     val effectiveClassRank = myRankItem?.rankPlace?.takeIf { it > 0 }
-                        ?: if (selectedRatingSubjectId == null) rating.classRank else 0
-                    val effectiveAvg = when (ratingPeriodMode) {
-                        RatingPeriodMode.MONTH -> myRankItem?.averageMark?.takeIf { it > 0.0 } ?: myRankItem?.averageMark30?.takeIf { it > 0.0 } ?: 0.0
-                        else -> myRankItem?.averageMark?.takeIf { it > 0.0 } ?: (rating.score / 20.0).takeIf { it > 0.0 } ?: 0.0
-                    }
+                        ?: if (useYearSummary) rating.classRank else 0
+                    val effectiveAvg = myRankItem?.averageMark?.takeIf { it > 0.0 }
+                        ?: if (useYearSummary) rating.score / 20.0 else 0.0
                     val effectiveRankChange = if (myRankItem != null) {
                         if (myRankItem.rankStatus.equals("up", ignoreCase = true)) 1
                         else if (myRankItem.rankStatus.equals("down", ignoreCase = true)) -1
                         else 0
                     } else {
-                        if (selectedRatingSubjectId == null) rating.rankChange else 0
+                        if (useYearSummary) rating.rankChange else 0
                     }
                     val totalRanked = currentRanks.size.takeIf { it > 0 }
-                        ?: if (selectedRatingSubjectId == null) rating.totalInClass else 0
+                        ?: if (useYearSummary) rating.totalInClass else 0
 
                     Column(modifier = Modifier.padding(20.dp)) {
                         Row(

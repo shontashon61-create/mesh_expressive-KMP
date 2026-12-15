@@ -51,7 +51,6 @@ import org.jetbrains.compose.ui.tooling.preview.Preview
 import ru.mesh.expressive.ui.platform.showPlatformToast
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import ru.mesh.expressive.data.model.HomeworkAttachmentItem
 import ru.mesh.expressive.data.model.HomeworkItem
 import ru.mesh.expressive.data.model.LessonMaterialItem
@@ -95,7 +94,9 @@ fun HomeworkScreen(viewModel: MeshMainViewModel) {
     val hideCompletedHomework by viewModel.hideCompletedHomework.collectAsState()
     val pendingHomeworkScrollId by viewModel.pendingHomeworkScrollId.collectAsState()
 
+    val todayDate by viewModel.currentDay.collectAsState()
     HomeworkContent(
+        todayDate = todayDate,
         homeworkList = homeworkList,
         isRefreshing = isRefreshing,
         hideCompletedHomework = hideCompletedHomework,
@@ -118,16 +119,14 @@ fun HomeworkContent(
     onRefresh: () -> Unit,
     onToggleHomework: (String) -> Unit,
     onOpenHomeworkDetails: (HomeworkItem) -> Unit,
-    initialFilter: String = "На завтра"
+    initialFilter: String = "На завтра",
+    todayDate: kotlinx.datetime.LocalDate = kotlinx.datetime.Clock.System.now()
+        .toLocalDateTime(kotlinx.datetime.TimeZone.currentSystemDefault()).date
 ) {
     var filter by remember { mutableStateOf(initialFilter) }
     val filters = remember { listOf("На сегодня", "На завтра", "Все", "Прошлые", "Активные", "с ЦДЗ") }
-    val nextSchoolDayInfo = remember { computeNextSchoolDayInfo() }
-    val todayIso = remember {
-        kotlinx.datetime.Clock.System.now()
-            .toLocalDateTime(kotlinx.datetime.TimeZone.currentSystemDefault())
-            .date.toString()
-    }
+    val nextSchoolDayInfo = remember(todayDate) { computeNextSchoolDayInfo(todayDate) }
+    val todayIso = todayDate.toString()
     val clipboardManager = LocalClipboardManager.current
     var copiedTomorrow by remember { mutableStateOf(false) }
 
@@ -141,8 +140,8 @@ fun HomeworkContent(
     val tomorrowHomeworkList = remember(homeworkList, nextSchoolDayInfo) {
         homeworkList.filter { it.matchesNextSchoolDay(nextSchoolDayInfo) }
     }
-    val todayPendingCount = remember(homeworkList) {
-        homeworkList.count { !it.isDone && it.matchesToday() }
+    val todayPendingCount = remember(homeworkList, todayDate) {
+        homeworkList.count { !it.isDone && it.matchesToday(todayDate) }
     }
     val tomorrowPendingCount = remember(tomorrowHomeworkList) {
         tomorrowHomeworkList.count { !it.isDone }
@@ -154,7 +153,7 @@ fun HomeworkContent(
     val filteredList = remember(homeworkList, filter, nextSchoolDayInfo, hideCompletedHomework, todayIso) {
         val baseList = if (hideCompletedHomework) homeworkList.filter { !it.isDone } else homeworkList
         when (filter) {
-            "На сегодня" -> baseList.filter { it.matchesToday() }
+            "На сегодня" -> baseList.filter { it.matchesToday(todayDate) }
             "На завтра" -> baseList.filter { it.matchesNextSchoolDay(nextSchoolDayInfo) }
             "Прошлые" -> baseList.filter { hw ->
                 val iso = hw.rawTargetDate.ifBlank { hw.rawDueDate }.substringBefore("T").trim()
@@ -278,9 +277,6 @@ fun HomeworkContent(
             highlightedHomeworkId = null
         }
     }
-
-    val pendingVisualDone = remember { mutableStateMapOf<String, Boolean>() }
-    val toggleScope = rememberCoroutineScope()
 
     ExpressivePullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -505,24 +501,11 @@ fun HomeworkContent(
                             val highlightRadius = if (entry.groupSize == 1 || entry.indexInGroup == 0 || entry.indexInGroup == entry.groupSize - 1) 20.dp else 6.dp
                             val bottomSpacer = if (entry.indexInGroup == entry.groupSize - 1) 4.dp else 0.dp
                             val hw = entry.homework
-                            val visualHw = pendingVisualDone[hw.id]?.let { hw.copy(isDone = it) } ?: hw
-                            val shouldDelayListMove = filter == "На завтра" || filter == "Активные" || hideCompletedHomework
                             ExpressiveHomeworkSegmentCard(
-                                homework = visualHw,
+                                homework = hw,
                                 shape = shape,
                                 onClick = { onOpenHomeworkDetails(hw) },
-                                onToggle = {
-                                    if (!shouldDelayListMove) {
-                                        onToggleHomework(hw.id)
-                                    } else if (hw.id !in pendingVisualDone) {
-                                        pendingVisualDone[hw.id] = !hw.isDone
-                                        toggleScope.launch {
-                                            delay(340L)
-                                            pendingVisualDone.remove(hw.id)
-                                            onToggleHomework(hw.id)
-                                        }
-                                    }
-                                },
+                                onToggle = { onToggleHomework(hw.id) },
                                 modifier = Modifier
                                     .padding(bottom = bottomSpacer)
                                     .searchHighlight(highlightedHomeworkId == hw.id, cornerRadius = highlightRadius),

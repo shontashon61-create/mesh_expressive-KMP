@@ -51,7 +51,7 @@ object SoftSkillsPeriods {
         if (flagged != null) {
             val begin = parseDate(flagged.beginDate)
             val end = parseDate(flagged.endDate)
-            val flagFitsToday = begin == null || (today >= begin && (end == null || today <= end))
+            val flagFitsToday = (begin == null || today >= begin) && (end == null || today <= end)
             if (flagFitsToday) return flagged.id
         }
 

@@ -145,29 +145,25 @@ fun CirclesContent(
     val keyboard = LocalSoftwareKeyboardController.current
     val clipboardManager = LocalClipboardManager.current
 
+    // Global search has already launched the request. Keep the target locally
+    // after consuming the navigation event, until its results arrive.
+    var targetId by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(pendingQuery, pendingSelectId) {
+        if (pendingQuery == null && pendingSelectId == null) return@LaunchedEffect
         if (!pendingQuery.isNullOrBlank()) {
             query = pendingQuery
-            lastAutoQuery = pendingQuery
+            lastAutoQuery = pendingQuery.trim()
             filter = "Все"
-            onSearch(pendingQuery)
-            onClearPending()
-        } else if (pendingSelectId != null) {
-            val found = searchResults.firstOrNull { it.serviceId == pendingSelectId }
-            if (found != null) {
-                selectedCircle = found
-                onClearPending()
-            }
         }
+        targetId = pendingSelectId
+        onClearPending()
     }
 
-    LaunchedEffect(pendingSelectId, searchResults) {
-        if (pendingSelectId != null) {
-            val found = searchResults.firstOrNull { it.serviceId == pendingSelectId }
-            if (found != null) {
-                selectedCircle = found
-                onClearPending()
-            }
+    LaunchedEffect(targetId, searchResults) {
+        val id = targetId ?: return@LaunchedEffect
+        searchResults.firstOrNull { it.serviceId == id }?.let {
+            selectedCircle = it
+            targetId = null
         }
     }
 
@@ -182,6 +178,7 @@ fun CirclesContent(
             return@LaunchedEffect
         }
         delay(420)
+        if (trimmed == lastAutoQuery) return@LaunchedEffect
         lastAutoQuery = trimmed
         onSearch(trimmed)
     }
@@ -330,7 +327,7 @@ fun CirclesContent(
                             }
                             BasicTextField(
                                 value = query,
-                                onValueChange = { query = it },
+                                onValueChange = { targetId = null; query = it },
                                 singleLine = true,
                                 textStyle = TextStyle(
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -368,6 +365,7 @@ fun CirclesContent(
                         if (query.isNotEmpty()) {
                             IconButton(
                                 onClick = {
+                                    targetId = null
                                     query = ""
                                     lastAutoQuery = ""
                                     onSearch("")
@@ -461,6 +459,7 @@ fun CirclesContent(
                             onLookupId = {
                                 if (group.id > 0L) {
                                     filter = "Все"
+                                    targetId = null
                                     query = group.id.toString()
                                     lastAutoQuery = group.id.toString()
                                     onSearch(group.id.toString())
@@ -501,7 +500,7 @@ fun CirclesContent(
                             circle = item,
                             indexInGroup = idx,
                             groupSize = filteredCatalog.size,
-                            onClick = { selectedCircle = item },
+                            onClick = { targetId = null; selectedCircle = item },
                             onCopyId = { id ->
                                 clipboardManager.setText(AnnotatedString(id.toString()))
                                 showPlatformToast("ID $id скопирован")
@@ -972,7 +971,7 @@ private fun CircleDetailBottomSheet(
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        circle.slots.take(6).forEachIndexed { idx, slot ->
+                        circle.slots.forEachIndexed { idx, slot ->
                             if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                             val sc = slot.serviceClass
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

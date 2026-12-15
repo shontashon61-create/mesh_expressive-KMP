@@ -49,7 +49,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import ru.mesh.expressive.data.local.SessionManager
@@ -79,6 +81,11 @@ fun App() {
     val repository = remember(sessionManager) { MeshRepository(sessionManager) }
     val mainViewModel = remember(repository, sessionManager) {
         MeshMainViewModel(repository, sessionManager)
+    }
+
+    // This VM belongs to this composition, not to a lifecycle ViewModelStore.
+    DisposableEffect(mainViewModel) {
+        onDispose { mainViewModel.viewModelScope.cancel() }
     }
 
     var isMonetEnabled by remember { mutableStateOf(sessionManager.isMonetEnabled) }
@@ -448,6 +455,7 @@ fun MeshMainApp(
                                     true
                                 } else false
                             }
+                            currentTab == MainTab.AUTH -> false
                             ctrlOrMeta && event.key == Key.One -> { dockTabs.getOrNull(0)?.let { viewModel.selectTab(it) }; true }
                             ctrlOrMeta && event.key == Key.Two -> { dockTabs.getOrNull(1)?.let { viewModel.selectTab(it) }; true }
                             ctrlOrMeta && event.key == Key.Three -> { dockTabs.getOrNull(2)?.let { viewModel.selectTab(it) }; true }
@@ -1707,7 +1715,7 @@ private fun TabScreenContent(
         MainTab.STUDENT_CARD -> StudentCardScreen(viewModel = viewModel)
         MainTab.AUTH -> AuthScreen(
             viewModel = viewModel,
-            onAuthSuccess = { viewModel.selectTab(MainTab.DASHBOARD) }
+            onAuthSuccess = { viewModel.selectTab(if (viewModel.isLoggedIn) viewModel.resolveStartTab() else MainTab.DASHBOARD) }
         )
         MainTab.SETTINGS -> SettingsScreen(
             viewModel = viewModel,

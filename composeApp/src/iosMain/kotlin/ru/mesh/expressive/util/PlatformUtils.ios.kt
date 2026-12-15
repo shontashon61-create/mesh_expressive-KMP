@@ -9,10 +9,22 @@ import platform.Foundation.NSURL
 import platform.Foundation.create
 import platform.Foundation.writeToFile
 import platform.UIKit.UIApplication
+import platform.darwin.dispatch_async
+import platform.darwin.dispatch_get_main_queue
+import ru.mesh.expressive.ui.platform.PlatformMessages
 
-actual fun platformOpenUrl(url: String): Boolean {
-    val nsUrl = NSURL.URLWithString(url) ?: return false
-    return UIApplication.sharedApplication.openURL(nsUrl)
+/** Returns whether the request could be queued; the completion reports the OS result. */
+internal fun requestIosOpenUrl(url: String, onResult: (Boolean) -> Unit): Boolean {
+    val nsUrl = NSURL.URLWithString(url.trim()) ?: return false
+    if (nsUrl.scheme.isNullOrBlank()) return false
+    dispatch_async(dispatch_get_main_queue()) {
+        UIApplication.sharedApplication.openURL(nsUrl, options = emptyMap<Any?, Any>(), completionHandler = onResult)
+    }
+    return true
+}
+
+actual fun platformOpenUrl(url: String): Boolean = requestIosOpenUrl(url) { opened ->
+    if (!opened) PlatformMessages.emit("Не удалось открыть ссылку")
 }
 
 @OptIn(ExperimentalForeignApi::class)

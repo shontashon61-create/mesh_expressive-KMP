@@ -2,7 +2,9 @@ package ru.mesh.expressive.util
 
 import kotlinx.datetime.Clock
 import kotlinx.datetime.DayOfWeek
+import kotlinx.datetime.Instant
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.daysUntil
 import kotlinx.datetime.toLocalDateTime
@@ -49,71 +51,57 @@ object DateUtils {
      */
     fun formatRelativeDate(isoDateOrDateStr: String?): String {
         if (isoDateOrDateStr.isNullOrBlank()) return ""
-        return try {
-            val dateOnly = isoDateOrDateStr.substringBefore("T").substringBefore(" ").trim()
-            val targetDate = LocalDate.parse(dateOnly)
-            val today = todayLocalDate()
-            val diffDays = targetDate.daysUntil(today)
+        val input = isoDateOrDateStr.trim()
+        val date = parseCalendarDate(input.substringBefore("T").substringBefore(" ")) ?: return isoDateOrDateStr
+        return relativeDateLabel(date, todayLocalDate())
+    }
 
-            when (diffDays) {
-                0 -> "Сегодня, ${formatDayMonthRu(targetDate)}"
-                1 -> "Вчера, ${formatDayMonthRu(targetDate)}"
-                2 -> "Позавчера, ${formatDayMonthRu(targetDate)}"
-                -1 -> "Завтра, ${formatDayMonthRu(targetDate)}"
-                -2 -> "Послезавтра, ${formatDayMonthRu(targetDate)}"
-                else -> "${russianShortDayOfWeek(targetDate.dayOfWeek)}, ${formatDayMonthYearRu(targetDate)}"
-            }
-        } catch (_: Exception) {
-            isoDateOrDateStr
-        }
+    private fun relativeDateLabel(date: LocalDate, today: LocalDate): String = when (date.daysUntil(today)) {
+        0 -> "Сегодня, ${formatDayMonthRu(date)}"
+        1 -> "Вчера, ${formatDayMonthRu(date)}"
+        2 -> "Позавчера, ${formatDayMonthRu(date)}"
+        -1 -> "Завтра, ${formatDayMonthRu(date)}"
+        -2 -> "Послезавтра, ${formatDayMonthRu(date)}"
+        else -> "${russianShortDayOfWeek(date.dayOfWeek)}, ${formatDayMonthYearRu(date)}"
     }
 
     /**
-     * Преобразует полную дату со временем в относительный формат без секунд:
-     * Например: "Позавчера, 1 сентября в 10:19"
+     * Явное смещение относится к моменту времени, а не к часовому поясу телефона.
+     * Даты без смещения сохраняют время, полученное от сервера.
      */
-    fun formatRelativeDateTime(isoDateTimeStr: String?): String {
-        if (isoDateTimeStr.isNullOrBlank()) return ""
-        return try {
-            val clean = isoDateTimeStr.substringBefore("+").substringBefore("Z").replace(" ", "T")
-            val parts = clean.split("T")
-            val datePart = parts[0]
-            val timePart = if (parts.size > 1) parts[1] else ""
+    fun formatRelativeDateTime(isoDateTimeStr: String?): String =
+        formatRelativeDateTime(isoDateTimeStr, TimeZone.currentSystemDefault(), Clock.System.now())
 
-            val relativeDate = formatRelativeDate(datePart)
-            if (timePart.isNotBlank()) {
-                val timeSub = timePart.split(":")
-                val h = timeSub.getOrNull(0) ?: "00"
-                val m = timeSub.getOrNull(1) ?: "00"
-                "$relativeDate в $h:$m"
-            } else {
-                relativeDate
-            }
-        } catch (_: Exception) {
-            isoDateTimeStr
+    internal fun formatRelativeDateTime(raw: String?, zone: TimeZone, now: Instant): String {
+        if (raw.isNullOrBlank()) return ""
+        val today = now.toLocalDateTime(zone).date
+        val normalized = raw.trim().replace(' ', 'T')
+            .replace(Regex("([+-]\\d{2})(\\d{2})$"), "$1:$2")
+        val dateTime = runCatching { Instant.parse(normalized).toLocalDateTime(zone) }.getOrNull()
+            ?: runCatching {
+                val local = if (normalized.length == 16) "$normalized:00" else normalized
+                LocalDateTime.parse(local)
+            }.getOrNull()
+        if (dateTime == null) {
+            return parseCalendarDate(normalized)?.let { relativeDateLabel(it, today) } ?: raw
         }
+        val hour = dateTime.hour.toString().padStart(2, '0')
+        val minute = dateTime.minute.toString().padStart(2, '0')
+        return "${relativeDateLabel(dateTime.date, today)} в $hour:$minute"
     }
 
-    /**
-     * Форматирует дату фиксации оценки с точкой в читаемый русский вид (например: "28 сентября" или "28 сентября 2026").
-     */
+    /** Форматирует дату фиксации оценки с точкой. */
     fun formatPointDate(isoDateStr: String?): String {
         if (isoDateStr.isNullOrBlank()) return ""
-        return try {
-            val clean = isoDateStr.substringBefore("T").substringBefore(" ").trim()
-            val date = LocalDate.parse(clean)
-            val now = todayLocalDate()
-            if (date.year == now.year) formatDayMonthRu(date) else formatDayMonthYearRu(date)
-        } catch (_: Exception) {
-            isoDateStr
-        }
+        val date = parseCalendarDate(isoDateStr.trim().substringBefore("T").substringBefore(" ")) ?: return isoDateStr
+        return if (date.year == todayLocalDate().year) formatDayMonthRu(date) else formatDayMonthYearRu(date)
     }
 
-    fun getAcademicStartYear(now: LocalDate = todayLocalDate()): Int {
-        val year = now.year
-        val month = now.monthNumber // 1-based (8 = August)
-        return if (month >= 8) year else year - 1
-    }
+    fun getAcademicStartYear(now: LocalDate = todayLocalDate()): Int =
+        if (now.monthNumber >= 8) now.year else now.year - 1
+
+    private fun parseCalendarDate(value: String): LocalDate? =
+        runCatching { LocalDate.parse(value) }.getOrNull()
 
     private val paWordRegex = Regex("(^|\\s|\\()па(\\)|\\s|$)", RegexOption.IGNORE_CASE)
     private val isoDateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
@@ -163,7 +151,7 @@ object DateUtils {
     internal fun normalizePeriodDate(rawDate: String?, academicStartYear: Int): String {
         val clean = rawDate?.substringBefore("T")?.substringBefore(" ")?.trim().orEmpty()
         if (clean.isBlank()) return ""
-        return when {
+        val iso = when {
             isoDateRegex.matches(clean) -> clean
             ruFullDateRegex.matches(clean) -> {
                 val parts = clean.split(".")
@@ -181,6 +169,7 @@ object DateUtils {
             }
             else -> ""
         }
+        return parseCalendarDate(iso)?.toString().orEmpty()
     }
 
     private fun buildFallbackPeriods(mode: String, startYear: Int, today: String): List<StudyPeriodOption> {
@@ -262,9 +251,9 @@ object DateUtils {
         todayOverride: String? = null,
         corePeriods: List<CorePeriodItemDTO> = emptyList()
     ): List<StudyPeriodOption> {
-        val today = todayOverride?.takeIf { isoDateRegex.matches(it) }
-            ?: todayLocalDate().toString()
-        val startYear = getAcademicStartYear()
+        val todayDate = todayOverride?.let(::parseCalendarDate) ?: todayLocalDate()
+        val today = todayDate.toString()
+        val startYear = getAcademicStartYear(todayDate)
 
         // 0. Реальные периоды школы из core/family/v1/periods_schedules (исключая каникулы)
         val coreOptions = corePeriods

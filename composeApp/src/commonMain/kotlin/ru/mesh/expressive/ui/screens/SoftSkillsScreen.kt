@@ -85,9 +85,9 @@ fun SoftSkillsScreenContent(
     onSaveSurvey: (Map<Long, Long>, (Boolean) -> Unit) -> Unit,
     onDeleteSurvey: () -> Unit
 ) {
-    var showSurveySheet by remember { mutableStateOf(false) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-    var sheetError by remember { mutableStateOf<String?>(null) }
+    var showSurveySheet by remember(state.selectedAcademicYearId, state.selectedPeriodId) { mutableStateOf(false) }
+    var showDeleteConfirm by remember(state.selectedAcademicYearId, state.selectedPeriodId, state.studentSurveyId) { mutableStateOf(false) }
+    var sheetError by remember(state.selectedAcademicYearId, state.selectedPeriodId) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(state.actionMessage, showSurveySheet) {
         if (showSurveySheet && !state.actionMessage.isNullOrBlank()) {
@@ -134,7 +134,7 @@ fun SoftSkillsScreenContent(
                                 val isSelected = ay.id == state.selectedAcademicYearId
                                 FilterChip(
                                     selected = isSelected,
-                                    onClick = { onSelectAcademicYear(ay.id) },
+                                    onClick = { if (!state.isSaving) onSelectAcademicYear(ay.id) },
                                     label = {
                                         Text(
                                             text = if (ay.isCurrent) "${ay.name} (текущий)" else ay.name,
@@ -174,7 +174,7 @@ fun SoftSkillsScreenContent(
                         M3ConnectedButtonGroup(
                             items = state.periods,
                             selectedItem = selectedPeriod,
-                            onItemSelected = { onSelectPeriod(it.periodId) },
+                            onItemSelected = { if (!state.isSaving) onSelectPeriod(it.periodId) },
                             label = { it.periodName },
                             showIndicatorDot = { it.existTeacherAnswer },
                             scrollable = state.periods.size > 3,
@@ -332,7 +332,7 @@ fun SoftSkillsScreenContent(
                 TextButton(
                     onClick = {
                         showDeleteConfirm = false
-                        onDeleteSurvey()
+                        if (!state.isLoading && !state.isSaving) onDeleteSurvey()
                     }
                 ) {
                     Text("Удалить", color = MaterialTheme.colorScheme.error)
@@ -454,7 +454,7 @@ private fun SoftSkillsHeroCard(
                 ) {
                     Button(
                         onClick = onOpenSurvey,
-                        enabled = !state.isSaving,
+                        enabled = !state.isLoading && !state.isSaving,
                         shape = PillShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,
@@ -477,7 +477,7 @@ private fun SoftSkillsHeroCard(
                     if (state.studentSurveyId != null) {
                         OutlinedButton(
                             onClick = onRequestDelete,
-                            enabled = !state.isSaving,
+                            enabled = !state.isLoading && !state.isSaving,
                             shape = PillShape,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
@@ -978,7 +978,7 @@ private fun SelfEvaluationModalSheet(
         state.groups.flatMap { it.questions }
     }
 
-    val selectedMap = remember(state.selectedPeriodId) {
+    val selectedMap = remember(state.selectedAcademicYearId, state.selectedPeriodId) {
         mutableStateMapOf<Long, Long>().apply {
             allQuestions.forEach { q ->
                 val initial = q.studentAnswerId?.takeIf { it > 0L }
@@ -1007,7 +1007,7 @@ private fun SelfEvaluationModalSheet(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Отвечено: ${selectedMap.size} из ${allQuestions.size} • POST /api/soft_skills/v1/survey",
+                text = "Отвечено: ${selectedMap.size} из ${allQuestions.size}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1095,7 +1095,7 @@ private fun SelfEvaluationModalSheet(
 
             Button(
                 onClick = { onSubmit(selectedMap.toMap()) },
-                enabled = !state.isSaving && selectedMap.isNotEmpty(),
+                enabled = !state.isLoading && !state.isSaving && selectedMap.isNotEmpty(),
                 shape = PillShape,
                 modifier = Modifier
                     .fillMaxWidth()

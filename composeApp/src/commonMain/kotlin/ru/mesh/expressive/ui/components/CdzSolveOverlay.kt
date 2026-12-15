@@ -13,6 +13,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.cancel
 import ru.mesh.expressive.feature.cdz.CdzNativeScreen
 import ru.mesh.expressive.feature.cdz.CdzSolveViewModel
 import ru.mesh.expressive.ui.platform.openExternalUrl
@@ -40,7 +42,10 @@ fun CdzSolveOverlay(viewModel: MeshMainViewModel) {
         )
     }
     DisposableEffect(solveViewModel) {
-        onDispose { solveViewModel.cancelAutoFinish() }
+        onDispose {
+            // This manually constructed ViewModel has no ViewModelStore owner.
+            solveViewModel.viewModelScope.cancel()
+        }
     }
 
     Box(

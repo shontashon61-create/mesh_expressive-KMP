@@ -10,6 +10,7 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.content.ByteArrayContent
 import io.ktor.http.contentType
 import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -175,12 +176,14 @@ internal class CdzReadApi(
         }
         val status = resp.status.value
         val respHeaders = resp.headers.entries().associate { it.key to it.value }
-        val text = runCatching { resp.bodyAsText() }.getOrDefault("")
+        val text = resp.bodyAsText()
         if (status in 200..299) {
             ApiResponse(statusCode = status, data = text, headers = respHeaders)
         } else {
             ApiResponse(statusCode = status, data = null, errorText = text, headers = respHeaders)
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         ApiResponse(statusCode = 0, data = null, errorText = e.message)
     }
@@ -216,12 +219,14 @@ internal class CdzReadApi(
         }
         val status = resp.status.value
         val respHeaders = resp.headers.entries().associate { it.key to it.value }
-        val text = runCatching { resp.bodyAsText() }.getOrDefault("")
+        val text = resp.bodyAsText()
         if (status in 200..299) {
             ApiResponse(statusCode = status, data = text, headers = respHeaders)
         } else {
             ApiResponse(statusCode = status, data = null, errorText = text, headers = respHeaders)
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         ApiResponse(statusCode = 0, data = null, errorText = e.message)
     }
@@ -246,13 +251,15 @@ internal class CdzReadApi(
         }
         val status = resp.status.value
         val respHeaders = resp.headers.entries().associate { it.key to it.value }
-        val text = runCatching { resp.bodyAsText() }.getOrDefault("")
+        val text = resp.bodyAsText()
         if (status in 200..299) {
             val parsed = if (text.isBlank()) null else meshJson.decodeFromString<T>(text)
             ApiResponse(statusCode = status, data = parsed, headers = respHeaders)
         } else {
             ApiResponse(statusCode = status, data = null, errorText = text, headers = respHeaders)
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         ApiResponse(statusCode = 0, data = null, errorText = e.message)
     }

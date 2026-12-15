@@ -74,7 +74,7 @@ internal fun CdzTableAnswer(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
-                text = "Тип «${task.type}» пока не поддерживается полностью. Можно ввести ответ текстом.",
+                text = "Тип «${task.type}» не удалось отобразить. Откройте задание в браузере.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(14.dp),
@@ -86,7 +86,9 @@ internal fun CdzTableAnswer(
     var values by remember(task.id) { mutableStateOf(parseTableValues(answer)) }
     LaunchedEffect(answer) {
         val next = parseTableValues(answer)
-        if (next != values) values = next
+        // A round trip through the display parser trims a trailing space mid-word.
+        // Leave the active edit alone if this is just our own emitted value.
+        if (next != values && answer != tableAnswer(task.type, values)) values = next
     }
 
     fun commit(next: Map<Pair<Int, Int>, String>) {

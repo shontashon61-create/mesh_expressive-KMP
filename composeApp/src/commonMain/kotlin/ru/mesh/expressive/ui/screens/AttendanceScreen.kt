@@ -40,6 +40,32 @@ enum class AttendanceFilter {
     ALL, EXCUSED, UNEXCUSED, PLANNED
 }
 
+internal fun filterAttendanceDays(
+    days: List<AttendanceDayRecord>,
+    filter: AttendanceFilter
+): List<AttendanceDayRecord> {
+    if (filter == AttendanceFilter.ALL) return days
+    return days.mapNotNull { day ->
+        val matching = day.missedLessons.filter { lesson ->
+            when (filter) {
+                AttendanceFilter.ALL -> true
+                AttendanceFilter.EXCUSED -> lesson.isExcused && !lesson.isPlanned
+                AttendanceFilter.UNEXCUSED -> !lesson.isExcused && !lesson.isPlanned
+                AttendanceFilter.PLANNED -> lesson.isPlanned
+            }
+        }
+        // A turnstile record with no missed lessons also has isExcused == true.
+        val illness = filter == AttendanceFilter.EXCUSED && day.hasIllness
+        val planned = day.plannedAbsence.takeIf { filter == AttendanceFilter.PLANNED }
+        if (matching.isEmpty() && !illness && planned == null) null else day.copy(
+            missedLessons = matching,
+            plannedAbsence = planned,
+            hasIllness = illness,
+            isExcused = filter != AttendanceFilter.UNEXCUSED
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AttendanceScreen(viewModel: MeshMainViewModel) {
@@ -48,29 +74,7 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
     var activeFilter by remember { mutableStateOf(AttendanceFilter.ALL) }
 
     val filteredDays = remember(attendance.days, activeFilter) {
-        when (activeFilter) {
-            AttendanceFilter.ALL -> attendance.days
-            AttendanceFilter.EXCUSED -> attendance.days.mapNotNull { day ->
-                val matching = day.missedLessons.filter { it.isExcused && !it.isPlanned }
-                when {
-                    matching.isNotEmpty() -> day.copy(missedLessons = matching)
-                    day.hasIllness || day.isExcused -> day
-                    else -> null
-                }
-            }
-            AttendanceFilter.UNEXCUSED -> attendance.days.mapNotNull { day ->
-                val matching = day.missedLessons.filter { !it.isExcused && !it.isPlanned }
-                if (matching.isNotEmpty()) day.copy(missedLessons = matching) else null
-            }
-            AttendanceFilter.PLANNED -> attendance.days.mapNotNull { day ->
-                val matching = day.missedLessons.filter { it.isPlanned }
-                when {
-                    matching.isNotEmpty() -> day.copy(missedLessons = matching)
-                    day.plannedAbsence != null -> day
-                    else -> null
-                }
-            }
-        }
+        filterAttendanceDays(attendance.days, activeFilter)
     }
 
     LazyColumn(
@@ -130,9 +134,9 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
                                 )
                                 val count = attendance.plannedAbsences.size
                                 val countText = when {
-                                    count % 10 == 1 && count % 100 != 11 -> "$count пропуск на согласовании"
-                                    count % 10 in 2..4 && (count % 100 < 10 || count % 100 >= 20) -> "$count пропуска на согласовании"
-                                    else -> "$count пропусков на согласовании"
+                                    count % 10 == 1 && count % 100 != 11 -> "$count пропуск"
+                                    count % 10 in 2..4 && (count % 100 < 10 || count % 100 >= 20) -> "$count пропуска"
+                                    else -> "$count пропусков"
                                 }
                                 Text(
                                     text = countText,
@@ -249,12 +253,12 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
             }
         }
 
-        // 3. Справки и освобождения ЕМИАС (только текущие за 2026/2027)
+        // 3. Рекомендации ЕМИАС
         if (attendance.emiasCertificates.isNotEmpty()) {
             item {
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Справки ЕМИАС",
+                    text = "Рекомендации ЕМИАС",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -503,7 +507,7 @@ fun DailyAttendanceTimelineCard(record: AttendanceDayRecord) {
                             color = ScoreGreenContainer
                         ) {
                             Text(
-                                text = "БОЛЕЗНЬ (ЕМИАС)",
+                                text = "ПО БОЛЕЗНИ",
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontSize = 9.sp,
@@ -792,13 +796,13 @@ fun EmiasCertificateCard(cert: EmiasRecord) {
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = cert.certificateNumber,
+                        text = cert.certificateNumber.ifBlank { "Рекомендация ЕМИАС" },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                 }
 
-                Surface(
+                if (cert.status.isNotBlank()) Surface(
                     shape = PillShape,
                     color = if (cert.status == "Действительна" || cert.status == "Активна") ScoreGreenContainer else MaterialTheme.colorScheme.surfaceVariant
                 ) {
@@ -812,30 +816,36 @@ fun EmiasCertificateCard(cert: EmiasRecord) {
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Text(
-                text = "Диагноз: ${cert.diagnosis}",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = "Период: ${cert.startDate} – ${cert.endDate} • ${cert.clinicName}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = "Освобождение от физкультуры: ${cert.physicalCultureExemptionUntil}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.SemiBold
-            )
+            if (cert.diagnosis.isNotBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Диагноз: ${cert.diagnosis}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            val period = listOf(cert.startDate, cert.endDate).filter { it.isNotBlank() }.joinToString(" – ")
+            val details = listOfNotNull(
+                period.takeIf { it.isNotBlank() }?.let { "Период: $it" },
+                cert.clinicName.takeIf { it.isNotBlank() }
+            ).joinToString(" • ")
+            if (details.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = details,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (cert.physicalCultureExemptionUntil.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Освобождение от физкультуры: ${cert.physicalCultureExemptionUntil}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
     }
 }

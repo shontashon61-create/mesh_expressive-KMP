@@ -91,10 +91,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import ru.mesh.expressive.data.repository.AiRepository
 import ru.mesh.expressive.data.repository.CdzSolveClient
 import ru.mesh.expressive.ui.components.AiCopyTasksIcon
@@ -165,6 +165,7 @@ fun CdzNativeScreen(
     val aiEndpoint = remember { viewModel.aiEndpoints.activeReadyEndpoint() }
     val aiRepository = remember { AiRepository() }
     var aiSolving by remember { mutableStateOf(false) }
+    var aiJob by remember { mutableStateOf<Job?>(null) }
     var aiStreaming by remember { mutableStateOf(false) }
     var hasCachedAiResponse by remember(viewModel.attemptId) { mutableStateOf(false) }
 
@@ -185,7 +186,7 @@ fun CdzNativeScreen(
         aiReport = null
         aiExportFeedback = null
         hasCachedAiResponse = false
-        coroutineScope.launch {
+        aiJob = coroutineScope.launch {
             try {
                 val tasks = activeAiTasks
                 val extracted = collectCdzImages(tasks)
@@ -202,6 +203,8 @@ fun CdzNativeScreen(
                 }
                 aiStreaming = false
                 if (aiResult.isFailure) {
+                    // Частичный JSON нельзя предлагать как готовый скрипт.
+                    aiScriptText = ""
                     val failure = aiResult.exceptionOrNull()
                     val text = "ИИ: ${failure?.message ?: "ошибка запроса"}"
                     aiReport = CdzAiBatchSaveReport(
@@ -210,7 +213,9 @@ fun CdzNativeScreen(
                         warnings = emptyList(),
                         fatalError = text,
                     )
-                    snackbar.showSnackbar(text)
+                    // Ошибка и «Повторить» уже видны в шторке. Не блокируем кнопку,
+                    // ожидая закрытия дублирующего уведомления.
+                    if (!aiSheetVisible) launch { snackbar.showSnackbar(text) }
                     return@launch
                 }
                 val answer = aiResult.getOrThrow()
@@ -223,6 +228,7 @@ fun CdzNativeScreen(
                     ?: "ИИ сохранил ${report.savedCount} из ${report.totalAttempted}"
                 snackbar.showSnackbar(message)
             } catch (cancelled: CancellationException) {
+                if (aiStreaming) aiScriptText = ""
                 throw cancelled
             } catch (failure: Exception) {
                 val text = "ИИ: ${failure.message ?: "ошибка запроса"}"
@@ -237,6 +243,7 @@ fun CdzNativeScreen(
                 aiStreaming = false
                 aiApplyingScript = false
                 aiSolving = false
+                aiJob = null
             }
         }
     }
@@ -268,7 +275,7 @@ fun CdzNativeScreen(
             topBar = {
                 CdzHeader(
                     title = title,
-                    showHistory = viewModel.phase != CdzPhase.Loading,
+                    showHistory = viewModel.phase != CdzPhase.Loading && viewModel.supportsAttemptHistory,
                     showCopyAi = viewModel.phase == CdzPhase.Game && viewModel.tasks.isNotEmpty(),
                     exportingAi = aiPreparingImages && !aiSheetVisible,
                     showAiSolve = aiEndpoint != null &&
@@ -415,7 +422,7 @@ fun CdzNativeScreen(
                 text = {
                     Text(
                         if (result.score >= 0 && result.max >= 0) {
-                            "Результат: ${result.score} из ${result.max}."
+                            "Результат: ${historyScore(result.score)} из ${historyScore(result.max)}."
                         } else {
                             "Ответы отправлены на проверку."
                         }
@@ -423,7 +430,7 @@ fun CdzNativeScreen(
                 },
                 confirmButton = {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (viewModel.attemptId > 0L) {
+                        if (viewModel.supportsAttemptHistory && viewModel.attemptId > 0L) {
                             TextButton(onClick = {
                                 val attempt = viewModel.attemptId
                                 viewModel.dismissResult()
@@ -593,7 +600,10 @@ fun CdzNativeScreen(
                     }
                 },
                 report = aiReport,
-                onDismiss = { aiSheetVisible = false },
+                onDismiss = {
+                    if (aiStreaming) aiJob?.cancel()
+                    aiSheetVisible = false
+                },
             )
         }
 
@@ -1447,17 +1457,17 @@ internal fun CdzAutoFinishTimerDialog(
     onDismiss: () -> Unit,
 ) {
     var mode by remember { mutableStateOf("INTERVAL") }
-    val nowLocal = remember {
-        Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+    val suggestedTime = remember(mode) {
+        suggestedCdzTime(Clock.System.now(), TimeZone.currentSystemDefault())
     }
     var hoursText by remember(mode) {
         mutableStateOf(
-            if (mode == "INTERVAL") "0" else nowLocal.hour.toString()
+            if (mode == "INTERVAL") "0" else suggestedTime.hour.toString()
         )
     }
     var minutesText by remember(mode) {
         mutableStateOf(
-            if (mode == "INTERVAL") "5" else ((nowLocal.minute + 5) % 60).toString().padStart(2, '0')
+            if (mode == "INTERVAL") "5" else suggestedTime.minute.toString().padStart(2, '0')
         )
     }
     var secondsText by remember(mode) { mutableStateOf("00") }

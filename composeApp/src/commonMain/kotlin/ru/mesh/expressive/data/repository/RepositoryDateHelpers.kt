@@ -11,6 +11,7 @@ import kotlinx.datetime.minus
 import kotlinx.datetime.plus
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.datetime.todayIn
+import ru.mesh.expressive.data.model.LessonScheduleItem
 
 internal object KmpDateHelpers {
     private val ruMonthsGenitive = listOf(
@@ -85,4 +86,21 @@ internal object KmpDateHelpers {
         val frac = kotlin.math.abs(tenths % 10)
         return "$whole.$frac"
     }
+}
+
+/** A successful range response is authoritative, including days with no lessons. */
+internal fun replaceScheduleRange(
+    cached: Map<String, List<LessonScheduleItem>>,
+    fetched: Map<String, List<LessonScheduleItem>>,
+    range: ClosedRange<LocalDate>,
+): Map<String, List<LessonScheduleItem>> {
+    val result = cached.toMutableMap()
+    var day = range.start
+    while (day <= range.endInclusive) {
+        val key = day.toString()
+        result[key] = fetched[key].orEmpty()
+        if (day == range.endInclusive) break
+        day = day.plus(1, DateTimeUnit.DAY)
+    }
+    return result
 }

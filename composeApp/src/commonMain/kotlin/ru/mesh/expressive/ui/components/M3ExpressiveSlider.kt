@@ -104,6 +104,8 @@ fun M3ExpressiveSlider(
         val edgePadPx = with(density) { 8.dp.toPx() }
         val usableWidthPx = (widthPx - edgePadPx * 2f).coerceAtLeast(1f)
         val thumbCenterX = edgePadPx + fraction * usableWidthPx
+        val currentEdgePad by rememberUpdatedState(edgePadPx)
+        val currentTrackWidth by rememberUpdatedState(usableWidthPx)
 
         var wasAtEdge by remember { mutableStateOf(false) }
         var lastStepIndex by remember { mutableStateOf(-1) }
@@ -121,7 +123,7 @@ fun M3ExpressiveSlider(
                         lastStepIndex = -1
 
                         fun updateFromX(x: Float) {
-                            val rawF = ((x - edgePadPx) / usableWidthPx).coerceIn(0f, 1f)
+                            val rawF = ((x - currentEdgePad) / currentTrackWidth).coerceIn(0f, 1f)
                             val f = if (currentSteps > 0) {
                                 val stepCount = currentSteps + 1
                                 val idx = (rawF * stepCount).roundToInt()
@@ -142,20 +144,17 @@ fun M3ExpressiveSlider(
                             currentOnValueChange(newVal)
                         }
 
-                        updateFromX(down.position.x)
-
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull() ?: break
-                            if (!change.pressed) {
+                        try {
+                            updateFromX(down.position.x)
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                                 change.consume()
-                                break
+                                if (!change.pressed) break
+                                updateFromX(change.position.x)
                             }
-                            change.consume()
-                            updateFromX(change.position.x)
+                        } finally {
+                            isDragging = false
                         }
-
-                        isDragging = false
                         currentOnFinished?.invoke()
                     }
                 }

@@ -6,6 +6,7 @@ import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
 import io.ktor.http.contentLength
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.readAvailable
@@ -53,10 +54,7 @@ class GitHubUpdateManager(
 
                 var apkDownloadUrl: String? = null
                 var iosDownloadUrl: String? = null
-                var winMsiUrl: String? = null
-                var winExeUrl: String? = null
-                var winZipUrl: String? = null
-                var linuxUrl: String? = null
+                val desktopAssets = mutableListOf<Pair<String, String>>()
                 val assets = json["assets"]?.jsonArray
                 if (assets != null) {
                     for (elem in assets) {
@@ -67,14 +65,11 @@ class GitHubUpdateManager(
                         when {
                             lower.endsWith(".apk") && apkDownloadUrl == null -> apkDownloadUrl = url
                             lower.endsWith(".ipa") && iosDownloadUrl == null -> iosDownloadUrl = url
-                            lower.endsWith(".msi") && winMsiUrl == null -> winMsiUrl = url
-                            lower.endsWith(".exe") && winExeUrl == null -> winExeUrl = url
-                            lower.contains("win") && lower.endsWith(".zip") && winZipUrl == null -> winZipUrl = url
-                            (lower.endsWith(".appimage") || lower.endsWith(".deb")) && linuxUrl == null -> linuxUrl = url
+                            else -> desktopAssets += lower to url
                         }
                     }
                 }
-                val desktopDownloadUrl = winMsiUrl ?: winExeUrl ?: winZipUrl ?: linuxUrl
+                val desktopDownloadUrl = desktopInstallerUrl(desktopAssets)
 
                 val currentVersion = getCurrentAppVersion()
                 if (isNewerVersion(tagName, currentVersion)) {
@@ -89,29 +84,15 @@ class GitHubUpdateManager(
                     )
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
         }
         null
     }
 
-    fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean {
-        try {
-            val cleanRemote = remoteTag.trim().removePrefix("v").removePrefix("V")
-            val cleanCurrent = currentVersion.trim().removePrefix("v").removePrefix("V")
-            val rParts = cleanRemote.split(".").mapNotNull { it.toIntOrNull() }
-            val cParts = cleanCurrent.split(".").mapNotNull { it.toIntOrNull() }
-
-            val maxLen = maxOf(rParts.size, cParts.size)
-            for (i in 0 until maxLen) {
-                val r = rParts.getOrElse(i) { 0 }
-                val c = cParts.getOrElse(i) { 0 }
-                if (r > c) return true
-                if (r < c) return false
-            }
-        } catch (_: Exception) {
-        }
-        return false
-    }
+    fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean =
+        isNewerRelease(remoteTag, currentVersion)
 
     suspend fun downloadUpdate(
         downloadUrl: String,
@@ -135,14 +116,17 @@ class GitHubUpdateManager(
                 if (!resp.status.isSuccess()) {
                     throw IllegalStateException("HTTP ${resp.status.value}")
                 }
-                val totalBytes = resp.contentLength() ?: -1L
+                val totalBytes = if (resp.headers[HttpHeaders.ContentEncoding] == null) {
+                    resp.contentLength() ?: -1L
+                } else -1L
                 val channel = resp.bodyAsChannel()
                 val buf = ByteArray(BUFFER_SIZE)
                 var downloaded = 0L
                 var isFirstChunk = true
                 while (!channel.isClosedForRead) {
                     val read = channel.readAvailable(buf, 0, buf.size)
-                    if (read <= 0) break
+                    if (read < 0) break
+                    if (read == 0) continue
                     val slice = if (read == buf.size) buf else buf.copyOf(read)
                     writeFileBytes(tempPath, slice, append = !isFirstChunk)
                     isFirstChunk = false
@@ -150,6 +134,9 @@ class GitHubUpdateManager(
                     if (totalBytes > 0L) {
                         onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
                     }
+                }
+                check(downloaded > 0L && (totalBytes < 0L || downloaded == totalBytes)) {
+                    "Файл обновления загружен не полностью"
                 }
             }
 
@@ -166,4 +153,45 @@ class GitHubUpdateManager(
             Result.failure(e)
         }
     }
+}
+
+// Only Windows supports desktop in-app installation. Other packages belong on the release page.
+internal fun desktopInstallerUrl(assets: List<Pair<String, String>>): String? =
+    listOf(".msi", ".exe").firstNotNullOfOrNull { suffix ->
+        assets.firstOrNull { (name, url) ->
+            name.endsWith(suffix, ignoreCase = true) && url.substringBefore('?').endsWith(suffix, ignoreCase = true)
+        }?.second
+    }
+
+internal fun isNewerRelease(remoteTag: String, currentVersion: String): Boolean {
+    fun version(value: String): Pair<List<Int>, List<String>>? {
+        val tag = value.trim().removePrefix("v").removePrefix("V").substringBefore('+')
+        val parts = tag.substringBefore('-').split('.').map { part ->
+            if (part.any { !it.isDigit() }) return null
+            part.toIntOrNull() ?: return null
+        }
+        val suffix = tag.substringAfter('-', "").split('.').filter { it.isNotBlank() }
+        return parts to suffix
+    }
+    val (remote, remotePre) = version(remoteTag) ?: return false
+    val (current, currentPre) = version(currentVersion) ?: return false
+    for (i in 0 until maxOf(remote.size, current.size)) {
+        val comparison = remote.getOrElse(i) { 0 }.compareTo(current.getOrElse(i) { 0 })
+        if (comparison != 0) return comparison > 0
+    }
+    if (remotePre.isEmpty() || currentPre.isEmpty()) return currentPre.isNotEmpty()
+    for (i in 0 until minOf(remotePre.size, currentPre.size)) {
+        val a = remotePre[i]
+        val b = currentPre[i]
+        val na = a.toIntOrNull()
+        val nb = b.toIntOrNull()
+        val comparison = when {
+            na != null && nb != null -> na.compareTo(nb)
+            na != null -> -1
+            nb != null -> 1
+            else -> a.compareTo(b)
+        }
+        if (comparison != 0) return comparison > 0
+    }
+    return remotePre.size > currentPre.size
 }

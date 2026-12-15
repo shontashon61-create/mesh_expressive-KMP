@@ -18,9 +18,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
-import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.todayIn
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.minus
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -571,8 +571,8 @@ class MeshMainViewModel(
     private val _isTournamentsLoading = MutableStateFlow(false)
     val isTournamentsLoading: StateFlow<Boolean> = _isTournamentsLoading.asStateFlow()
 
-    private val _isTournamentDetailLoading = MutableStateFlow(false)
-    val isTournamentDetailLoading: StateFlow<Boolean> = _isTournamentDetailLoading.asStateFlow()
+    private val tournamentRead = LatestUiRead()
+    val isTournamentDetailLoading: StateFlow<Boolean> = tournamentRead.loading.asStateFlow()
 
     private val _isTournamentActionBusy = MutableStateFlow(false)
     val isTournamentActionBusy: StateFlow<Boolean> = _isTournamentActionBusy.asStateFlow()
@@ -620,13 +620,23 @@ class MeshMainViewModel(
         }
     }
 
+    // A single day signal keeps the diary, marks and dashboard in sync across midnight.
+    internal val currentDay: StateFlow<LocalDate> = kotlinx.coroutines.flow.flow {
+        while (true) {
+            emit(Clock.System.todayIn(TimeZone.currentSystemDefault()))
+            kotlinx.coroutines.delay(30_000L)
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, Clock.System.todayIn(TimeZone.currentSystemDefault()))
+
     val activeGpa: StateFlow<Double> = combine(
         subjectSummaries,
         _studyPeriodMode,
         _showWeightedGpa,
         periodsSchedules,
         corePeriods,
-        _dashboardGpaScope
+        _dashboardGpaScope,
+        studentProfile,
+        currentDay
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val subjects = values[0] as List<SubjectSummary>
@@ -638,38 +648,19 @@ class MeshMainViewModel(
         val core = values[4] as List<CorePeriodItemDTO>
         val gpaScope = values[5] as String
 
-        if (gpaScope == "MONTH" && subjects.isNotEmpty()) {
-            val monthAgoStr = Clock.System.now()
-                .toLocalDateTime(TimeZone.currentSystemDefault())
-                .date
-                .minus(30, DateTimeUnit.DAY)
-                .toString()
-            val monthAvgs = subjects.mapNotNull { subj ->
-                val recentMarks = subj.marks.filter { m ->
-                    val d = m.date.take(10)
-                    d.length == 10 && d >= monthAgoStr
-                }
-                // Same rules as the Marks screen (weights are not inflated to 1.0 any more).
-                val local = ru.mesh.expressive.data.model.MarkScale.average(recentMarks, weighted)
-                if (local.hasValue) local.value else null
-            }.filter { it > 0.0 }
-            if (monthAvgs.isNotEmpty()) {
-                return@combine monthAvgs.average()
-            }
-        }
+        val profile = values[6] as StudentProfile
+        val day = values[7] as LocalDate
+        if (gpaScope == "MONTH") return@combine rolling30DayGpa(subjects, weighted, day)
 
         if (gpaScope != "YEAR" && subjects.isNotEmpty()) {
             val periods = ru.mesh.expressive.util.DateUtils.resolveStudyPeriods(
                 periodsSchedules = schedules,
                 subjectSummaries = subjects,
                 periodMode = periodMode,
-                className = studentProfile.value.className,
+                className = profile.className,
                 corePeriods = core
             )
-            val today = Clock.System.now()
-                .toLocalDateTime(TimeZone.currentSystemDefault())
-                .date
-                .toString()
+            val today = day.toString()
             val current = periods.firstOrNull { it.isCurrent }
             val latestCompleted = periods.filter { it.endDate.isNotBlank() && it.endDate < today }.maxByOrNull { it.endDate }
             val targetPeriod = current ?: latestCompleted ?: periods.lastOrNull()
@@ -685,14 +676,12 @@ class MeshMainViewModel(
                     val avg = scoped.getEffectiveAverage(weighted)
                     if (avg > 0.0) avg else null
                 }
-                if (periodAvgs.isNotEmpty()) {
-                    return@combine periodAvgs.average()
-                }
+                return@combine if (periodAvgs.isNotEmpty()) periodAvgs.average() else 0.0
             }
         }
 
         val avgs = subjects.map { it.getEffectiveAverage(weighted) }.filter { it > 0.0 }
-        if (avgs.isNotEmpty()) avgs.average() else studentProfile.value.gpa
+        if (avgs.isNotEmpty()) avgs.average() else profile.gpa
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -705,111 +694,60 @@ class MeshMainViewModel(
     private val _subjectAcademicRanks = MutableStateFlow<List<AcademicClassRankItem>>(emptyList())
     val subjectAcademicRanks: StateFlow<List<AcademicClassRankItem>> = _subjectAcademicRanks.asStateFlow()
 
-    private val _isSubjectRankLoading = MutableStateFlow(false)
-    val isSubjectRankLoading: StateFlow<Boolean> = _isSubjectRankLoading.asStateFlow()
+    private val rankRead = LatestUiRead()
+    val isSubjectRankLoading: StateFlow<Boolean> = rankRead.loading.asStateFlow()
 
     fun selectRatingPeriodMode(mode: RatingPeriodMode) {
         _ratingPeriodMode.value = mode
-        if (mode == RatingPeriodMode.SEMESTER) {
-            loadSemesterRanks()
-        } else if (_selectedRatingSubjectId.value != null) {
-            selectRatingSubject(_selectedRatingSubjectId.value)
-        }
-    }
-
-    private fun resolveSemesterTargetDate(): String {
-        val today = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date.toString()
-        val startYear = ru.mesh.expressive.util.DateUtils.getAcademicStartYear()
-        val firstSemEnd = "$startYear-12-30"
-        return if (today <= firstSemEnd) today else today
-    }
-
-    private fun loadSemesterRanks() {
-        viewModelScope.launch {
-            _isSubjectRankLoading.value = true
-            try {
-                val subjId = _selectedRatingSubjectId.value
-                val subjName = subjId?.let { id -> subjectSummaries.value.find { it.subjectId == id }?.subject }
-                val list = repository.fetchSubjectClassRank(subjId, subjName, resolveSemesterTargetDate())
-                if (subjId != null) {
-                    _subjectAcademicRanks.value = list
-                } else {
-                    _semesterAcademicRanks.value = list
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-            } finally {
-                _isSubjectRankLoading.value = false
-            }
-        }
+        selectRatingSubject(_selectedRatingSubjectId.value)
     }
 
     fun selectRatingSubject(subjectId: Long?) {
         _selectedRatingSubjectId.value = subjectId
-        if (subjectId == null) {
-            _subjectAcademicRanks.value = emptyList()
-            if (_ratingPeriodMode.value == RatingPeriodMode.SEMESTER && _semesterAcademicRanks.value.isEmpty()) {
-                loadSemesterRanks()
-            }
+        _subjectAcademicRanks.value = emptyList()
+        val semester = _ratingPeriodMode.value == RatingPeriodMode.SEMESTER
+        if (subjectId == null && !semester) {
+            rankRead.clear()
             return
         }
-        viewModelScope.launch {
-            _isSubjectRankLoading.value = true
-            try {
-                val subjName = subjectSummaries.value.find { it.subjectId == subjectId }?.subject
-                val targetDate = if (_ratingPeriodMode.value == RatingPeriodMode.SEMESTER) resolveSemesterTargetDate() else null
-                val list = repository.fetchSubjectClassRank(subjectId, subjName, targetDate)
-                _subjectAcademicRanks.value = list
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-            } finally {
-                _isSubjectRankLoading.value = false
-            }
+        if (subjectId == null) _semesterAcademicRanks.value = emptyList()
+        val subjectName = subjectSummaries.value.find { it.subjectId == subjectId }?.subject
+        val targetDate = if (semester) {
+            Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date.toString()
+        } else null
+        rankRead.load(viewModelScope, read = {
+            repository.fetchSubjectClassRank(subjectId, subjectName, targetDate)
+        }) { ranks ->
+            if (subjectId == null) _semesterAcademicRanks.value = ranks
+            else _subjectAcademicRanks.value = ranks
         }
     }
 
     private val _customFeedItems = MutableStateFlow<List<ProfileRewardItem>?>(null)
     val customFeedItems: StateFlow<List<ProfileRewardItem>?> = _customFeedItems.asStateFlow()
 
-    private val _isFeedLoading = MutableStateFlow(false)
-    val isFeedLoading: StateFlow<Boolean> = _isFeedLoading.asStateFlow()
+    private val feedRead = LatestUiRead()
+    val isFeedLoading: StateFlow<Boolean> = feedRead.loading.asStateFlow()
 
     fun loadPersonalFeed() {
-        viewModelScope.launch {
-            _isFeedLoading.value = true
-            try {
-                val items = repository.fetchMyPersonalRewards()
-                _customFeedItems.value = items
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-            } finally {
-                _isFeedLoading.value = false
-            }
+        _customFeedItems.value = emptyList()
+        feedRead.load(viewModelScope, read = { repository.fetchMyPersonalRewards() }) {
+            _customFeedItems.value = it
         }
     }
 
     fun loadPersonFeedByPid(pid: Long) {
-        viewModelScope.launch {
-            _isFeedLoading.value = true
-            try {
-                val received = repository.fetchFeedRewards(targetProfileId = pid, from = "ALL", to = "ME")
-                val sent = repository.fetchFeedRewards(targetProfileId = pid, from = "ME", to = "OTHERS")
-                val combined = (received + sent).distinctBy { it.profileRewardId.takeIf { id -> id > 0 } ?: it.id }
-                    .sortedByDescending { it.purchasedAt.orEmpty() }
-                _customFeedItems.value = combined
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-            } finally {
-                _isFeedLoading.value = false
-            }
-        }
+        _customFeedItems.value = emptyList()
+        feedRead.load(viewModelScope, read = {
+            val received = repository.fetchFeedRewards(targetProfileId = pid, from = "ALL", to = "ME")
+            val sent = repository.fetchFeedRewards(targetProfileId = pid, from = "ME", to = "OTHERS")
+            (received + sent).distinctBy { it.profileRewardId.takeIf { id -> id > 0 } ?: it.id }
+                .sortedByDescending { it.purchasedAt.orEmpty() }
+        }) { _customFeedItems.value = it }
     }
 
     fun clearCustomFeed() {
+        feedRead.clear()
         _customFeedItems.value = null
     }
 
@@ -835,24 +773,17 @@ class MeshMainViewModel(
     fun selectRegion(rgn: Int, customUrl: String? = sessionManager.customRegionUrl) {
         val prevRgn = sessionManager.selectedRegionId
         val prevCustomUrl = sessionManager.customRegionUrl
-        val wasLoggedIn = sessionManager.isLoggedIn
         val customRegionUrlChanged = rgn == RegionRegistry.REGION_CUSTOM &&
             customUrl != null &&
             RegionRegistry.normalizeBaseUrl(customUrl) != RegionRegistry.normalizeBaseUrl(prevCustomUrl)
         val regionChanged = prevRgn != rgn || customRegionUrlChanged
-        if (regionChanged) {
-            resetOAuthState()
-        }
+        // Clear all previous profile state before either setter changes the active region.
+        if (regionChanged) logout()
         if (customUrl != null) {
             sessionManager.customRegionUrl = customUrl
         }
         sessionManager.selectedRegionId = rgn
         _selectedRegion.value = sessionManager.getActiveRegion()
-        if (regionChanged && wasLoggedIn) {
-            sessionManager.clearSessionIdentity(clearProfileId = true)
-            sessionManager.clearCache()
-            repository.loadCachedData()
-        }
     }
 
     private val _isOAuthLoading = MutableStateFlow(false)
@@ -1400,19 +1331,26 @@ class MeshMainViewModel(
         }
     }
 
+    private var workbookWorksJob: Job? = null
+    private var workbookDetailJob: Job? = null
+
     fun loadWorkbookSubjectWorks(subjectId: Long, startDate: String, endDate: String) {
-        viewModelScope.launch {
+        workbookWorksJob?.cancel()
+        workbookWorksJob = viewModelScope.launch {
             repository.fetchWorkbookSubjectWorks(subjectId, startDate, endDate)
         }
     }
 
     fun loadWorkbookWorkDetail(lessonScheduleItemId: Long, workType: WorkbookWorkType) {
-        viewModelScope.launch {
+        workbookDetailJob?.cancel()
+        workbookDetailJob = viewModelScope.launch {
             repository.fetchWorkbookWorkDetail(lessonScheduleItemId, workType)
         }
     }
 
     fun clearWorkbookDetail() {
+        workbookDetailJob?.cancel()
+        workbookDetailJob = null
         repository.clearWorkbookDetail()
     }
 
@@ -2367,6 +2305,8 @@ class MeshMainViewModel(
 
     fun saveAuthToken(token: String) {
         if (sessionManager.authToken != token) {
+            clearProfileUi()
+            tabHistory.clear()
             sessionManager.clearSessionIdentity(clearProfileId = true)
         }
         sessionManager.authToken = token
@@ -2422,6 +2362,39 @@ class MeshMainViewModel(
         }
     }
 
+    private fun clearProfileUi() {
+        workbookWorksJob?.cancel()
+        workbookWorksJob = null
+        clearWorkbookDetail()
+        closeLessonDetails()
+        closeMarkDetails()
+        closeHomeworkDetails()
+        closeMarkCalculator()
+        closeGiftSend()
+        clearSelectedTournament()
+        clearPrepExamDetail()
+        clearPortfolioItemDetail()
+        clearCustomFeed()
+        rankRead.clear()
+        _selectedRatingSubjectId.value = null
+        _subjectAcademicRanks.value = emptyList()
+        _semesterAcademicRanks.value = emptyList()
+        _ratingPeriodMode.value = RatingPeriodMode.YEAR
+        schoolRead.clear()
+        _selectedSchoolClassUid.value = null
+        _schoolClasses.value = emptyList()
+        _schoolClassStudents.value = emptyList()
+        _uploadedWorkPhotos.value = emptyMap()
+        _workPhotoUploadError.value = null
+    }
+
+    private fun showSignedOutScreen() {
+        clearProfileUi()
+        tabHistory.clear()
+        _currentTab.value = MainTab.AUTH
+        updateCanNavigateBack()
+    }
+
     fun clearCache() {
         resetOAuthState()
         viewModelScope.launch {
@@ -2429,11 +2402,13 @@ class MeshMainViewModel(
             repository.logout()
             sessionManager.clear()
             setCookieSessionLogin(false)
-            _currentTab.value = MainTab.AUTH
+            showSignedOutScreen()
         }
     }
 
     fun selectChild(childId: String) {
+        if (childId.isBlank() || childrenList.value.none { it.id == childId }) return
+        clearProfileUi()
         viewModelScope.launch {
             repository.selectChild(childId)
         }
@@ -2446,7 +2421,7 @@ class MeshMainViewModel(
         sessionManager.authCookies = null
         sessionManager.mosIdSession = null
         setCookieSessionLogin(false)
-        _currentTab.value = MainTab.AUTH
+        showSignedOutScreen()
     }
 
     fun autoCompleteAllQuests(onCompleted: (AutoCompleteResult) -> Unit) {
@@ -2490,37 +2465,25 @@ class MeshMainViewModel(
     private val _schoolClassStudents = MutableStateFlow<List<ClassmateItem>>(emptyList())
     val schoolClassStudents: StateFlow<List<ClassmateItem>> = _schoolClassStudents.asStateFlow()
 
-    private val _isSchoolStudentsLoading = MutableStateFlow(false)
-    val isSchoolStudentsLoading: StateFlow<Boolean> = _isSchoolStudentsLoading.asStateFlow()
+    private val schoolRead = LatestUiRead()
+    val isSchoolStudentsLoading: StateFlow<Boolean> = schoolRead.loading.asStateFlow()
 
     fun loadSchoolClassesIfNeeded() {
-        if (_schoolClasses.value.isNotEmpty()) return
-        viewModelScope.launch {
-            _isSchoolStudentsLoading.value = true
-            try {
-                val classes = repository.fetchSchoolClasses()
-                _schoolClasses.value = classes
-                val defaultClassUid = _selectedSchoolClassUid.value
-                    ?: classes.firstOrNull { it.uid != studentProfile.value.classUid }?.uid
-                    ?: classes.firstOrNull()?.uid
-                if (!defaultClassUid.isNullOrBlank()) {
-                    selectSchoolClass(defaultClassUid)
-                }
-            } finally {
-                _isSchoolStudentsLoading.value = false
-            }
+        if (_schoolClasses.value.isNotEmpty() || schoolRead.loading.value) return
+        schoolRead.load(viewModelScope, read = { repository.fetchSchoolClasses() }) { classes ->
+            _schoolClasses.value = classes
+            val defaultClassUid = _selectedSchoolClassUid.value
+                ?: classes.firstOrNull { it.uid != studentProfile.value.classUid }?.uid
+                ?: classes.firstOrNull()?.uid
+            if (!defaultClassUid.isNullOrBlank()) selectSchoolClass(defaultClassUid)
         }
     }
 
     fun selectSchoolClass(classUid: String) {
         _selectedSchoolClassUid.value = classUid
-        viewModelScope.launch {
-            _isSchoolStudentsLoading.value = true
-            try {
-                _schoolClassStudents.value = repository.fetchClassStudents(classUid)
-            } finally {
-                _isSchoolStudentsLoading.value = false
-            }
+        _schoolClassStudents.value = emptyList()
+        schoolRead.load(viewModelScope, read = { repository.fetchClassStudents(classUid) }) {
+            _schoolClassStudents.value = it
         }
     }
 
@@ -2572,8 +2535,8 @@ class MeshMainViewModel(
     private val _selectedLessonForDetails = MutableStateFlow<LessonScheduleItem?>(null)
     val selectedLessonForDetails: StateFlow<LessonScheduleItem?> = _selectedLessonForDetails.asStateFlow()
 
-    private val _isLessonDetailsLoading = MutableStateFlow(false)
-    val isLessonDetailsLoading: StateFlow<Boolean> = _isLessonDetailsLoading.asStateFlow()
+    private val lessonRead = LatestUiRead()
+    val isLessonDetailsLoading: StateFlow<Boolean> = lessonRead.loading.asStateFlow()
 
     private val _selectedMarkLesson = MutableStateFlow<LessonScheduleItem?>(null)
     val selectedMarkLesson: StateFlow<LessonScheduleItem?> = _selectedMarkLesson.asStateFlow()
@@ -2581,14 +2544,14 @@ class MeshMainViewModel(
     private val _selectedMarkDetailed = MutableStateFlow<DetailedMarkResponseDTO?>(null)
     val selectedMarkDetailed: StateFlow<DetailedMarkResponseDTO?> = _selectedMarkDetailed.asStateFlow()
 
-    private val _isMarkDetailedLoading = MutableStateFlow(false)
-    val isMarkDetailedLoading: StateFlow<Boolean> = _isMarkDetailedLoading.asStateFlow()
+    private val markRead = LatestUiRead()
+    val isMarkDetailedLoading: StateFlow<Boolean> = markRead.loading.asStateFlow()
 
     private val _markSubjectRanks = MutableStateFlow<List<AcademicClassRankItem>>(emptyList())
     val markSubjectRanks: StateFlow<List<AcademicClassRankItem>> = _markSubjectRanks.asStateFlow()
 
-    private val _isMarkSubjectRanksLoading = MutableStateFlow(false)
-    val isMarkSubjectRanksLoading: StateFlow<Boolean> = _isMarkSubjectRanksLoading.asStateFlow()
+    private val markRankRead = LatestUiRead()
+    val isMarkSubjectRanksLoading: StateFlow<Boolean> = markRankRead.loading.asStateFlow()
 
     private fun applyLessonDetails(base: LessonScheduleItem, detailed: LessonScheduleItem?): LessonScheduleItem {
         if (detailed == null) return base
@@ -2616,71 +2579,48 @@ class MeshMainViewModel(
     }
 
     fun openLessonDetails(lesson: LessonScheduleItem) {
+        lessonRead.clear()
         _selectedLessonForDetails.value = lesson
         val parts = lesson.mergedLessons?.takeIf { it.size > 1 }
         if (parts != null) {
-            val partIds = parts.map { it.id.replace("ev_", "").substringBefore("_").toLongOrNull() }
-            if (partIds.any { it != null && it > 0 }) {
-                viewModelScope.launch {
-                    _isLessonDetailsLoading.value = true
-                    val enrichedParts = coroutineScope {
-                        parts.mapIndexed { idx, part ->
-                            async {
-                                val idLong = partIds[idx]
-                                val detailed = if (idLong != null && idLong > 0) {
-                                    repository.fetchLessonDetails(idLong, part.source)
-                                } else null
-                                applyLessonDetails(part, detailed)
-                            }
-                        }.awaitAll()
-                    }
-                    _selectedLessonForDetails.value = CollegeScheduleUtils.combineLessonPairDetails(
-                        parts = enrichedParts,
-                        pairNumber = lesson.lessonNumber
-                    )
-                    _isLessonDetailsLoading.value = false
+            val partIds = parts.map { WorkbookTimeUtils.parseScheduleLessonId(it.id) }
+            if (partIds.all { it == null }) return
+            lessonRead.load(viewModelScope, read = {
+                val enrichedParts = coroutineScope {
+                    parts.mapIndexed { idx, part ->
+                        async {
+                            val detailed = partIds[idx]?.let { repository.fetchLessonDetails(it, part.source) }
+                            applyLessonDetails(part, detailed)
+                        }
+                    }.awaitAll()
                 }
-            }
+                CollegeScheduleUtils.combineLessonPairDetails(enrichedParts, lesson.lessonNumber)
+            }) { _selectedLessonForDetails.value = it }
             return
         }
 
-        val lessonIdLong = lesson.id.replace("ev_", "").substringBefore("_").toLongOrNull()
-        if (lessonIdLong != null && lessonIdLong > 0) {
-            viewModelScope.launch {
-                _isLessonDetailsLoading.value = true
-                val detailed = repository.fetchLessonDetails(lessonIdLong)
-                if (detailed != null) {
-                    _selectedLessonForDetails.value = applyLessonDetails(lesson, detailed)
-                }
-                _isLessonDetailsLoading.value = false
-            }
+        val id = WorkbookTimeUtils.parseScheduleLessonId(lesson.id) ?: return
+        lessonRead.load(viewModelScope, read = { repository.fetchLessonDetails(id, lesson.source) }) {
+            if (it != null) _selectedLessonForDetails.value = applyLessonDetails(lesson, it)
         }
     }
 
     fun closeLessonDetails() {
+        lessonRead.clear()
         _selectedLessonForDetails.value = null
     }
 
     fun openMarkDetails(lesson: LessonScheduleItem) {
+        closeMarkDetails()
         _selectedMarkLesson.value = lesson
-        _selectedMarkDetailed.value = null
-        val targetMarkId = lesson.markId ?: lesson.id.replace("ev_", "").substringBefore("_").toLongOrNull()
-        viewModelScope.launch {
-            _isMarkSubjectRanksLoading.value = true
-            _isMarkDetailedLoading.value = true
-            try {
-                if (targetMarkId != null && targetMarkId > 0) {
-                    val detailed = repository.fetchMarkDetails(targetMarkId)
-                    _selectedMarkDetailed.value = detailed
-                }
-            } catch (_: Exception) {
-            } finally {
-                _isMarkDetailedLoading.value = false
+        // Lesson and mark IDs are different namespaces. A temporary lesson ID is not a mark ID.
+        lesson.markId?.takeIf { it > 0 }?.let { id ->
+            markRead.load(viewModelScope, read = { repository.fetchMarkDetails(id) }) {
+                _selectedMarkDetailed.value = it
             }
-
-            val ranks = repository.fetchLessonClassRank(lesson)
-            _markSubjectRanks.value = ranks
-            _isMarkSubjectRanksLoading.value = false
+        }
+        markRankRead.load(viewModelScope, read = { repository.fetchLessonClassRank(lesson) }) {
+            _markSubjectRanks.value = it
         }
     }
 
@@ -2692,8 +2632,9 @@ class MeshMainViewModel(
             date = mark.date,
             mark = mark.value.takeIf { it > 0 },
             rawMark = mark.rawValue,
-            isPoint = mark.isPoint,
+            isPoint = mark.isPointLike,
             pointDate = mark.pointDate,
+            marks = listOf(mark),
             markId = mark.id.toLongOrNull(),
             markWeight = mark.weight,
             markComment = mark.comment,
@@ -2706,6 +2647,8 @@ class MeshMainViewModel(
     }
 
     fun closeMarkDetails() {
+        markRead.clear()
+        markRankRead.clear()
         _selectedMarkLesson.value = null
         _selectedMarkDetailed.value = null
         _markSubjectRanks.value = emptyList()
@@ -2724,20 +2667,21 @@ class MeshMainViewModel(
     private val _selectedHomeworkForDetails = MutableStateFlow<ru.mesh.expressive.data.model.HomeworkItem?>(null)
     val selectedHomeworkForDetails: StateFlow<ru.mesh.expressive.data.model.HomeworkItem?> = _selectedHomeworkForDetails.asStateFlow()
 
-    private val _isLoadingHomeworkMaterials = MutableStateFlow(false)
-    val isLoadingHomeworkMaterials: StateFlow<Boolean> = _isLoadingHomeworkMaterials.asStateFlow()
+    private val homeworkRead = LatestUiRead()
+    val isLoadingHomeworkMaterials: StateFlow<Boolean> = homeworkRead.loading.asStateFlow()
+
+    private data class HomeworkMaterials(
+        val lessonId: Long?,
+        val files: List<LessonMaterialItem>,
+        val tests: List<LessonMaterialItem>,
+        val fetched: Boolean
+    )
 
     private fun findLessonIdInSchedule(homework: ru.mesh.expressive.data.model.HomeworkItem): Long? {
         val targetDate = homework.rawTargetDate.ifBlank { homework.rawDueDate }.substringBefore("T")
-        val candidates = if (targetDate.isNotBlank()) weekSchedule.value[targetDate].orEmpty() else emptyList()
-        val matched = candidates.firstOrNull {
-            it.subject.equals(homework.subject, ignoreCase = true)
-        } ?: weekSchedule.value.values.flatten().firstOrNull {
-            it.subject.equals(homework.subject, ignoreCase = true) &&
-                !it.homework.isNullOrBlank() &&
-                it.homework.trim() == homework.description.trim()
-        }
-        return matched?.id?.toLongOrNull()
+        val candidates = if (targetDate.isNotBlank()) weekSchedule.value[targetDate].orEmpty()
+            else weekSchedule.value.values.flatten()
+        return matchHomeworkLessonId(homework, candidates, targetDate.isNotBlank())
     }
 
     fun openHomeworkDetails(
@@ -2758,6 +2702,7 @@ class MeshMainViewModel(
             )
         } else homework
 
+        homeworkRead.clear()
         _selectedHomeworkForDetails.value = normalizedHomework
         val directLessonId = normalizedHomework.lessonId?.takeIf { it > 0L }
         val initialLessonId = directLessonId ?: findLessonIdInSchedule(normalizedHomework)
@@ -2779,87 +2724,81 @@ class MeshMainViewModel(
         val canLoadDateRange = initialLessonId == null && targetDate.length == 10 &&
             (normalizedHomework.hasDigitalTest || normalizedHomework.materialsCount > 0 || !normalizedHomework.materialRefs.isNullOrEmpty() || hasMisclassifiedTestInFiles)
         if (needsMaterialsFetch && ((initialLessonId != null && initialLessonId > 0) || hasMaterialRefs || canLoadDateRange || hasMisclassifiedTestInFiles)) {
-            _isLoadingHomeworkMaterials.value = true
-            viewModelScope.launch {
-                try {
-                    var lessonId = initialLessonId
-                    if (lessonId == null && targetDate.length == 10) {
-                        val loaded = repository.loadScheduleForDateRange(targetDate, targetDate)
-                        if (loaded) {
-                            lessonId = findLessonIdInSchedule(normalizedHomework)
-                        }
+            homeworkRead.load(viewModelScope, read = {
+                var lessonId = initialLessonId
+                if (lessonId == null && targetDate.length == 10) {
+                    val loaded = repository.loadScheduleForDateRange(targetDate, targetDate)
+                    if (loaded) {
+                        lessonId = findLessonIdInSchedule(normalizedHomework)
                     }
+                }
 
-                    var resolvedFiles = if (forceRefresh || hasMisclassifiedTestInFiles) emptyList() else normalizedHomework.teacherFiles
-                    var resolvedTests = if (forceRefresh || hasUnenrichedTestUrl) emptyList() else normalizedHomework.testMaterials
-                    var fetchedFromServer = false
+                var resolvedFiles = if (forceRefresh || hasMisclassifiedTestInFiles) emptyList() else normalizedHomework.teacherFiles
+                var resolvedTests = if (forceRefresh || hasUnenrichedTestUrl) emptyList() else normalizedHomework.testMaterials
+                var fetchedFromServer = false
 
-                    if (lessonId != null && lessonId > 0) {
-                        val detailed = repository.fetchLessonDetails(lessonId)
-                        if (detailed != null) {
-                            fetchedFromServer = true
-                            resolvedFiles = detailed.fileMaterials
-                            if (detailed.testMaterials.isNotEmpty()) resolvedTests = detailed.testMaterials
-                        }
+                if (lessonId != null && lessonId > 0) {
+                    val detailed = repository.fetchLessonDetails(lessonId)
+                    if (detailed != null) {
+                        fetchedFromServer = true
+                        resolvedFiles = detailed.fileMaterials
+                        if (detailed.testMaterials.isNotEmpty()) resolvedTests = detailed.testMaterials
                     }
+                }
 
-                    if (!normalizedHomework.materialRefs.isNullOrEmpty() &&
-                        (resolvedTests.isEmpty() || forceRefresh || hasMisclassifiedTestInFiles || hasUnenrichedTestUrl)
-                    ) {
-                        val (hwFiles, hwTests) = repository.fetchHomeworkMaterials(normalizedHomework)
-                        if (hwFiles.isNotEmpty() || hwTests.isNotEmpty()) {
-                            fetchedFromServer = true
-                        }
-                        if (hwFiles.isNotEmpty()) {
-                            resolvedFiles = (resolvedFiles + hwFiles).distinctBy { "${it.title}_${it.url}" }
-                        }
-                        if (hwTests.isNotEmpty()) {
-                            resolvedTests = (hwTests + resolvedTests).distinctBy { "${it.title}_${it.url}" }
-                        }
+                if (!normalizedHomework.materialRefs.isNullOrEmpty() &&
+                    (resolvedTests.isEmpty() || forceRefresh || hasMisclassifiedTestInFiles || hasUnenrichedTestUrl)
+                ) {
+                    val (hwFiles, hwTests) = repository.fetchHomeworkMaterials(normalizedHomework)
+                    if (hwFiles.isNotEmpty() || hwTests.isNotEmpty()) {
+                        fetchedFromServer = true
                     }
+                    if (hwFiles.isNotEmpty()) {
+                        resolvedFiles = (resolvedFiles + hwFiles).distinctBy { "${it.title}_${it.url}" }
+                    }
+                    if (hwTests.isNotEmpty()) {
+                        resolvedTests = (hwTests + resolvedTests).distinctBy { "${it.title}_${it.url}" }
+                    }
+                }
 
-                    val (finalFiles, finalTests) = ru.mesh.expressive.data.repository.partitionTestAndFileMaterials(
-                        resolvedFiles,
-                        resolvedTests
+                val (finalFiles, finalTests) = ru.mesh.expressive.data.repository.partitionTestAndFileMaterials(
+                    resolvedFiles,
+                    resolvedTests
+                )
+
+                HomeworkMaterials(lessonId, finalFiles, finalTests, fetchedFromServer)
+            }) { (lessonId, finalFiles, finalTests, fetchedFromServer) ->
+                if (fetchedFromServer || finalFiles.isNotEmpty() || finalTests.isNotEmpty() || hasMisclassifiedTestInFiles) {
+                    val firstTestUrl = finalTests.firstOrNull { !it.url.isNullOrBlank() }?.url
+                    repository.updateHomeworkWithMaterials(
+                        homeworkId = normalizedHomework.id,
+                        lessonId = lessonId,
+                        fileMaterials = finalFiles,
+                        testMaterials = finalTests,
+                        digitalTestUrl = firstTestUrl,
+                        replaceFiles = fetchedFromServer || hasMisclassifiedTestInFiles
                     )
-
-                    if (fetchedFromServer || finalFiles.isNotEmpty() || finalTests.isNotEmpty() || hasMisclassifiedTestInFiles) {
-                        val firstTestUrl = finalTests.firstOrNull { !it.url.isNullOrBlank() }?.url
-                        repository.updateHomeworkWithMaterials(
-                            homeworkId = normalizedHomework.id,
-                            lessonId = lessonId,
-                            fileMaterials = finalFiles,
-                            testMaterials = finalTests,
-                            digitalTestUrl = firstTestUrl,
-                            replaceFiles = fetchedFromServer || hasMisclassifiedTestInFiles
+                    val current = _selectedHomeworkForDetails.value
+                    if (current?.id == normalizedHomework.id) {
+                        val mergedTests = finalTests.ifEmpty { current.testMaterials }
+                        val mergedFiles = if (fetchedFromServer || hasMisclassifiedTestInFiles) finalFiles else finalFiles.ifEmpty { current.teacherFiles }
+                        val (safeFiles, safeTests) = ru.mesh.expressive.data.repository.partitionTestAndFileMaterials(mergedFiles, mergedTests)
+                        _selectedHomeworkForDetails.value = current.copy(
+                            lessonId = current.lessonId ?: lessonId,
+                            teacherFiles = safeFiles,
+                            testMaterials = safeTests,
+                            hasDigitalTest = current.hasDigitalTest || safeTests.isNotEmpty(),
+                            digitalTestUrl = firstTestUrl ?: safeTests.firstOrNull { !it.url.isNullOrBlank() }?.url ?: current.digitalTestUrl,
+                            materialsCount = maxOf(current.materialsCount, safeFiles.size + safeTests.size)
                         )
-                        val current = _selectedHomeworkForDetails.value
-                        if (current?.id == normalizedHomework.id) {
-                            val mergedTests = finalTests.ifEmpty { current.testMaterials }
-                            val mergedFiles = if (fetchedFromServer || hasMisclassifiedTestInFiles) finalFiles else finalFiles.ifEmpty { current.teacherFiles }
-                            val (safeFiles, safeTests) = ru.mesh.expressive.data.repository.partitionTestAndFileMaterials(mergedFiles, mergedTests)
-                            _selectedHomeworkForDetails.value = current.copy(
-                                lessonId = current.lessonId ?: lessonId,
-                                teacherFiles = safeFiles,
-                                testMaterials = safeTests,
-                                hasDigitalTest = current.hasDigitalTest || safeTests.isNotEmpty(),
-                                digitalTestUrl = firstTestUrl ?: safeTests.firstOrNull { !it.url.isNullOrBlank() }?.url ?: current.digitalTestUrl,
-                                materialsCount = maxOf(current.materialsCount, safeFiles.size + safeTests.size)
-                            )
-                        }
                     }
-                } catch (_: Exception) {
-                } finally {
-                    _isLoadingHomeworkMaterials.value = false
                 }
             }
-        } else {
-            _isLoadingHomeworkMaterials.value = false
         }
     }
 
     fun closeHomeworkDetails() {
-        _isLoadingHomeworkMaterials.value = false
+        homeworkRead.clear()
         _selectedHomeworkForDetails.value = null
     }
 
@@ -2879,17 +2818,42 @@ class MeshMainViewModel(
     private val _isAttachmentUploading = MutableStateFlow(false)
     val isAttachmentUploading: StateFlow<Boolean> = _isAttachmentUploading.asStateFlow()
 
-    fun uploadHomeworkAttachment(homeworkEntryStudentId: Long, fileUriOrPath: String) {
-        // Handled via repository if needed
+    fun uploadHomeworkAttachment(homeworkEntryStudentId: Long, file: ru.mesh.expressive.ui.platform.PickedFile) {
+        changeHomeworkAttachment(homeworkEntryStudentId, "прикрепить") {
+            uploadPickedHomeworkFile(_selectedHomeworkForDetails.value, homeworkEntryStudentId, file) { id, bytes, name, mime ->
+                repository.uploadHomeworkAttachment(id, bytes, name, mime)
+            }
+        }
     }
 
     fun deleteHomeworkAttachment(homeworkEntryStudentId: Long, fileId: Long) {
-        viewModelScope.launch {
+        if (fileId <= 0L) return
+        changeHomeworkAttachment(homeworkEntryStudentId, "удалить") {
             repository.deleteHomeworkAttachment(homeworkEntryStudentId, fileId)
-            val updated = homeworkList.value
-                .find { it.homeworkEntryStudentId == homeworkEntryStudentId }
-            if (updated != null) {
-                _selectedHomeworkForDetails.value = updated
+        }
+    }
+
+    private fun changeHomeworkAttachment(entryId: Long, action: String, request: suspend () -> Boolean) {
+        if (_isAttachmentUploading.value || entryId <= 0L ||
+            _selectedHomeworkForDetails.value?.homeworkEntryStudentId != entryId
+        ) return
+        _isAttachmentUploading.value = true
+        viewModelScope.launch {
+            try {
+                if (!request()) {
+                    showPlatformToast("Не удалось $action файл. Проверьте список файлов.")
+                } else if (_selectedHomeworkForDetails.value?.homeworkEntryStudentId == entryId) {
+                    _selectedHomeworkForDetails.value = mergeHomeworkAttachments(
+                        _selectedHomeworkForDetails.value, homeworkList.value
+                    )
+                    showPlatformToast(if (action == "прикрепить") "Файл прикреплён" else "Файл удалён")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                showPlatformToast("Не удалось $action файл. Проверьте список файлов.")
+            } finally {
+                _isAttachmentUploading.value = false
             }
         }
     }
@@ -3144,21 +3108,22 @@ class MeshMainViewModel(
 
     fun openTournamentDetail(item: TournamentUiItem) {
         _selectedTournamentDetail.value = item
-        viewModelScope.launch {
-            _isTournamentDetailLoading.value = true
-            tournamentsRepository.loadTournamentDetail(item.id, isFemale = false)
-                .onSuccess { payload ->
-                    _selectedTournamentDetail.value = payload.tournament
-                    _selectedTournamentParticipants.value = payload.participants
-                    _tournaments.value = _tournaments.value.map {
-                        if (it.id == payload.tournament.id) payload.tournament else it
-                    }
-                }
-            _isTournamentDetailLoading.value = false
+        _selectedTournamentParticipants.value = emptyList()
+        tournamentRead.load(viewModelScope, read = {
+            tournamentsRepository.loadTournamentDetail(item.id, isFemale = false).getOrThrow()
+        }, onFailure = {
+            _tournamentsError.value = "Не удалось загрузить данные турнира"
+        }) { payload ->
+            _selectedTournamentDetail.value = payload.tournament
+            _selectedTournamentParticipants.value = payload.participants
+            _tournaments.value = _tournaments.value.map {
+                if (it.id == payload.tournament.id) payload.tournament else it
+            }
         }
     }
 
     fun clearSelectedTournament() {
+        tournamentRead.clear()
         _selectedTournamentDetail.value = null
         _selectedTournamentParticipants.value = emptyList()
     }
@@ -3393,7 +3358,7 @@ class MeshMainViewModel(
         _downloadStatusMessage.value = null
     }
 
-    fun downloadAttachment(url: String, fileName: String, openAfterDownload: Boolean = false) {
+    fun downloadAttachment(url: String, fileName: String, openAfterDownload: Boolean = false): Job =
         viewModelScope.launch {
             _isDownloadingFile.value = true
             _currentlyDownloadingUrl.value = url
@@ -3413,13 +3378,15 @@ class MeshMainViewModel(
                         showPlatformToast("Файл сохранен: ${result.fileName}")
                     }
                 }
+                PlatformDownloadResult.OpenedExternally -> {
+                    _downloadStatusMessage.value = "Ссылка передана системе. Сохраните файл в открывшемся приложении."
+                }
                 is PlatformDownloadResult.Error -> {
                     _downloadStatusMessage.value = "Ошибка: ${result.message}"
                     showPlatformToast("Ошибка: ${result.message}")
                 }
             }
         }
-    }
 
     private val _isUploadingWorkPhoto = MutableStateFlow(false)
     val isUploadingWorkPhoto: StateFlow<Boolean> = _isUploadingWorkPhoto.asStateFlow()
@@ -3480,14 +3447,14 @@ class MeshMainViewModel(
     private val _selectedPrepExamDetail = MutableStateFlow<EgeOgeSubjectDetailDTO?>(null)
     val selectedPrepExamDetail: StateFlow<EgeOgeSubjectDetailDTO?> = _selectedPrepExamDetail.asStateFlow()
 
-    private val _isPrepDetailLoading = MutableStateFlow(false)
-    val isPrepDetailLoading: StateFlow<Boolean> = _isPrepDetailLoading.asStateFlow()
+    private val prepRead = LatestUiRead()
+    val isPrepDetailLoading: StateFlow<Boolean> = prepRead.loading.asStateFlow()
 
     private val _selectedTaskMaterials = MutableStateFlow<EgeOgeTaskMaterialsDTO?>(null)
     val selectedTaskMaterials: StateFlow<EgeOgeTaskMaterialsDTO?> = _selectedTaskMaterials.asStateFlow()
 
-    private val _isTaskMaterialsLoading = MutableStateFlow(false)
-    val isTaskMaterialsLoading: StateFlow<Boolean> = _isTaskMaterialsLoading.asStateFlow()
+    private val taskRead = LatestUiRead()
+    val isTaskMaterialsLoading: StateFlow<Boolean> = taskRead.loading.asStateFlow()
 
     fun refreshExams() {
         viewModelScope.launch {
@@ -3508,41 +3475,27 @@ class MeshMainViewModel(
     }
 
     fun loadPrepExamTasks(examId: Long) {
-        viewModelScope.launch {
-            _isPrepDetailLoading.value = true
-            _selectedPrepExamDetail.value = null
-            try {
-                _selectedPrepExamDetail.value = repository.fetchExamTasks(examId)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-            } finally {
-                _isPrepDetailLoading.value = false
-            }
+        clearPrepExamDetail()
+        prepRead.load(viewModelScope, read = { repository.fetchExamTasks(examId) }) {
+            _selectedPrepExamDetail.value = it
         }
     }
 
     fun clearPrepExamDetail() {
+        prepRead.clear()
         _selectedPrepExamDetail.value = null
-        _selectedTaskMaterials.value = null
+        clearPrepTaskMaterials()
     }
 
     fun loadPrepTaskMaterials(examId: Long, taskId: Long) {
-        viewModelScope.launch {
-            _isTaskMaterialsLoading.value = true
-            _selectedTaskMaterials.value = null
-            try {
-                _selectedTaskMaterials.value = repository.fetchTaskMaterials(examId, taskId)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-            } finally {
-                _isTaskMaterialsLoading.value = false
-            }
+        _selectedTaskMaterials.value = null
+        taskRead.load(viewModelScope, read = { repository.fetchTaskMaterials(examId, taskId) }) {
+            _selectedTaskMaterials.value = it
         }
     }
 
     fun clearPrepTaskMaterials() {
+        taskRead.clear()
         _selectedTaskMaterials.value = null
     }
 
@@ -3553,8 +3506,8 @@ class MeshMainViewModel(
     private val _selectedPortfolioDetail = MutableStateFlow<PortfolioItemDetailDTO?>(null)
     val selectedPortfolioDetail: StateFlow<PortfolioItemDetailDTO?> = _selectedPortfolioDetail.asStateFlow()
 
-    private val _isPortfolioDetailLoading = MutableStateFlow(false)
-    val isPortfolioDetailLoading: StateFlow<Boolean> = _isPortfolioDetailLoading.asStateFlow()
+    private val portfolioRead = LatestUiRead()
+    val isPortfolioDetailLoading: StateFlow<Boolean> = portfolioRead.loading.asStateFlow()
 
     suspend fun refreshPortfolioSuspend() {
         repository.refreshPortfolio()
@@ -3562,21 +3515,14 @@ class MeshMainViewModel(
     }
 
     fun loadPortfolioItemDetail(entityType: String, id: Long) {
-        viewModelScope.launch {
-            _isPortfolioDetailLoading.value = true
-            _selectedPortfolioDetail.value = null
-            try {
-                _selectedPortfolioDetail.value = repository.fetchPortfolioItemDetail(entityType, id)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-            } finally {
-                _isPortfolioDetailLoading.value = false
-            }
+        _selectedPortfolioDetail.value = null
+        portfolioRead.load(viewModelScope, read = { repository.fetchPortfolioItemDetail(entityType, id) }) {
+            _selectedPortfolioDetail.value = it
         }
     }
 
     fun clearPortfolioItemDetail() {
+        portfolioRead.clear()
         _selectedPortfolioDetail.value = null
     }
 
@@ -3616,7 +3562,7 @@ class MeshMainViewModel(
             _isAttestationPdfDownloading.value = true
             try {
                 val url = "https://school.mos.ru/api/college/v1/attestation/pdf"
-                downloadAttachment(url, "attestation.pdf", openAfterDownload = true)
+                downloadAttachment(url, "attestation.pdf", openAfterDownload = true).join()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {

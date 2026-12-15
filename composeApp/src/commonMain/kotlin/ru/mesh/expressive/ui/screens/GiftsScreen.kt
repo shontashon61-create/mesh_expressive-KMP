@@ -33,6 +33,8 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import ru.mesh.expressive.ui.platform.showPlatformToast
 import ru.mesh.expressive.data.model.RewardItem
+import ru.mesh.expressive.data.model.ProfileRewardItem
+import ru.mesh.expressive.data.model.PersonSearchItem
 import ru.mesh.expressive.data.model.WorkExecutionStatus
 import ru.mesh.expressive.ui.components.ExpressiveEmptyState
 import ru.mesh.expressive.ui.components.ExpressivePullToRefreshBox
@@ -42,6 +44,19 @@ import ru.mesh.expressive.ui.components.M3WavyProgressIndicator
 import ru.mesh.expressive.ui.components.cardBackdropBlur
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
+
+// Archived and local feed items can still include the sender of a private gift.
+internal fun ProfileRewardItem.forGiftDisplay(): ProfileRewardItem =
+    if (sendingMode.equals("PRIVATE", ignoreCase = true)) copy(from = null) else this
+
+internal fun PersonSearchItem?.matchesGiftOwner(pid: Long, gamificationId: String?): Boolean {
+    if (this == null) return false
+    if (id > 0L && pid > 0L) return id == pid
+    return !gamificationId.isNullOrBlank() && this.gamificationId.equals(gamificationId, ignoreCase = true)
+}
+
+internal fun levelProgress(current: Int, next: Int): Float =
+    if (next > 0) (current.toFloat() / next).coerceIn(0f, 1f) else 0f
 
 enum class GiftsTabMode(val label: String) {
     SHOWCASE("Витрина"),
@@ -69,7 +84,8 @@ fun GiftsScreen(
 
     val gamification by viewModel.gamificationProfile.collectAsState()
     val rewards by viewModel.rewards.collectAsState()
-    val profileRewards by viewModel.profileRewards.collectAsState()
+    val schoolFeed by viewModel.profileRewards.collectAsState()
+    val profileRewards = remember(schoolFeed) { schoolFeed.map { it.forGiftDisplay() } }
     val works by viewModel.works.collectAsState()
     val hideCompletedQuests by viewModel.hideCompletedQuests.collectAsState()
     val displayedWorks = remember(works, hideCompletedQuests) {
@@ -81,7 +97,8 @@ fun GiftsScreen(
     val isAutoCompleting by viewModel.isAutoCompleting.collectAsState()
     val busyWorkId by viewModel.busyWorkId.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
-    val customFeed by viewModel.customFeedItems.collectAsState()
+    val userFeed by viewModel.customFeedItems.collectAsState()
+    val customFeed = remember(userFeed) { userFeed?.map { it.forGiftDisplay() } }
     val isFeedLoading by viewModel.isFeedLoading.collectAsState()
 
     var activeTab by remember { mutableStateOf(GiftsTabMode.SHOWCASE) }
@@ -115,28 +132,20 @@ fun GiftsScreen(
     val uncompletedWorksCount = works.count { !it.isCompleted }
     val readyToClaimCount = works.count { it.status == WorkExecutionStatus.PENDING }
 
-    val myPid = gamification.id ?: studentProfile.personId
-    val myFirstName = studentProfile.firstName
-    val myLastName = studentProfile.lastName
+    val myPid = gamification.id?.takeIf { it > 0 } ?: studentProfile.personId
     val myGamifId = gamification.gamificationId
 
-    val filteredFeed = remember(profileRewards, customFeed, feedFilter, selectedPersonPid, customPidText, myPid, myFirstName, myLastName, myGamifId) {
+    val filteredFeed = remember(profileRewards, customFeed, feedFilter, selectedPersonPid, customPidText, myPid, myGamifId) {
         when (feedFilter) {
             FeedFilterMode.ALL_SCHOOL -> profileRewards
             FeedFilterMode.MINE -> {
                 customFeed ?: profileRewards.filter { item ->
-                    val fromMe = (myPid > 0 && item.from?.id == myPid) ||
-                            (myFirstName.isNotBlank() && item.from?.firstName.equals(myFirstName, ignoreCase = true)) ||
-                            (!myGamifId.isNullOrBlank() && item.from?.gamificationId.equals(myGamifId, ignoreCase = true))
-                    val toMe = (myPid > 0 && item.to?.id == myPid) ||
-                            (myFirstName.isNotBlank() && item.to?.firstName.equals(myFirstName, ignoreCase = true)) ||
-                            (!myGamifId.isNullOrBlank() && item.to?.gamificationId.equals(myGamifId, ignoreCase = true))
-                    fromMe || toMe
+                    item.from.matchesGiftOwner(myPid, myGamifId) || item.to.matchesGiftOwner(myPid, myGamifId)
                 }
             }
             FeedFilterMode.BY_PERSON -> {
                 if (customFeed != null) {
-                    customFeed!!
+                    customFeed
                 } else {
                     val manualPid = customPidText.trim().toLongOrNull()
                     val targetPid = selectedPersonPid ?: manualPid
@@ -259,7 +268,7 @@ fun GiftsScreen(
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         M3WavyProgressIndicator(
-                            progress = (gamification.currentXp.toFloat() / gamification.nextLevelXp.toFloat()).coerceIn(0f, 1f),
+                            progress = levelProgress(gamification.currentXp, gamification.nextLevelXp),
                             color = MaterialTheme.colorScheme.primary,
                             trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
                         )
@@ -720,7 +729,7 @@ fun GiftsScreen(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        text = "Разблокирует неограниченную отправку подарков",
+                                        text = "Меняет только отображение баланса. Для отправки нужны реальные звёзды.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -817,7 +826,7 @@ fun GiftsScreen(
                                                     selectedPersonPid = null
                                                     customPidText = ""
                                                 },
-                                                label = { Text("Все") },
+                                                label = { Text("Сбросить") },
                                                 shape = PillShape
                                             )
 
@@ -972,7 +981,7 @@ fun GiftsScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
 
-                                            if (gift.sendingMode == "PRIVATE") {
+                                            if (gift.sendingMode.equals("PRIVATE", ignoreCase = true)) {
                                                 Spacer(modifier = Modifier.width(8.dp))
                                                 Surface(
                                                     shape = PillShape,

@@ -5,8 +5,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import org.jetbrains.skia.Image
-import platform.Foundation.NSURL
-import platform.UIKit.UIApplication
+import ru.mesh.expressive.util.platformOpenUrl
 
 @Composable
 actual fun InitPlatformUi() {
@@ -18,8 +17,7 @@ actual fun showPlatformToast(message: String) {
 }
 
 actual fun openExternalUrl(url: String) {
-    val nsUrl = NSURL.URLWithString(url) ?: return
-    UIApplication.sharedApplication.openURL(nsUrl)
+    if (!platformOpenUrl(url)) PlatformMessages.emit("Некорректная ссылка")
 }
 
 @Composable

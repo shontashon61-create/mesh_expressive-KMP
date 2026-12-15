@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -390,7 +391,7 @@ fun WallpaperCropDialog(
                                     contentDescription = null,
                                     contentScale = ContentScale.FillBounds,
                                     modifier = Modifier
-                                        .size(baseWidthDp, baseHeightDp)
+                                        .requiredSize(baseWidthDp, baseHeightDp)
                                         .graphicsLayer {
                                             scaleX = scale
                                             scaleY = scale

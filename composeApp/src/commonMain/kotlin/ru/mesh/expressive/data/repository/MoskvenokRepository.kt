@@ -24,7 +24,8 @@ data class MoskvenokSnapshot(
     val docName: String = "Москвёнок",
     val fields: List<Pair<String, String>> = emptyList(),
     val barcodePayload: String? = null,
-    val validTimeMs: Long = 0L
+    val validTimeMs: Long = 0L,
+    val receivedAtMs: Long = 0L
 )
 
 data class MoskvenokUiState(
@@ -122,7 +123,8 @@ class MoskvenokRepository(
             docName = document.docName?.trim().orEmpty().ifBlank { "Москвёнок" },
             fields = MoskvenokApi.currentFields(document),
             barcodePayload = MoskvenokApi.barcodePayload(document),
-            validTimeMs = MoskvenokApi.validTimeMs(document)
+            validTimeMs = MoskvenokApi.validTimeMs(document),
+            receivedAtMs = kotlinx.datetime.Clock.System.now().toEpochMilliseconds()
         )
 
     /**

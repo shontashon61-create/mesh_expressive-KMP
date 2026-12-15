@@ -42,6 +42,7 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import org.json.JSONArray
 import org.json.JSONObject
+import ru.mesh.expressive.ui.platform.writePublishedFile
 import ru.mesh.expressive.ui.theme.ExpressiveBottomSheetShape
 import ru.mesh.expressive.ui.theme.MeshExpressiveTheme
 import ru.mesh.expressive.ui.theme.expressiveSheetSegmentShape
@@ -599,6 +600,7 @@ private fun saveCdzImagesToGallery(
             val mime = when (img.fileName.substringAfterLast('.', "").lowercase()) {
                 "jpg", "jpeg" -> "image/jpeg"
                 "webp" -> "image/webp"
+                "gif" -> "image/gif"
                 else -> "image/png"
             }
             val values = ContentValues().apply {
@@ -606,20 +608,12 @@ private fun saveCdzImagesToGallery(
                 put(MediaStore.Images.Media.MIME_TYPE, mime)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MeshExpressive")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
             }
-            val outUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: continue
-            resolver.openOutputStream(outUri)?.use { out ->
-                resolver.openInputStream(img.uri)?.use { input ->
-                    input.copyTo(out)
+            resolver.writePublishedFile(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) { out ->
+                checkNotNull(resolver.openInputStream(img.uri)).use { input ->
+                    check(input.copyTo(out) > 0L)
                 }
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Images.Media.IS_PENDING, 0)
-                }
-                resolver.update(outUri, doneValues, null, null)
             }
             saved++
         } catch (_: Exception) {

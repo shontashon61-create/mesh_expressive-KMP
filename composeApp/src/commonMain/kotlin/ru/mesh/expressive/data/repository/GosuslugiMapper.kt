@@ -203,7 +203,7 @@ object GosuslugiMapper {
     fun mapAttendance(lessons: List<EpguLessonDto>): AttendanceSummary {
         val activeLessons = lessons.filter { it.active != false }
         val grouped = activeLessons
-            .filter { !it.skippingId.isNullOrBlank() }
+            .filter { !it.skippingId.isNullOrBlank() && it.typeValue != 4 }
             .groupBy { extractDate(it.skipDate ?: it.startDatetime) }
             .filterKeys { it.isNotBlank() }
         val dayRecords = grouped.entries.sortedByDescending { it.key }.map { (date, skipped) ->
@@ -243,11 +243,11 @@ object GosuslugiMapper {
         return AttendanceSummary(
             totalLessons = totalLessons,
             attendedLessons = attendedLessons,
-            excusedAbsences = dayRecords.count { it.isExcused },
-            unexcusedAbsences = dayRecords.count { !it.isExcused },
+            excusedAbsences = dayRecords.sumOf { day -> day.missedLessons.count { it.isExcused } },
+            unexcusedAbsences = dayRecords.sumOf { day -> day.missedLessons.count { !it.isExcused } },
             percentage = pct,
             totalAbsenceLessons = totalSkipped,
-            illnessAbsences = dayRecords.count { it.hasIllness },
+            illnessAbsences = grouped.values.sumOf { day -> day.count { it.typeValue == 1 } },
             days = dayRecords
         )
     }
@@ -384,7 +384,7 @@ object GosuslugiMapper {
                     }
                 }
                 val testMaterials = lessonHws.flatMap { hw ->
-                    hw.additionalContent.orEmpty().map { mat ->
+                    hw.additionalContent.orEmpty().filter { it.active != false }.map { mat ->
                         LessonMaterialItem(
                             title = mat.materialName ?: "Материал",
                             typeName = "Материал",
@@ -463,7 +463,7 @@ object GosuslugiMapper {
                     url = att.link.orEmpty()
                 )
             }
-            val materials = dto.additionalContent.orEmpty().map { mat ->
+            val materials = dto.additionalContent.orEmpty().filter { it.active != false }.map { mat ->
                 LessonMaterialItem(
                     title = mat.materialName ?: "Материал",
                     typeName = "Материал",
@@ -708,7 +708,7 @@ object GosuslugiMapper {
     ): List<PeriodScheduleItemDTO> {
         val periods = classes.maxByOrNull { it.academYear ?: 0 }?.periods.orEmpty()
         val explicitVacationRanges = periods.filter {
-            it.periodTypeValue?.contains("каникул", ignoreCase = true) == true
+            it.periodIsStudy == false || it.periodTypeValue?.contains("каникул", ignoreCase = true) == true
         }.mapNotNull { p ->
             val s = extractDate(p.periodStartDate)
             val e = extractDate(p.periodEndDate)
@@ -716,7 +716,7 @@ object GosuslugiMapper {
         }
 
         val studyRanges = periods.filter {
-            (it.periodIsStudy == false || it.periodIsStudy == null) &&
+            it.periodIsStudy != false &&
                 it.periodTypeValue?.contains("каникул", ignoreCase = true) != true
         }.mapNotNull { p ->
             val s = extractDate(p.periodStartDate)

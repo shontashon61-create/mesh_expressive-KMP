@@ -549,10 +549,12 @@ fun DesktopTopBar(
     var isSearchFocused by remember { mutableStateOf(false) }
     var narrowSearchOpen by remember { mutableStateOf(false) }
 
+    var pendingSearchFocus by remember { mutableStateOf(false) }
+
     LaunchedEffect(searchFocusRequestCounter) {
         if (searchFocusRequestCounter > 0 && showSearch) {
             narrowSearchOpen = true
-            focusRequester.requestFocus()
+            pendingSearchFocus = true
         }
     }
 
@@ -585,7 +587,7 @@ fun DesktopTopBar(
         val barWidth = maxWidth
         val isNarrowBar = barWidth < 540.dp
         val showSearchPill = !isNarrowBar || narrowSearchOpen
-        val hideTitleForSearch = isNarrowBar && narrowSearchOpen
+        val hideTitleForSearch = showSearch && isNarrowBar && narrowSearchOpen
 
         Row(
             modifier = Modifier
@@ -670,7 +672,10 @@ fun DesktopTopBar(
             if (showSearch) {
                 if (!showSearchPill) {
                     Surface(
-                        onClick = { narrowSearchOpen = true },
+                        onClick = {
+                            narrowSearchOpen = true
+                            pendingSearchFocus = true
+                        },
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier.size(40.dp)
@@ -743,6 +748,13 @@ fun DesktopTopBar(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                }
+                                // In compact mode the field only exists after the next composition.
+                                LaunchedEffect(pendingSearchFocus) {
+                                    if (pendingSearchFocus) {
+                                        focusRequester.requestFocus()
+                                        pendingSearchFocus = false
+                                    }
                                 }
                                 BasicTextField(
                                     value = searchQuery,

@@ -32,10 +32,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.datetime.Clock
-import kotlinx.datetime.Instant
+import ru.mesh.expressive.data.repository.remainingSeconds
+import ru.mesh.expressive.data.repository.withExpiryAtReceipt
 import kotlinx.datetime.LocalDate
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import ru.mesh.expressive.data.remote.StudentCardDTO
@@ -62,8 +60,6 @@ fun StudentCardScreen(
     val isLoading by viewModel.isCollegeStudentCardLoading.collectAsState()
     val isNotFound by viewModel.collegeStudentCardNotFound.collectAsState()
     val error by viewModel.collegeStudentCardError.collectAsState()
-    var isManualRefreshing by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         if (card == null && !isNotFound && !isLoading) {
@@ -78,22 +74,13 @@ fun StudentCardScreen(
         card = card,
         qr = qr,
         isLoading = isLoading,
-        isManualRefreshing = isManualRefreshing,
+        isManualRefreshing = isLoading && card != null,
         isNotFound = isNotFound,
         error = error,
         onRefresh = {
-            if (!isManualRefreshing) {
-                scope.launch {
-                    isManualRefreshing = true
-                    try {
-                        withTimeoutOrNull(8000L) {
-                            viewModel.loadCollegeStudentCard(forceRefresh = true)
-                            viewModel.refreshCollegeStudentCardQr()
-                        }
-                    } finally {
-                        isManualRefreshing = false
-                    }
-                }
+            if (!isLoading) {
+                viewModel.loadCollegeStudentCard(forceRefresh = true)
+                viewModel.refreshCollegeStudentCardQr()
             }
         },
         onRefreshQr = { viewModel.refreshCollegeStudentCardQr() },
@@ -499,16 +486,18 @@ private fun StudentCardQrSection(
     onOpenVerifyUrl: (String) -> Unit,
     onCopyVerifyUrl: (String) -> Unit
 ) {
-    val bitmap = remember(qr?.qrCode) { decodeQrBitmap(qr?.qrCode) }
     var remainingSeconds by remember(qr?.expiresAt, qr?.ttlSeconds) {
-        mutableIntStateOf(computeRemainingSeconds(qr?.expiresAt, qr?.ttlSeconds))
+        mutableIntStateOf(qr.remainingSeconds())
     }
 
+    val expired = qr != null && remainingSeconds <= 0
+    val bitmap = remember(qr?.qrCode, expired) { if (expired) null else decodeQrBitmap(qr?.qrCode) }
+
     LaunchedEffect(qr?.expiresAt, qr?.ttlSeconds) {
-        remainingSeconds = computeRemainingSeconds(qr?.expiresAt, qr?.ttlSeconds)
+        remainingSeconds = qr.remainingSeconds()
         while (remainingSeconds > 0) {
             delay(1000L)
-            remainingSeconds = computeRemainingSeconds(qr?.expiresAt, qr?.ttlSeconds)
+            remainingSeconds = qr.remainingSeconds()
         }
     }
 
@@ -542,7 +531,7 @@ private fun StudentCardQrSection(
                     )
                     Text(
                         text = when {
-                            qr == null -> "Генерация кода..."
+                            qr == null -> "QR-код ещё не получен"
                             remainingSeconds > 0 -> "Действителен ещё ${formatCountdown(remainingSeconds)}"
                             else -> "Срок действия кода истёк"
                         },
@@ -608,7 +597,11 @@ private fun StudentCardQrSection(
                                     modifier = Modifier.size(56.dp)
                                 )
                                 Text(
-                                    text = if (qr == null) "Нажмите обновить для генерации QR-кода" else "QR-ссылка готова",
+                                    text = when {
+                                    expired -> "Обновите QR-код"
+                                    !qr?.qrUrl.isNullOrBlank() -> "QR-ссылка готова"
+                                    else -> "Нажмите обновить для генерации QR-кода"
+                                },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center
@@ -631,7 +624,7 @@ private fun StudentCardQrSection(
                 }
             }
 
-            val verifyUrl = qr?.qrUrl?.takeIf { it.isNotBlank() }
+            val verifyUrl = qr?.qrUrl?.takeIf { !expired && it.isNotBlank() }
             if (verifyUrl != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -671,16 +664,6 @@ private fun decodeQrBitmap(rawBase64: String?): ImageBitmap? {
     } catch (_: Exception) {
         null
     }
-}
-
-private fun computeRemainingSeconds(expiresAt: String?, ttlSeconds: Int?): Int {
-    if (!expiresAt.isNullOrBlank()) {
-        val expEpoch = runCatching { Instant.parse(expiresAt).epochSeconds }.getOrNull()
-        if (expEpoch != null) {
-            return (expEpoch - Clock.System.now().epochSeconds).toInt().coerceAtLeast(0)
-        }
-    }
-    return (ttlSeconds ?: 0).coerceAtLeast(0)
 }
 
 private fun formatCountdown(seconds: Int): String {
@@ -730,7 +713,7 @@ fun StudentCardDarkPreview() {
                 qr = StudentCardQrDTO(
                     qrUrl = "https://school.mos.ru/profeducation/family/web/v1/student-card/verify?token=demo",
                     ttlSeconds = 275
-                ),
+                ).withExpiryAtReceipt(),
                 isLoading = false,
                 isManualRefreshing = false,
                 isNotFound = false,
@@ -752,7 +735,7 @@ fun StudentCardLightPreview() {
                 qr = StudentCardQrDTO(
                     qrUrl = "https://school.mos.ru/profeducation/family/web/v1/student-card/verify?token=demo",
                     ttlSeconds = 275
-                ),
+                ).withExpiryAtReceipt(),
                 isLoading = false,
                 isManualRefreshing = false,
                 isNotFound = false,

@@ -89,6 +89,7 @@ fun TestExecutionWebViewDialog(viewModel: MeshMainViewModel) {
                         aiResponseText += delta
                     }
                     if (result.isFailure) {
+                        aiResponseText = ""
                         aiErrorText = result.exceptionOrNull()?.message ?: "Ошибка запроса к ИИ"
                     } else {
                         aiResponseText = result.getOrThrow()
@@ -266,6 +267,7 @@ fun TestExecutionWebViewDialog(viewModel: MeshMainViewModel) {
                             },
                             onDismiss = {
                                 aiJob?.cancel()
+                                if (aiStreaming) aiResponseText = ""
                                 aiStreaming = false
                                 aiSheetVisible = false
                             }
@@ -429,7 +431,7 @@ private fun WebViewAiSolveBottomSheet(
                     }
                     Button(
                         onClick = onCopyResponse,
-                        enabled = responseText.isNotBlank(),
+                        enabled = !streaming && errorText == null && responseText.isNotBlank(),
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(

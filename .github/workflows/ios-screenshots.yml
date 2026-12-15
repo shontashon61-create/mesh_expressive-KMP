@@ -52,6 +52,8 @@ jobs:
           exit 1
 
       - name: Build ComposeApp Framework (iosX64, simulator)
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer_dir }}
         run: |
           BUILT_PRODUCTS_DIR="$PWD/iosApp/build" CONTENTS_FOLDER_PATH=resources \
             PLATFORM_NAME=iphonesimulator ARCHS=x86_64 ./gradlew \
@@ -179,6 +181,8 @@ jobs:
           exit 1
 
       - name: Build ComposeApp Framework (iosX64, simulator)
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer_dir }}
         run: |
           BUILT_PRODUCTS_DIR="$PWD/iosApp/build" CONTENTS_FOLDER_PATH=resources \
             PLATFORM_NAME=iphonesimulator ARCHS=x86_64 ./gradlew \

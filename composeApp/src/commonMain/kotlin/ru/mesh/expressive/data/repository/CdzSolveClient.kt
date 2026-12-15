@@ -27,7 +27,6 @@ import ru.mesh.expressive.data.remote.RegionRegistry
 import ru.mesh.expressive.data.remote.createPlatformHttpClient
 import ru.mesh.expressive.data.remote.meshJson
 import ru.mesh.expressive.data.remote.urlDecodeUtf8
-import ru.mesh.expressive.data.remote.urlEncodeUtf8
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -52,21 +51,22 @@ class CdzSolveClient private constructor(
 
         /** Достаёт UUID/страницу ЦДЗ из launcher-ссылки `activity_url`. */
         fun derivePageUrl(startUrl: String): String? {
-            val query = startUrl.substringAfter('?', "")
-            val params = LinkedHashMap<String, String>()
-            query.split('&').forEach { pair ->
-                if (pair.isBlank()) return@forEach
-                val key = runCatching { urlDecodeUtf8(pair.substringBefore('=')) }.getOrNull()
-                val value = runCatching { urlDecodeUtf8(pair.substringAfter('=', "")) }.getOrNull()
-                if (!key.isNullOrBlank() && value != null) params[key] = value
+            val query = startUrl.substringBefore('#').substringAfter('?', "")
+            val fields = query.split('&').filter { it.isNotBlank() }
+            val key: (String) -> String = { urlDecodeUtf8(it.substringBefore('=')) }
+            val rawActivity = fields.firstOrNull { key(it) == "activity_url" } ?: return null
+            val activity = urlDecodeUtf8(rawActivity.substringAfter('=', ""))
+            if (!activity.startsWith("http://") && !activity.startsWith("https://")) return null
+            val rest = fields.filterNot { key(it) == "activity_url" }.joinToString("&")
+            if (rest.isEmpty()) return activity
+            val page = activity.substringBefore('#')
+            val fragment = activity.removePrefix(page)
+            val separator = when {
+                page.endsWith('?') || page.endsWith('&') -> ""
+                '?' in page -> "&"
+                else -> "?"
             }
-            val activity = params.remove("activity_url")?.takeIf {
-                it.startsWith("http://") || it.startsWith("https://")
-            } ?: return null
-            val rest = params.entries.joinToString("&") { (key, value) ->
-                "${urlEncodeUtf8(key)}=${urlEncodeUtf8(value)}"
-            }
-            return activity + if (rest.isBlank()) "" else "?$rest"
+            return "$page$separator$rest$fragment"
         }
 
         fun challengeOf(url: String): String? =
@@ -278,7 +278,7 @@ class CdzSolveClient private constructor(
     }
 
     private fun param(name: String): String {
-        val query = pageUrl.substringAfter('?', "")
+        val query = pageUrl.substringBefore('#').substringAfter('?', "")
         val raw = query.split('&')
             .firstOrNull { it.substringBefore('=') == name }
             ?.substringAfter('=', "")
@@ -287,13 +287,14 @@ class CdzSolveClient private constructor(
         return runCatching { urlDecodeUtf8(raw) }.getOrDefault(raw)
     }
 
-    /** Повторяет запрос один раз после переустановки сессии при 401/403/500. */
+    /** HTTP 500 не гарантирует, что запись не состоялась: повторяем только чтение. */
     private suspend fun <T> withSessionRetry(
+        readOnly: Boolean = false,
         call: suspend () -> ApiResponse<T>
     ): ApiResponse<T> {
         ensureSession()
         var response = call()
-        if (response.code() == 401 || response.code() == 403 || response.code() == 500) {
+        if (shouldRetryCdzRequest(response.code(), readOnly)) {
             auth = null
             jar.remove("Session-Id-External")
             jar.remove("Session-Eom-Profile")
@@ -306,16 +307,10 @@ class CdzSolveClient private constructor(
 
     suspend fun challengeInfo(challenge: String): JsonObject =
         withContext(Dispatchers.IO) {
-            val response = withSessionRetry {
+            val response = withSessionRetry(readOnly = true) {
                 api.challengeInfo(challenge, headers(pageUrl))
             }
-            val text = if (response.isSuccessful) {
-                response.body().orEmpty()
-            } else {
-                response.errorBodyString().orEmpty()
-            }
-            runCatching { meshJson.parseToJsonElement(text) as? JsonObject }
-                .getOrNull() ?: JsonObject(emptyMap())
+            response.requireCdzObject("Не удалось загрузить информацию о ЦДЗ")
         }
 
     suspend fun startAttempt(challenge: String): JsonObject =
@@ -379,7 +374,7 @@ class CdzSolveClient private constructor(
                     )
                 }
             }
-            if (!response.isSuccessful && lrsBody != null && (response.code() == 422 || response.code() == 500)) {
+            if (!response.isSuccessful && lrsBody != null && response.code() == 422) {
                 response = withSessionRetry {
                     api.startAttempt(
                         challenge = challenge,
@@ -388,7 +383,7 @@ class CdzSolveClient private constructor(
                     )
                 }
             }
-            if (!response.isSuccessful && (response.code() == 422 || response.code() == 500)) {
+            if (!response.isSuccessful && response.code() == 422) {
                 response = withSessionRetry {
                     api.startAttempt(
                         challenge = challenge,
@@ -405,8 +400,11 @@ class CdzSolveClient private constructor(
                         (errDetail?.let { " $it" } ?: "")
                 )
             }
-            (meshJson.parseToJsonElement(response.body().orEmpty()) as? JsonObject)
-                ?: JsonObject(emptyMap())
+            val attempt = response.requireCdzObject("Не удалось прочитать данные попытки")
+            if (((attempt["challenge_attempt_id"] as? JsonPrimitive)?.longOrNull ?: 0L) <= 0L) {
+                throw CdzSolveException("Сервер не вернул номер попытки. Проверьте историю перед повторным запуском.")
+            }
+            attempt
         }
 
     /** Один ответ уходит на сервер только явным действием «Сохранить». */
@@ -453,14 +451,13 @@ class CdzSolveClient private constructor(
 
     suspend fun attemptResult(challenge: String, attemptId: Long): JsonObject =
         withContext(Dispatchers.IO) {
-            val response = withSessionRetry {
+            val response = withSessionRetry(readOnly = true) {
                 api.resultRaw(challenge, attemptId, headers(pageUrl))
             }
             if (!response.isSuccessful) {
                 throw CdzSolveException("Не удалось получить результат (HTTP ${response.code()}).")
             }
-            (meshJson.parseToJsonElement(response.body().orEmpty()) as? JsonObject)
-                ?: JsonObject(emptyMap())
+            response.requireCdzObject("Не удалось получить результат")
         }
 
     /**
@@ -472,7 +469,7 @@ class CdzSolveClient private constructor(
         withContext(Dispatchers.IO) {
             if (materialId.isBlank()) return@withContext null
             val response = runCatching {
-                withSessionRetry {
+                withSessionRetry(readOnly = true) {
                     api.material(materialId, headers("$BASE/material/$materialId"))
                 }
             }.getOrNull() ?: return@withContext null
@@ -487,17 +484,17 @@ class CdzSolveClient private constructor(
     /** История попыток: assignments/my -> context/{id}/result. */
     suspend fun attemptHistory(challenge: String): JsonObject =
         withContext(Dispatchers.IO) {
-            val mine = withSessionRetry {
+            val mine = withSessionRetry(readOnly = true) {
                 api.assignmentsMy(challenge, headers(pageUrl))
             }
             if (!mine.isSuccessful) {
                 val code = mine.code()
                 if (code == 404 || code == 500) {
-                    val info = runCatching { challengeInfo(challenge) }.getOrNull()
-                    val lastId = (info?.get("last_attempt_id") as? JsonPrimitive)
+                    val info = challengeInfo(challenge)
+                    val lastId = (info["last_attempt_id"] as? JsonPrimitive)
                         ?.let { it.longOrNull ?: it.contentOrNull?.toLongOrNull() } ?: 0L
-                    val count = (info?.get("number_of_attempt") as? JsonPrimitive)
-                        ?.let { it.intOrNull ?: it.contentOrNull?.toIntOrNull() } ?: 0
+                    val count = (info["number_of_attempt"] as? JsonPrimitive)
+                        ?.let { it.intOrNull ?: it.contentOrNull?.toIntOrNull() }
                     val fallbackAttempts = mutableListOf<JsonObject>()
                     if (lastId > 0L) {
                         val res = runCatching { attemptResult(challenge, lastId) }.getOrNull()
@@ -510,7 +507,7 @@ class CdzSolveClient private constructor(
                             }
                         }
                     }
-                    if (fallbackAttempts.isNotEmpty() || count == 0) {
+                    if (fallbackAttempts.isNotEmpty() || (count == 0 && lastId <= 0L)) {
                         return@withContext buildJsonObject {
                             put("attempts", JsonArray(fallbackAttempts))
                         }
@@ -518,26 +515,20 @@ class CdzSolveClient private constructor(
                 }
                 throw CdzSolveException("Не удалось получить историю (HTTP $code).")
             }
-            val mineJson = runCatching {
-                meshJson.parseToJsonElement(mine.body().orEmpty()) as? JsonObject
-            }.getOrNull() ?: JsonObject(emptyMap())
+            val mineJson = mine.requireCdzObject("Не удалось загрузить историю")
             val contextId = ((mineJson["assignment"] as? JsonObject)
                 ?.get("assignment_context_id") as? JsonPrimitive)
                 ?.let { it.longOrNull ?: it.contentOrNull?.toLongOrNull() } ?: 0L
             val attempts = mutableListOf<kotlinx.serialization.json.JsonElement>()
             if (contextId > 0L) {
-                val history = withSessionRetry {
+                val history = withSessionRetry(readOnly = true) {
                     api.assignmentContextResult(contextId, headers(pageUrl))
                 }
-                if (history.isSuccessful) {
-                    val historyJson = runCatching {
-                        meshJson.parseToJsonElement(history.body().orEmpty()) as? JsonObject
-                    }.getOrNull()
-                    (historyJson?.get("user_results") as? JsonArray)?.forEach { group ->
-                        val obj = group as? JsonObject ?: return@forEach
-                        val list = obj["attempts"] as? JsonArray ?: return@forEach
-                        attempts.addAll(list)
-                    }
+                val historyJson = history.requireCdzObject("Не удалось загрузить историю")
+                (historyJson["user_results"] as? JsonArray)?.forEach { group ->
+                    val obj = group as? JsonObject ?: return@forEach
+                    val list = obj["attempts"] as? JsonArray ?: return@forEach
+                    attempts.addAll(list)
                 }
             }
             buildJsonObject {
@@ -587,4 +578,13 @@ class CdzSolveClient private constructor(
 
     private fun looksLikeJwt(value: String): Boolean =
         value.count { it == '.' } == 2 && value.length > 40
+}
+
+internal fun shouldRetryCdzRequest(status: Int, readOnly: Boolean): Boolean =
+    status == 401 || status == 403 || (readOnly && status == 500)
+
+internal fun ApiResponse<String>.requireCdzObject(message: String): JsonObject {
+    if (!isSuccessful) throw CdzSolveException("$message (HTTP ${code()}).")
+    return runCatching { meshJson.parseToJsonElement(body().orEmpty()) as? JsonObject }.getOrNull()
+        ?: throw CdzSolveException("$message: сервер вернул некорректный ответ.")
 }

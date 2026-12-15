@@ -1,5 +1,7 @@
 package ru.mesh.expressive.util
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -13,7 +15,7 @@ import ru.mesh.expressive.data.remote.getOsVersionName
 
 object RegionDiagnosticsLog {
     private const val MAX_ENTRIES = 120
-    private val entries = ArrayDeque<String>(MAX_ENTRIES)
+    private val logEntries = MutableStateFlow<List<String>>(emptyList())
 
     fun log(tag: String, message: String) {
         val dt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
@@ -22,15 +24,12 @@ object RegionDiagnosticsLog {
         val ss = dt.second.toString().padStart(2, '0')
         val ms = (dt.nanosecond / 1_000_000).toString().padStart(3, '0')
         val line = "[$hh:$mm:$ss.$ms][$tag] $message"
-        if (entries.size >= MAX_ENTRIES) {
-            entries.removeFirst()
-        }
-        entries.addLast(line)
+        logEntries.update { it.takeLast(MAX_ENTRIES - 1) + line }
         appendDiagnosticsLog(line)
     }
 
     fun clear() {
-        entries.clear()
+        logEntries.value = emptyList()
     }
 
     fun dump(sessionManager: SessionManager): String {
@@ -57,6 +56,7 @@ object RegionDiagnosticsLog {
                 "epguUserId=${sessionManager.epguUserId ?: "null"}, " +
                 "epguStudentId=${sessionManager.epguStudentId ?: "null"}"
         )
+        val entries = logEntries.value
         sb.appendLine("--- Logs (${entries.size}) ---")
         if (entries.isEmpty()) {
             sb.appendLine("(no errors recorded yet)")

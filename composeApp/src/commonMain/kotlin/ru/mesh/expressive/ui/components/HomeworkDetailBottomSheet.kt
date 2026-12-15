@@ -20,7 +20,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
-import ru.mesh.expressive.ui.platform.rememberImagePickerLauncher
+import ru.mesh.expressive.ui.platform.rememberFilePickerLauncher
+import ru.mesh.expressive.ui.platform.PickedFile
 import ru.mesh.expressive.ui.theme.ExpressiveBottomSheetShape
 import ru.mesh.expressive.ui.theme.ExpressiveSheetCardShape
 import ru.mesh.expressive.ui.theme.PillShape
@@ -38,11 +39,29 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
     val clipboardManager = LocalClipboardManager.current
 
     val hwEntryIdForUpload = selectedHw?.homeworkEntryStudentId
-    val attachFileLauncher = rememberImagePickerLauncher { uriOrPath ->
-        val entryId = hwEntryIdForUpload
-        if (!uriOrPath.isNullOrBlank() && entryId != null && entryId > 0L) {
-            viewModel.uploadHomeworkAttachment(entryId, uriOrPath)
-        }
+    var pickingFor by remember(hwEntryIdForUpload) { mutableStateOf<Long?>(null) }
+    var pendingFile by remember(hwEntryIdForUpload) { mutableStateOf<PickedFile?>(null) }
+    val attachFileLauncher = rememberFilePickerLauncher { file ->
+        val entry = pickingFor
+        pickingFor = null
+        if (entry != null && entry == hwEntryIdForUpload) pendingFile = file
+    }
+    pendingFile?.let { file ->
+        val target = hwEntryIdForUpload ?: return@let
+        AlertDialog(
+            onDismissRequest = { pendingFile = null },
+            title = { Text("Прикрепить файл к ДЗ?") },
+            text = { Text("${selectedHw?.subject.orEmpty()}\n${file.name}") },
+            confirmButton = {
+                TextButton(enabled = !isAttachmentUploading, onClick = {
+                    pendingFile = null
+                    viewModel.uploadHomeworkAttachment(target, file)
+                }) { Text("Прикрепить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingFile = null }) { Text("Отмена") }
+            }
+        )
     }
 
     if (selectedHw != null) {
@@ -453,7 +472,9 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
                 }
 
                 // Файлы от учителя
-                val allTeacherFiles = (normalizedTeacherFiles + hw.attachments.map { att ->
+                // Student uploads are already shown in “Мои файлы к ДЗ”.
+                val extraFiles = if ((hw.homeworkEntryStudentId ?: 0L) > 0L) emptyList() else hw.attachments
+                val allTeacherFiles = (normalizedTeacherFiles + extraFiles.map { att ->
                     val cleanTitle = att.name.ifBlank { "Файл задания" }
                     val ext = cleanTitle.substringAfterLast('.', "").lowercase()
                     val cleanTypeName = when (ext) {
@@ -554,6 +575,7 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
                                                 )
                                                 if (attId != null && attId > 0L) {
                                                     IconButton(
+                                                        enabled = !isAttachmentUploading,
                                                         onClick = { viewModel.deleteHomeworkAttachment(entryStudentId, attId) },
                                                         modifier = Modifier.size(28.dp)
                                                     ) {
@@ -572,7 +594,10 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
                             }
 
                             FilledTonalButton(
-                                onClick = { attachFileLauncher() },
+                                onClick = {
+                                    pickingFor = entryStudentId
+                                    attachFileLauncher()
+                                },
                                 enabled = !isAttachmentUploading,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = PillShape
@@ -583,7 +608,7 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(if (isAttachmentUploading) "Загрузка..." else "Прикрепить файл к ДЗ")
+                                Text(if (isAttachmentUploading) "Подождите…" else "Прикрепить файл к ДЗ")
                             }
                         }
                     }

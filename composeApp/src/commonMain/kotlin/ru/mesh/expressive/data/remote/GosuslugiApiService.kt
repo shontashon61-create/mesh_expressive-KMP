@@ -19,6 +19,7 @@ import kotlinx.datetime.plus
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -26,12 +27,14 @@ import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.descriptors.element
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import ru.mesh.expressive.data.local.SessionManager
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 
@@ -144,14 +147,16 @@ object EpguDatamartRequestSerializer : KSerializer<EpguDatamartRequest> {
     }
 
     override fun deserialize(decoder: Decoder): EpguDatamartRequest {
-        val elem = (decoder as io.ktor.utils.io.errors.IOException?)?.let { null }
-        val jsonDecoder = decoder as kotlinx.serialization.json.JsonDecoder
-        val obj = jsonDecoder.decodeJsonElement() as JsonObject
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("Expected a JSON datamart request")
+        val obj = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected a datamart request object")
+        fun field(name: String) = (obj[name] as? JsonPrimitive)?.contentOrNull
         return EpguDatamartRequest(
-            objType = (obj["obj_type"] as? JsonPrimitive)?.content ?: "",
-            studentId = (obj["student_id"] as? JsonPrimitive)?.content ?: "",
-            intervalId = (obj["interval_id"] as? JsonPrimitive)?.content,
-            hash = (obj["hash"] as? JsonPrimitive)?.takeIf { it != JsonNull }?.content
+            objType = field("obj_type") ?: throw SerializationException("Missing obj_type"),
+            studentId = field("student_id") ?: throw SerializationException("Missing student_id"),
+            intervalId = field("interval_id"),
+            hash = field("hash")
         )
     }
 }

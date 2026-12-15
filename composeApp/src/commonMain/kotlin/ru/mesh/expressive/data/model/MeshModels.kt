@@ -23,10 +23,11 @@ private fun checkPointExpired(
     val hasPoint = isPoint || !pointDate.isNullOrBlank() || rawValue?.endsWith(".") == true || rawValue == "."
     if (!hasPoint) return false
     val today = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date
-    val todayStr = today.toString()
-    val pDate = pointDate?.substringBefore("T")?.trim()
+    val pDate = pointDate?.trim()?.substringBefore("T")?.substringBefore(" ")
     if (!pDate.isNullOrBlank()) {
-        return pDate < todayStr
+        // Never turn a malformed server deadline into an expired mark.
+        val deadline = runCatching { LocalDate.parse(pDate) }.getOrNull() ?: return false
+        return deadline < today
     }
     val mDate = date?.substringBefore("T")?.trim()
     if (!mDate.isNullOrBlank()) {
@@ -705,7 +706,7 @@ data class MarkItem(
 
     val effectiveValue: Int
         get() {
-            if (isPointLike && value <= 0) return if (isPointExpired) 2 else 0
+            if (isPointLike && value <= 0) return MarkScale.countedValue(this) ?: 0
             return value
         }
 }
@@ -1547,7 +1548,9 @@ data class PortfolioAchievementItem(
     val olympiadResults: List<OlympiadStageResult> = emptyList(),
     val score: Double? = null,
     val maxScore: Double? = null,
-    val files: List<PortfolioFileAttachment> = emptyList()
+    val files: List<PortfolioFileAttachment> = emptyList(),
+    /** Original API id. The legacy list id may contain an offset for unlinked rewards. */
+    val sourceId: Long? = null
 )
 
 @Serializable

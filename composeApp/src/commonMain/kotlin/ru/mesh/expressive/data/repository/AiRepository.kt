@@ -5,24 +5,22 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readUTF8Line
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import ru.mesh.expressive.data.ai.AI_INCOMPLETE
+import ru.mesh.expressive.data.ai.AI_PROVIDER_ERROR
 import ru.mesh.expressive.data.ai.AiChatMessage
 import ru.mesh.expressive.data.ai.AiChatRequest
 import ru.mesh.expressive.data.ai.AiChatResponse
 import ru.mesh.expressive.data.ai.AiEndpoint
-import ru.mesh.expressive.data.ai.AiErrorEnvelope
 import ru.mesh.expressive.data.ai.AiSseChunkDecoder
+import ru.mesh.expressive.data.ai.aiFinishError
 import ru.mesh.expressive.data.ai.contentText
 import ru.mesh.expressive.data.ai.extractAiModelIds
 import ru.mesh.expressive.data.remote.AiApiService
-import ru.mesh.expressive.data.remote.ApiResponse
 import ru.mesh.expressive.data.remote.createPlatformHttpClient
 import ru.mesh.expressive.data.remote.meshJson
 
@@ -49,123 +47,86 @@ class AiRepository(
     }
     private val streamingApiService by lazy { AiApiService(streamingClient) }
 
-    suspend fun listModels(endpoint: AiEndpoint): Result<List<String>> = withContext(Dispatchers.IO) {
-        try {
-            val response = apiService.listModels(
-                baseUrl = endpoint.baseUrl,
-                authorization = authorization(endpoint),
-            )
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(AiRequestException(httpError(response)))
-            }
-            Result.success(extractAiModelIds(response.body()))
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            Result.failure(failure.asAiException())
-        }
+    suspend fun listModels(endpoint: AiEndpoint): Result<List<String>> = aiRequest(readOnly = true) {
+        val response = apiService.listModels(
+            baseUrl = endpoint.baseUrl,
+            authorization = authorization(endpoint),
+        )
+        checkAiStatus(response.code(), response.header(HttpHeaders.RetryAfter))
+        extractAiModelIds(response.body())
     }
+
+    private fun chatRequest(endpoint: AiEndpoint, userPrompt: String, systemPrompt: String, stream: Boolean) =
+        AiChatRequest(
+            model = endpoint.model.trim(),
+            messages = listOf(
+                AiChatMessage(role = "system", content = systemPrompt),
+                AiChatMessage(role = "user", content = userPrompt),
+            ),
+            stream = stream,
+        )
 
     suspend fun complete(
         endpoint: AiEndpoint,
         userPrompt: String,
         systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            val response = apiService.chat(
-                baseUrl = endpoint.baseUrl,
-                authorization = authorization(endpoint),
-                request = AiChatRequest(
-                    model = endpoint.model.trim(),
-                    messages = listOf(
-                        AiChatMessage(role = "system", content = systemPrompt),
-                        AiChatMessage(role = "user", content = userPrompt),
-                    ),
-                ),
-            )
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(AiRequestException(httpError(response)))
-            }
-            val body = response.body()
-                ?: return@withContext Result.failure(AiRequestException("Пустой ответ API."))
-            body.error?.message?.takeIf { it.isNotBlank() }?.let {
-                return@withContext Result.failure(AiRequestException(it))
-            }
-            val text = body.choices.firstOrNull()?.message?.content?.contentText()
-                ?: body.choices.firstOrNull()?.text
-            if (text.isNullOrBlank()) {
-                Result.failure(AiRequestException("Модель вернула пустой ответ."))
-            } else {
-                Result.success(text.trim())
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            Result.failure(failure.asAiException())
-        }
+    ): Result<String> = aiRequest {
+        val response = apiService.chat(
+            baseUrl = endpoint.baseUrl,
+            authorization = authorization(endpoint),
+            request = chatRequest(endpoint, userPrompt, systemPrompt, stream = false),
+        )
+        checkAiStatus(response.code(), response.header(HttpHeaders.RetryAfter))
+        response.body()?.answerText().requireAnswer()
     }
 
     /**
-     * Потоковый вариант [complete]. Каждый текст чанка сразу отдаётся в
-     * [onDelta], поэтому UI может показывать ответ по мере генерации.
-     *
-     * Поддерживаются нормальный SSE (`text/event-stream`), ответ провайдера,
-     * который проигнорировал `stream`, и чанки без префикса `data:`.
+     * Потоковый вариант [complete]. Только итоговый результат, а не отдельные
+     * дельты [onDelta], можно передавать на сохранение в ЦДЗ.
      */
     suspend fun completeStreaming(
         endpoint: AiEndpoint,
         userPrompt: String,
         systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
         onDelta: (String) -> Unit,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            val statement = streamingApiService.prepareChatStream(
-                baseUrl = endpoint.baseUrl,
-                authorization = authorization(endpoint),
-                accept = "text/event-stream",
-                request = AiChatRequest(
-                    model = endpoint.model.trim(),
-                    messages = listOf(
-                        AiChatMessage(role = "system", content = systemPrompt),
-                        AiChatMessage(role = "user", content = userPrompt),
-                    ),
-                    stream = true,
-                ),
-            )
-            val text = statement.execute { response ->
-                val status = response.status.value
-                if (status !in 200..299) {
-                    val rawErr = runCatching { response.bodyAsText() }.getOrDefault("")
-                    throw AiRequestException(httpErrorFromRaw(status, rawErr))
-                }
-                val contentType = response.headers["Content-Type"].orEmpty()
-                if (contentType.contains("application/json", ignoreCase = true)) {
-                    readWholeBody(response.bodyAsText(), onDelta)
+    ): Result<String> = aiRequest {
+        val statement = streamingApiService.prepareChatStream(
+            baseUrl = endpoint.baseUrl,
+            authorization = authorization(endpoint),
+            accept = "text/event-stream",
+            request = chatRequest(endpoint, userPrompt, systemPrompt, stream = true),
+        )
+        statement.execute { response ->
+            checkAiStatus(response.status.value, response.headers[HttpHeaders.RetryAfter])
+            val type = response.headers[HttpHeaders.ContentType].orEmpty()
+            if (type.contains("application/json", ignoreCase = true)) {
+                val raw = response.bodyAsText()
+                val whole = parseWholeResponse(raw)
+                if (whole != null) {
+                    onDelta(whole)
+                    whole
                 } else {
-                    readEventStream(response.bodyAsChannel(), onDelta)
+                    // Некоторые серверы присылают SSE с заголовком application/json.
+                    readEventStream(ByteReadChannel(raw.encodeToByteArray()), onDelta)
                 }
-            }
-            if (text.isBlank()) {
-                Result.failure(AiRequestException("Модель вернула пустой ответ."))
             } else {
-                Result.success(text.trim())
+                readEventStream(response.bodyAsChannel(), onDelta)
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            Result.failure(failure.asAiException())
-        }
+        }.requireAnswer()
     }
 
-    private fun readWholeBody(raw: String, onDelta: (String) -> Unit): String {
-        val whole = parseWholeResponse(raw)
-        if (!whole.isNullOrBlank()) {
-            onDelta(whole)
-            return whole
-        }
-        // Провайдер мог ответить SSE, несмотря на application/json.
-        return readEventText(raw, onDelta)
+    private fun String?.requireAnswer(): String =
+        this?.trim()?.takeIf { it.isNotEmpty() } ?: throw AiRequestException("Модель вернула пустой ответ.")
+
+    private fun AiChatResponse.answerText(): String? {
+        if (error != null) throw AiRequestException(AI_PROVIDER_ERROR)
+        val choice = choices.firstOrNull() ?: return null
+        aiFinishError(choice.finishReason)?.let { throw AiRequestException(it) }
+        return choice.message?.content?.contentText() ?: choice.text
     }
+
+    private fun parseWholeResponse(raw: String): String? =
+        runCatching { json.decodeFromString<AiChatResponse>(raw) }.getOrNull()?.answerText()
 
     private suspend fun readEventStream(
         channel: ByteReadChannel,
@@ -174,93 +135,50 @@ class AiRepository(
         val decoder = AiSseChunkDecoder(json)
         val full = StringBuilder()
         val rawBody = StringBuilder()
-        while (!channel.isClosedForRead) {
-            val line = channel.readUTF8Line() ?: break
-            rawBody.append(line).append('\n')
-            if (consumeStreamLine(line, decoder, full, onDelta)) break
+        var sawData = false
+        var sawRawChunk = false
+        var multilineJson = false
+        while (true) {
+            val line = channel.readUTF8Line()?.trimStart('\uFEFF') ?: break
+            if (!sawData) rawBody.appendLine(line)
+            if (multilineJson) continue
+            val payload = when {
+                line.startsWith("data:", ignoreCase = true) -> {
+                    sawData = true
+                    line.substringAfter(':').trim()
+                }
+                line.trimStart().startsWith("{") -> line.trim()
+                else -> continue
+            }
+            val delta = decoder.decode(payload)
+            // Без SSE-префикса первая неполная строка может быть началом обычного
+            // многострочного JSON. Проверяем его целиком, не генерируя дельты.
+            if (!sawData && !sawRawChunk && delta.error == AI_INCOMPLETE) {
+                multilineJson = true
+                continue
+            }
+            delta.error?.let { throw AiRequestException(it) }
+            if (!sawData) sawRawChunk = true
+            delta.text?.takeIf { it.isNotEmpty() }?.let {
+                full.append(it)
+                onDelta(it)
+            }
+            if (delta.done) return full.toString()
         }
-        if (full.isEmpty()) {
-            val fallback = parseWholeResponse(rawBody.toString())
-            if (!fallback.isNullOrBlank()) {
-                onDelta(fallback)
-                return fallback
+        // Без [DONE] или finish_reason допускается лишь целый непотоковый ответ.
+        if (!sawData) {
+            val whole = parseWholeResponse(rawBody.toString())
+            if (!whole.isNullOrBlank()) {
+                if (full.isEmpty()) onDelta(whole)
+                return whole
             }
         }
-        return full.toString()
-    }
-
-    private fun readEventText(raw: String, onDelta: (String) -> Unit): String {
-        val decoder = AiSseChunkDecoder(json)
-        val full = StringBuilder()
-        raw.lineSequence().forEach { line ->
-            consumeStreamLine(line, decoder, full, onDelta)
-        }
-        return full.toString()
-    }
-
-    /** Возвращает true, если сервер прислал `[DONE]`. */
-    private fun consumeStreamLine(
-        line: String,
-        decoder: AiSseChunkDecoder,
-        full: StringBuilder,
-        onDelta: (String) -> Unit,
-    ): Boolean {
-        val clean = line.trimStart('\uFEFF')
-        val trimmed = clean.trim()
-        if (trimmed.isEmpty() || trimmed.startsWith(":") ||
-            clean.startsWith("event:", ignoreCase = true)
-        ) {
-            return false
-        }
-        val payload = when {
-            clean.startsWith("data:", ignoreCase = true) ->
-                clean.substringAfter(':').trimStart()
-            trimmed.startsWith("{") -> trimmed
-            else -> return false
-        }.trim()
-        if (payload == "[DONE]") return true
-        if (payload.isEmpty()) return false
-
-        val delta = decoder.decode(payload)
-        delta.error?.takeIf { it.isNotBlank() }?.let { throw AiRequestException(it) }
-        val text = delta.text
-        if (!text.isNullOrEmpty()) {
-            full.append(text)
-            onDelta(text)
-        }
-        return false
-    }
-
-    private fun parseWholeResponse(raw: String): String? {
-        if (raw.isBlank()) return null
-        val body = runCatching { json.decodeFromString<AiChatResponse>(raw) }.getOrNull()
-            ?: return null
-        body.error?.message?.takeIf { it.isNotBlank() }?.let {
-            throw AiRequestException(it)
-        }
-        return body.choices.firstOrNull()?.message?.content?.contentText()
-            ?: body.choices.firstOrNull()?.text
+        if (full.isNotEmpty() || sawData || multilineJson) throw AiRequestException(AI_INCOMPLETE)
+        return ""
     }
 
     private fun authorization(endpoint: AiEndpoint): String? =
         endpoint.apiKey.trim().takeIf { it.isNotBlank() }?.let { "Bearer $it" }
-
-    private fun httpError(response: ApiResponse<*>): String =
-        httpErrorFromRaw(response.code(), response.errorBodyString().orEmpty())
-
-    private fun httpErrorFromRaw(statusCode: Int, raw: String): String {
-        val parsed = runCatching { json.decodeFromString<AiErrorEnvelope>(raw) }.getOrNull()
-        val message = parsed?.error?.message
-            ?.takeIf { it.isNotBlank() }
-            ?: parsed?.message?.takeIf { it.isNotBlank() }
-        return message ?: "HTTP $statusCode"
-    }
-
-    private fun Exception.asAiException(): AiRequestException {
-        if (this is AiRequestException) return this
-        val msg = message?.takeIf { it.isNotBlank() } ?: (this::class.simpleName ?: "Ошибка запроса")
-        return AiRequestException(msg)
-    }
 
     companion object {
         private const val DEFAULT_SYSTEM_PROMPT =

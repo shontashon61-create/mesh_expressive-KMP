@@ -453,24 +453,19 @@ fun EditableDashboardBlockWrapper(
                                 down.consume()
                                 startDragNow()
                             } else {
-                                // Ждем короткое удержание: если палец сдвинулся раньше — уступаем скроллу списка
-                                val downTime = down.uptimeMillis
-                                while (!dragStarted) {
-                                    val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull { it.id == down.id }
-                                    if (change == null || !change.pressed) {
-                                        break
+                                // Неподвижный палец не генерирует события. Ждём отпускания
+                                // или прокрутки только до тайм-аута короткого удержания.
+                                val interrupted = withTimeoutOrNull(holdTimeoutMs) {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!change.pressed || change.isConsumed ||
+                                            (change.position - down.position).getDistance() > touchSlop
+                                        ) break
                                     }
-                                    val movedDist = (change.position - down.position).getDistance()
-                                    if (movedDist > touchSlop) {
-                                        break
-                                    }
-                                    if (change.uptimeMillis - downTime >= holdTimeoutMs) {
-                                        change.consume()
-                                        startDragNow()
-                                        break
-                                    }
+                                    true
                                 }
+                                if (interrupted == null) startDragNow()
                             }
 
                             if (dragStarted) {

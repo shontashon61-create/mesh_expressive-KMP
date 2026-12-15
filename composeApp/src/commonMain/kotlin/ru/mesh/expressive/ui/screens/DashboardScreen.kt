@@ -79,8 +79,9 @@ fun DashboardScreen(
     onNavigate: (MainTab) -> Unit
 ) {
     val profile by viewModel.studentProfile.collectAsState()
-    val scheduleToday by viewModel.scheduleToday.collectAsState()
-    val scheduleTomorrow by viewModel.scheduleTomorrow.collectAsState()
+    val weekSchedule by viewModel.weekSchedule.collectAsState()
+    val cachedToday by viewModel.scheduleToday.collectAsState()
+    val cachedTomorrow by viewModel.scheduleTomorrow.collectAsState()
     val homeworkList by viewModel.homeworkList.collectAsState()
     val meals by viewModel.mealsBalance.collectAsState()
     val dashboardDay by viewModel.dashboardDay.collectAsState()
@@ -101,10 +102,12 @@ fun DashboardScreen(
 
     val isCollegeMode = isCollegeRegion || viewModel.sessionManager.epguIsCollege
 
-    val todayDate = remember { Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date }
+    val todayDate by viewModel.currentDay.collectAsState()
     val todayIso = remember(todayDate) { todayDate.toString() }
     val tomorrowIso = remember(todayDate) { todayDate.plus(1, DateTimeUnit.DAY).toString() }
 
+    val scheduleToday = weekSchedule[todayIso] ?: cachedToday.forDiaryDate(todayIso)
+    val scheduleTomorrow = weekSchedule[tomorrowIso] ?: cachedTomorrow.forDiaryDate(tomorrowIso)
     val filteredToday = remember(scheduleToday, hideExtraActivities, customClubs, todayIso, isCollegeMode) {
         val base = if (hideExtraActivities) {
             scheduleToday
@@ -129,6 +132,7 @@ fun DashboardScreen(
     }
 
     DashboardContent(
+        todayDate = todayDate,
         profile = profile,
         scheduleToday = filteredToday,
         scheduleTomorrow = filteredTomorrow,
@@ -305,9 +309,10 @@ fun DashboardContent(
     onAddBlock: (DashboardBlockType) -> Unit = {},
     onResetBlocks: () -> Unit = {},
     onExitEditMode: () -> Unit = {},
+    todayDate: kotlinx.datetime.LocalDate = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date,
     vacationsCard: @Composable (Boolean) -> Unit = {}
 ) {
-    val nextSchoolDayInfo = remember { computeNextSchoolDayInfo() }
+    val nextSchoolDayInfo = remember(todayDate) { computeNextSchoolDayInfo(todayDate) }
     val dayTitle = nextSchoolDayInfo.dayTitle
 
     val tomorrowAllHw = remember(homeworkList, nextSchoolDayInfo) {
@@ -1290,30 +1295,6 @@ fun SegmentedPill(
     }
 }
 
-private fun isLessonCurrentlyOngoing(lesson: LessonScheduleItem): Boolean {
-    if (lesson.isCanceled) return false
-    if (lesson.isOngoing) return true
-    return try {
-        val now = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-        if (lesson.date.isNotBlank()) {
-            val today = now.date.toString()
-            if (lesson.date != today) return false
-        }
-        val currentSeconds = now.hour * 3600 + now.minute * 60 + now.second
-        val startParts = lesson.startTime.split(":")
-        val endParts = lesson.endTime.split(":")
-        if (startParts.size >= 2 && endParts.size >= 2) {
-            val startSeconds = (startParts[0].trim().toInt() * 60 + startParts[1].trim().toInt()) * 60
-            val endSeconds = (endParts[0].trim().toInt() * 60 + endParts[1].trim().toInt()) * 60
-            currentSeconds in startSeconds until endSeconds
-        } else {
-            false
-        }
-    } catch (_: Exception) {
-        false
-    }
-}
-
 private fun calculateLessonProgress(startTime: String, endTime: String): Float {
     return try {
         val now = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
@@ -1459,15 +1440,7 @@ fun LessonCard(
     onClick: (() -> Unit)? = null
 ) {
     val isDark = ru.mesh.expressive.ui.theme.LocalIsDarkTheme.current
-    var isOngoing by remember(lesson.id, lesson.date, lesson.startTime, lesson.endTime, lesson.isOngoing, lesson.isCanceled) {
-        mutableStateOf(isLessonCurrentlyOngoing(lesson))
-    }
-    LaunchedEffect(lesson.id, lesson.date, lesson.startTime, lesson.endTime, lesson.isOngoing, lesson.isCanceled) {
-        while (true) {
-            isOngoing = isLessonCurrentlyOngoing(lesson)
-            kotlinx.coroutines.delay(10_000L)
-        }
-    }
+    val isOngoing = rememberLessonOngoing(lesson)
     if (isCompact) {
         val compactShape = RoundedCornerShape(14.dp)
         val compactColor = if (isOngoing)
@@ -1694,7 +1667,7 @@ fun LessonCard(
                     ) {
                         Surface(
                             shape = CircleShape,
-                            color = if (lesson.isOngoing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            color = if (isOngoing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier.size(30.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -1702,7 +1675,7 @@ fun LessonCard(
                                     text = "${lesson.lessonNumber}",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (lesson.isOngoing) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (isOngoing) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -1752,7 +1725,7 @@ fun LessonCard(
                             )
                         }
                     }
-                    if (lesson.isOngoing) {
+                    if (isOngoing) {
                         Spacer(modifier = Modifier.width(8.dp))
                         Surface(
                             shape = PillShape,
@@ -1946,9 +1919,6 @@ private fun DashboardHomeworkSection(
             val showMoreFooter = remainingCount > 0
             val totalSegments = displayedHw.size + (if (showMoreFooter) 1 else 0)
             var segCursor = 0
-            val pendingVisualDone = remember { mutableStateMapOf<String, Boolean>() }
-            val toggleScope = rememberCoroutineScope()
-
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -1956,21 +1926,11 @@ private fun DashboardHomeworkSection(
                 displayedHw.forEach { hw ->
                     val shape = expressiveSheetSegmentShape(segCursor++, totalSegments)
                     key(hw.id) {
-                        val visualHw = pendingVisualDone[hw.id]?.let { hw.copy(isDone = it) } ?: hw
                         ExpressiveHomeworkSegmentCard(
-                            homework = visualHw,
+                            homework = hw,
                             shape = shape,
                             onClick = { onOpenHomeworkDetails(hw) },
-                            onToggle = {
-                                if (hw.id !in pendingVisualDone) {
-                                    pendingVisualDone[hw.id] = !hw.isDone
-                                    toggleScope.launch {
-                                        delay(340L)
-                                        pendingVisualDone.remove(hw.id)
-                                        onToggleHomework(hw.id)
-                                    }
-                                }
-                            },
+                            onToggle = { onToggleHomework(hw.id) },
                             maxDescriptionLines = 2,
                             showDateBadge = !hasTomorrowSection
                         )

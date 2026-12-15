@@ -21,7 +21,16 @@ private class AndroidPlatformAppIconSwitcher(
     private val context: Context
 ) : PlatformAppIconSwitcher {
 
-    override val isSupported: Boolean = true
+    // Some distributions ship without the alternate launchers and their artwork.
+    override val isSupported: Boolean = PlatformAppIconOption.entries.all { option ->
+        runCatching {
+            context.packageManager.getActivityInfo(
+                ComponentName(context.packageName, option.aliasClassName),
+                PackageManager.MATCH_DISABLED_COMPONENTS
+            )
+            context.resources.getIdentifier(option.mipmapName, "mipmap", context.packageName) != 0
+        }.getOrDefault(false)
+    }
 
     override fun getActiveIcon(): PlatformAppIconOption {
         val pm = context.packageManager
@@ -38,6 +47,7 @@ private class AndroidPlatformAppIconSwitcher(
     }
 
     override fun setAppIcon(option: PlatformAppIconOption): Boolean {
+        if (!isSupported) return false
         val current = getActiveIcon()
         if (current == option) return false
 

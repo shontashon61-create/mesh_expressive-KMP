@@ -37,8 +37,21 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.Month
 import ru.mesh.expressive.ui.components.PlatformBackHandler
 import ru.mesh.expressive.ui.platform.formatDecimal
+import ru.mesh.expressive.ui.platform.showPlatformToast
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
+
+internal fun PortfolioAchievementItem.detailId(): Long? =
+    sourceId?.takeIf { it > 0L } ?: id.takeIf { sourceId == null && it in 1..10_000_000L }
+
+internal fun portfolioFiles(
+    cached: List<PortfolioFileAttachment>,
+    references: List<PortfolioFileRefDTO>
+): List<PortfolioFileAttachment> {
+    val deleted = references.filter { it.deleted == true }.mapTo(mutableSetOf()) { it.id }
+    val current = references.map { PortfolioFileAttachment(it.id, it.name.ifBlank { "Документ_${it.id}.pdf" }) }
+    return (current + cached).filter { it.id > 0 && it.id !in deleted }.distinctBy { it.id }
+}
 
 private enum class PortfolioSubTab(val title: String) {
     STUDY("Учёба"),
@@ -71,7 +84,18 @@ fun PortfolioScreen(
     var activeTab by remember(initialTabIndex) {
         mutableStateOf(PortfolioSubTab.entries.getOrElse(initialTabIndex) { PortfolioSubTab.STUDY })
     }
-    var selectedItem by remember { mutableStateOf<PortfolioAchievementItem?>(null) }
+    var selectedItem by remember(profile.id, profile.contingentGuid) { mutableStateOf<PortfolioAchievementItem?>(null) }
+    fun openItem(item: PortfolioAchievementItem) {
+        selectedItem = item
+        val id = item.detailId()
+        if (id == null) {
+            viewModel.clearPortfolioItemDetail()
+            showPlatformToast("Обновите портфолио, чтобы получить подробности")
+        } else {
+            val type = item.entityType.ifBlank { if (item.isOlympiad) "study" else "event" }
+            viewModel.loadPortfolioItemDetail(type, id)
+        }
+    }
     var isManualRefreshing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
@@ -144,29 +168,17 @@ fun PortfolioScreen(
                     olympiads = olympiads,
                     diagnostics = validDiagnostics,
                     govExams = govExams,
-                    onOpenOlympiad = { item ->
-                        selectedItem = item
-                        val rawId = if (item.id > 10_000_000L) item.id - 10_000_000L else item.id
-                        viewModel.loadPortfolioItemDetail(item.entityType.ifBlank { "study" }, rawId)
-                    },
+                    onOpenOlympiad = { openItem(it) },
                     onOpenAllOlympiads = { activeTab = PortfolioSubTab.OLYMPIADS },
                     onOpenAllExams = { activeTab = PortfolioSubTab.EXAMS }
                 )
                 PortfolioSubTab.OLYMPIADS -> PortfolioOlympiadsTab(
                     olympiads = olympiads,
-                    onItemClick = { item ->
-                        selectedItem = item
-                        val rawId = if (item.id > 10_000_000L) item.id - 10_000_000L else item.id
-                        viewModel.loadPortfolioItemDetail(item.entityType.ifBlank { "study" }, rawId)
-                    }
+                    onItemClick = { openItem(it) }
                 )
                 PortfolioSubTab.ACHIEVEMENTS -> PortfolioAchievementsListTab(
                     achievements = otherAchievements.ifEmpty { achievements },
-                    onItemClick = { item ->
-                        selectedItem = item
-                        val rawId = if (item.id > 10_000_000L) item.id - 10_000_000L else item.id
-                        viewModel.loadPortfolioItemDetail(item.entityType.ifBlank { "event" }, rawId)
-                    }
+                    onItemClick = { openItem(it) }
                 )
                 PortfolioSubTab.EXAMS -> ExamsScreen(viewModel = viewModel)
             }
@@ -223,7 +235,7 @@ private fun PortfolioStudyCombinedTab(
                 }
             }
         } else {
-            items(olympiads.take(4), key = { "study_ol_${it.id}" }) { item ->
+            items(olympiads.take(4)) { item ->
                 PortfolioAchievementCard(item = item, onClick = { onOpenOlympiad(item) })
             }
         }
@@ -287,7 +299,7 @@ private fun PortfolioStudyCombinedTab(
                 }
             }
         } else {
-            items(govExams.take(3), key = { "study_ex_${it.id}_${it.examsId}" }) { exam ->
+            items(govExams.take(3)) { exam ->
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -463,12 +475,12 @@ private fun PortfolioOlympiadsTab(
     olympiads: List<PortfolioAchievementItem>,
     onItemClick: (PortfolioAchievementItem) -> Unit
 ) {
-    var selectedFilter by remember { mutableStateOf("Все") }
     val filters = remember(olympiads) {
         val levels = olympiads.map { it.level }.filter { it.isNotBlank() }.distinct()
         listOf("Все", "С наградой") + levels
     }
 
+    var selectedFilter by remember(filters) { mutableStateOf("Все") }
     val filtered = remember(olympiads, selectedFilter) {
         when (selectedFilter) {
             "Все" -> olympiads
@@ -493,7 +505,7 @@ private fun PortfolioOlympiadsTab(
                 )
             }
 
-            if (filters.size > 2) {
+            if (filters.size >= 2) {
                 item {
                     Row(
                         modifier = Modifier
@@ -524,7 +536,7 @@ private fun PortfolioOlympiadsTab(
                 )
             }
         } else {
-            items(filtered, key = { it.id }) { item ->
+            items(filtered) { item ->
                 PortfolioAchievementCard(item = item, onClick = { onItemClick(item) })
             }
         }
@@ -584,7 +596,7 @@ private fun PortfolioAchievementsListTab(
                 )
             }
         } else {
-            items(filteredList, key = { it.id }) { item ->
+            items(filteredList) { item ->
                 PortfolioAchievementCard(item = item, onClick = { onItemClick(item) })
             }
         }
@@ -621,10 +633,7 @@ private fun PortfolioEntityDetailsFullScreen(
         fromDetail.ifEmpty { item.olympiadResults }
     }
     val effectiveFiles = remember(detail, item) {
-        val fromDetail = detail?.fileReferences.orEmpty()
-            .filter { it.deleted != true && it.id > 0L }
-            .map { PortfolioFileAttachment(it.id, it.name.ifBlank { "Документ_${it.id}.pdf" }) }
-        (fromDetail + item.files).distinctBy { it.id }
+        portfolioFiles(item.files, detail?.fileReferences.orEmpty())
     }
 
     val hasResults = effectiveStages.isNotEmpty() ||
@@ -920,21 +929,27 @@ private fun PortfolioEntityDetailsFullScreen(
                 }
 
                 EntityDetailsTab.FILES -> {
+                    if (contingentGuid.isBlank()) {
+                        item { Text("Для скачивания файлов обновите профиль ученика") }
+                    }
                     items(effectiveFiles, key = { it.id }) { file ->
                         val isBusy = downloadingFileId == file.id
                         FilledTonalButton(
                             onClick = {
-                                if (isBusy) return@FilledTonalButton
+                                if (contingentGuid.isBlank() || downloadingFileId != null) return@FilledTonalButton
                                 downloadingFileId = file.id
                                 scope.launch {
-                                    val guid = contingentGuid.ifBlank { "3473f068-8ec0-47a1-920a-a18e75d6c389" }
-                                    val url = ru.mesh.expressive.data.remote.RegionRegistry.rewriteUrl(
-                                        "https://school.mos.ru/api/portfolio/app/attachment?id=${file.id}&personId=$guid"
-                                    )
-                                    viewModel.downloadAttachment(url, file.name, openAfterDownload = true)
-                                    downloadingFileId = null
+                                    try {
+                                        val url = ru.mesh.expressive.data.remote.RegionRegistry.rewriteUrl(
+                                            "https://school.mos.ru/api/portfolio/app/attachment?id=${file.id}&personId=$contingentGuid"
+                                        )
+                                        viewModel.downloadAttachment(url, file.name, openAfterDownload = true).join()
+                                    } finally {
+                                        downloadingFileId = null
+                                    }
                                 }
                             },
+                            enabled = contingentGuid.isNotBlank() && downloadingFileId == null,
                             shape = PillShape,
                             modifier = Modifier.fillMaxWidth()
                         ) {

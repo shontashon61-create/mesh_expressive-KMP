@@ -18,6 +18,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -73,6 +74,7 @@ import ru.mesh.expressive.ui.theme.ScoreOrangeLight
 import kotlinx.datetime.Clock
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.DayOfWeek
+import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.plus
 import kotlinx.datetime.todayIn
@@ -92,8 +94,9 @@ private val HOMEWORK_MONTHS_GENITIVE = listOf(
     "июля", "августа", "сентября", "октября", "ноября", "декабря"
 )
 
-fun computeNextSchoolDayInfo(): NextSchoolDayInfo {
-    val today = Clock.System.todayIn(TimeZone.currentSystemDefault())
+fun computeNextSchoolDayInfo(
+    today: LocalDate = Clock.System.todayIn(TimeZone.currentSystemDefault())
+): NextSchoolDayInfo {
     val dow = today.dayOfWeek
     val daysToAdd = when (dow) {
         DayOfWeek.FRIDAY -> 3
@@ -114,28 +117,27 @@ fun computeNextSchoolDayInfo(): NextSchoolDayInfo {
     )
 }
 
-fun HomeworkItem.matchesToday(): Boolean {
-    val today = Clock.System.todayIn(TimeZone.currentSystemDefault())
-    val todayIso = today.toString()
-    val todayReadable = "${today.dayOfMonth} ${HOMEWORK_MONTHS_GENITIVE[today.monthNumber - 1]}"
-    val tIso = rawTargetDate.substringBefore("T").trim()
-    val dIso = rawDueDate.substringBefore("T").trim()
-    return (tIso.isNotBlank() && tIso == todayIso) ||
-        targetDate.equals("Сегодня", ignoreCase = true) ||
-        targetDate.equals(todayReadable, ignoreCase = true) ||
-        (dIso.isNotBlank() && dIso == todayIso) ||
-        dueDate.equals("Сегодня", ignoreCase = true) ||
-        dueDate.equals(todayReadable, ignoreCase = true)
+// Relative labels are cached. Only fall back to them if no absolute dates survived.
+private fun HomeworkItem.dueDates(): List<String> = listOf(rawTargetDate, rawDueDate)
+    .map { it.substringBefore("T").trim() }
+    .filter { it.isNotBlank() && runCatching { LocalDate.parse(it) }.isSuccess }
+
+fun HomeworkItem.matchesToday(today: LocalDate = Clock.System.todayIn(TimeZone.currentSystemDefault())): Boolean {
+    val dates = dueDates()
+    if (dates.isNotEmpty()) return today.toString() in dates
+    val readable = "${today.dayOfMonth} ${HOMEWORK_MONTHS_GENITIVE[today.monthNumber - 1]}"
+    return listOf(targetDate, dueDate).any {
+        it.equals("Сегодня", ignoreCase = true) || it.equals(readable, ignoreCase = true)
+    }
 }
 
 fun HomeworkItem.matchesNextSchoolDay(info: NextSchoolDayInfo): Boolean {
-    val tIso = rawTargetDate.substringBefore("T").trim()
-    val dIso = rawDueDate.substringBefore("T").trim()
-    return (tIso.isNotBlank() && (tIso == info.targetIso || tIso == info.tomorrowIso)) ||
-        targetDate == "Завтра" || targetDate.equals(info.targetReadable, ignoreCase = true) ||
-        (dIso.isNotBlank() && (dIso == info.targetIso || dIso == info.tomorrowIso)) ||
-        dueDate == "Завтра" || dueDate.equals(info.targetReadable, ignoreCase = true) ||
-        dueDate.equals(info.tomorrowFormatted, ignoreCase = true)
+    val dates = dueDates()
+    if (dates.isNotEmpty()) return info.targetIso in dates || info.tomorrowIso in dates
+    return listOf(targetDate, dueDate).any {
+        it.equals("Завтра", ignoreCase = true) || it.equals(info.targetReadable, ignoreCase = true) ||
+            it.equals(info.tomorrowFormatted, ignoreCase = true)
+    }
 }
 
 fun formatRussianTasksRemaining(count: Int): String {
@@ -208,9 +210,10 @@ fun ExpressiveHomeworkCheckToggle(
         modifier = modifier
             .size(48.dp)
             .clip(RoundedCornerShape(14.dp))
-            .clickable(
+            .toggleable(
+                value = checked,
                 role = Role.Checkbox,
-                onClick = {
+                onValueChange = {
                     if (hapticEnabled) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     }

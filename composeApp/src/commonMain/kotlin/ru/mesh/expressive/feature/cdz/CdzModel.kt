@@ -363,10 +363,7 @@ fun parseOptions(answer: JsonObject): List<CdzOption> {
                 when {
                     media == "image" -> {
                         if (image.isBlank()) {
-                            image = cdzAbsoluteUrl(
-                                item.optString("relative_url")
-                                    .ifBlank { item.optString("preview_url") }
-                            )
+                            image = cdzImageUrl(item)
                             description = item.optString("description").trim()
                         }
                     }
@@ -437,7 +434,7 @@ fun parseMathContent(raw: String?, asciiScripts: Boolean = false): String {
         .replace(Regex("""\\(?:left|right|big|Big|bigg|Bigg)\b"""), "")
         .replace(Regex("""\\[,;!]"""), " ")
         .replace("\\ ", " ")
-    mathSymbols.forEach { (command, symbol) -> text = text.replace(command, symbol) }
+    // Match whole commands: replacing a prefix like \le first corrupts \leftarrow.
     text = Regex("""\\([A-Za-z]+)""").replace(text) { match ->
         mathSymbols["\\${match.groupValues[1]}"] ?: match.groupValues[1]
     }
@@ -540,6 +537,7 @@ private val mathSuperscript = mapOf(
 private val mathSymbols = mapOf(
     "\\cdot" to "·", "\\times" to "×", "\\div" to "÷",
     "\\pm" to "±", "\\approx" to "≈", "\\le" to "≤", "\\ge" to "≥",
+    "\\leq" to "≤", "\\geq" to "≥", "\\neq" to "≠",
     "\\ne" to "≠", "\\rightarrow" to "→", "\\to" to "→",
     "\\leftarrow" to "←", "\\rightleftharpoons" to "⇌",
     "\\uparrow" to "↑", "\\downarrow" to "↓", "\\infty" to "∞",
@@ -552,19 +550,37 @@ private val mathSymbols = mapOf(
     "\\circ" to "°",
 )
 
+internal fun cdzQuestionMath(block: JsonObject): String? {
+    if (!block.optString("type").startsWith("content/math") && block.optString("atomic_type") != "math") {
+        return null
+    }
+    return parseMathContent(block.optString("content").ifBlank { block.optString("text") })
+}
+
+internal fun cdzImageUrl(block: JsonObject): String = cdzAbsoluteUrl(
+    block.optString("relative_url")
+        .ifBlank { block.optString("preview_url") }
+        .ifBlank { block.optString("file_url") }
+        .ifBlank { block.optString("url") }
+)
+
 /** Тип атома: `image` или `video`. */
 fun cdzAtomicMediaType(block: JsonObject): String {
     val type = block.optString("type").trim().lowercase()
     val atomic = block.optString("atomic_type").trim().lowercase()
     val contentType = block.optString("content_type").trim().lowercase()
-    val url = block.optString("file_url")
-        .ifBlank { block.optString("relative_url") }
-        .ifBlank { block.optString("preview_url") }
-        .ifBlank { block.optString("url") }
+    // A video's thumbnail is often a JPEG; it must not override its explicit type.
+    if (atomic == "video" || type == "content/video") return "video"
+    if (atomic == "image" || type == "content/image") return "image"
     if (contentType.startsWith("image")) return "image"
     if (contentType.startsWith("video")) return "video"
-    if (atomic == "image" || type == "content/image" || looksLikeImage(url)) return "image"
-    if (atomic == "video" || type == "content/video" || looksLikeVideo(url)) return "video"
+    val url = block.optString("file_url")
+        .ifBlank { block.optString("video_url") }
+        .ifBlank { block.optString("relative_url") }
+        .ifBlank { block.optString("url") }
+        .ifBlank { block.optString("preview_url") }
+    if (looksLikeImage(url)) return "image"
+    if (cdzLooksLikeVideoUrl(url)) return "video"
     if (type == "content/atomic" && atomic.isBlank() && url.isNotBlank()) return "image"
     return ""
 }
@@ -578,15 +594,6 @@ private fun looksLikeImage(value: String): Boolean {
         lower.endsWith(".gif") ||
         lower.endsWith(".bmp") ||
         lower.endsWith(".svg")
-}
-
-private fun looksLikeVideo(value: String): Boolean {
-    val lower = value.substringBefore('?').lowercase()
-    return lower.endsWith(".mp4") ||
-        lower.endsWith(".m3u8") ||
-        lower.endsWith(".webm") ||
-        lower.endsWith(".mov") ||
-        lower.contains("/video/")
 }
 
 /** Таблица из `answer/table`. */
@@ -780,10 +787,7 @@ private fun gridCellContent(cell: JsonObject): StyledTextWithImage {
             }
             if (cdzAtomicMediaType(part) == "image") {
                 if (imageUrl.isBlank()) {
-                    imageUrl = cdzAbsoluteUrl(
-                        part.optString("relative_url")
-                            .ifBlank { part.optString("preview_url") }
-                    )
+                    imageUrl = cdzImageUrl(part)
                     imageDescription = part.optString("description").trim()
                 }
                 continue

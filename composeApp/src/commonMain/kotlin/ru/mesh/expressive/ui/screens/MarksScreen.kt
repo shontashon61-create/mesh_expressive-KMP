@@ -49,13 +49,11 @@ import ru.mesh.expressive.ui.components.ExpressivePullToRefreshBox
 import ru.mesh.expressive.ui.components.M3ConnectedButtonGroup
 import ru.mesh.expressive.ui.components.expressiveBounceClick
 import ru.mesh.expressive.ui.components.searchHighlight
-import kotlinx.datetime.Clock
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import ru.mesh.expressive.ui.platform.formatDecimal
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MarksViewMode
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
+import ru.mesh.expressive.ui.viewmodel.serverGpaForMarks
 import kotlin.math.ceil
 
 @Composable
@@ -70,9 +68,11 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
     val corePeriods by viewModel.corePeriods.collectAsState()
     val studyPeriodMode by viewModel.studyPeriodMode.collectAsState()
     val studentProfile by viewModel.studentProfile.collectAsState()
+    val today by viewModel.currentDay.collectAsState()
+    val todayDateStr = today.toString()
 
     // 1. Вычисляем список учебных периодов (четверти / триместры / полугодия / модули) из API или настройки
-    val studyPeriods = remember(periodsSchedules, corePeriods, subjectSummaries, studyPeriodMode, studentProfile.className) {
+    val studyPeriods = remember(periodsSchedules, corePeriods, subjectSummaries, studyPeriodMode, studentProfile.className, today) {
         ru.mesh.expressive.util.DateUtils.resolveStudyPeriods(
             periodsSchedules = periodsSchedules,
             subjectSummaries = subjectSummaries,
@@ -90,16 +90,13 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
         studyPeriods + allPeriodsOption
     }
 
-    val todayDateStr = remember {
-        Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).date.toString()
-    }
     val latestCompletedPeriod = remember(studyPeriods, todayDateStr) {
         studyPeriods.filter { it.endDate.isNotBlank() && it.endDate < todayDateStr }.maxByOrNull { it.endDate }
     }
 
     // Автоопределение активного периода при запуске или загрузке расписания:
     // если текущая четверть еще не началась (и в ней 0 оценок), открываем последнюю завершенную
-    var selectedPeriod by remember(studyPeriods, subjectSummaries) {
+    val initialPeriod = remember(studyPeriods, subjectSummaries, today) {
         val current = studyPeriods.firstOrNull { it.isCurrent }
         val isCurrentActiveToday = current != null &&
             current.startDate.isNotBlank() &&
@@ -107,7 +104,8 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
             todayDateStr in current.startDate..current.endDate
         val currentHasMarks = current != null && subjectSummaries.any { subj ->
             val hasPeriodData = subj.periods.any { p ->
-                (p.title.contains(current.title, ignoreCase = true) ||
+                p.title.isNotBlank() && current.title.isNotBlank() &&
+                    (p.title.contains(current.title, ignoreCase = true) ||
                     current.title.contains(p.title, ignoreCase = true)) &&
                     (p.marks.isNotEmpty() || p.average > 0.0 || !p.fixedValue.isNullOrBlank())
             }
@@ -118,18 +116,20 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
                 }
             hasPeriodData || hasDateMarks
         }
-        val initial = if (current != null && (currentHasMarks || isCurrentActiveToday)) {
+        if (current != null && (currentHasMarks || isCurrentActiveToday)) {
             current
         } else {
             latestCompletedPeriod ?: current ?: studyPeriods.firstOrNull() ?: allPeriodsOption
         }
-        mutableStateOf(initial)
     }
+    // A background mark refresh must not undo the period the student picked.
+    var selectedPeriodId by remember(studentProfile.id, studentProfile.profileId, studyPeriodMode) {
+        mutableStateOf<String?>(null)
+    }
+    val selectedPeriod = periodOptions.firstOrNull { it.id == selectedPeriodId } ?: initialPeriod
 
     // Фильтрация предметов и пересчет среднего балла и итоговых оценок под выбранный период
-    val displaySubjectSummaries = remember(subjectSummaries, selectedPeriod, showWeightedGpa) {
-        val today = todayDateStr
-
+    val displaySubjectSummaries = remember(subjectSummaries, selectedPeriod, showWeightedGpa, today, latestCompletedPeriod) {
         if (selectedPeriod.id == "all") {
             subjectSummaries
         } else {
@@ -180,7 +180,7 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
                 // Финальная аттестационная оценка:
                 // 1) Из конкретного периода в API (matchingPeriod.fixedValue)
                 // 2) Либо, если periods не возвращены API, финальная оценка принадлежит последней завершенной четверти
-                val isCompletedPeriod = selectedPeriod.endDate.isNotBlank() && selectedPeriod.endDate < today
+                val isCompletedPeriod = selectedPeriod.endDate.isNotBlank() && selectedPeriod.endDate < todayDateStr
                 val periodFinalMark = matchingPeriod?.fixedValue
                     ?: if (isCompletedPeriod && (latestCompletedPeriod == null || selectedPeriod.id == latestCompletedPeriod.id)) {
                         subj.finalMark
@@ -235,7 +235,7 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
     }
 
     // Оценки, требующие исправления (только активные точки с неистекшим сроком сдачи)
-    val fixableMarks = remember(filteredSubjectSummaries) {
+    val fixableMarks = remember(filteredSubjectSummaries, today) {
         filteredSubjectSummaries.flatMap { it.marks }
             .filter { mark ->
                 val hasPoint = mark.isPoint || !mark.pointDate.isNullOrBlank() || mark.rawValue.endsWith(".") || mark.rawValue == "."
@@ -250,19 +250,9 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
 
     var showGpaInfoDialog by remember { mutableStateOf(false) }
     var showFiveThresholdDialog by remember { mutableStateOf(false) }
-    val activeGpa by viewModel.activeGpa.collectAsState()
-
-    // Серверный средний балл за выбранный период:
-    // для конкретной четверти — среднее официальных средних баллов предметов за этот период;
-    // для "Весь год" (или если у предметов нет периодного average) — общий activeGpa с сервера МЭШ.
-    val serverPeriodGpa = remember(displaySubjectSummaries, selectedPeriod, activeGpa) {
-        if (selectedPeriod.id == "all") {
-            activeGpa
-        } else {
-            // Only server values here: local subject averages must not leak into the server GPA.
-            val avgs = displaySubjectSummaries.mapNotNull { it.serverAverage?.takeIf { v -> v > 0.0 } }
-            if (avgs.isNotEmpty()) avgs.average() else 0.0
-        }
+    // This screen has its own period selector, independent of dashboard preferences.
+    val serverPeriodGpa = remember(displaySubjectSummaries, selectedPeriod, studentProfile.gpa) {
+        serverGpaForMarks(displaySubjectSummaries, selectedPeriod.id == "all", studentProfile.gpa)
     }
 
     // Локальный расчёт строго по оценкам выбранного периода (четверти / всего года)
@@ -298,7 +288,7 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
     var highlightedSubject by remember { mutableStateOf<String?>(null) }
     var expandedSearchSubject by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(pendingMarkSubjectScroll, filteredSubjectSummaries, viewMode) {
+    LaunchedEffect(pendingMarkSubjectScroll, filteredSubjectSummaries, viewMode, availableControlForms.size) {
         val targetSubject = pendingMarkSubjectScroll ?: return@LaunchedEffect
         if (viewMode != MarksViewMode.BY_SUBJECT) {
             viewModel.setMarksViewMode(MarksViewMode.BY_SUBJECT)
@@ -310,12 +300,12 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
         if (idx >= 0) {
             expandedSearchSubject = filteredSubjectSummaries[idx].subject
             highlightedSubject = filteredSubjectSummaries[idx].subject
-            listState.animateScrollToItem(3 + idx)
+            listState.animateScrollToItem(idx + if (availableControlForms.size >= 2) 4 else 3)
             viewModel.clearPendingMarkSubjectScroll()
         } else if (activeControlForm != null) {
             selectedControlForm = null
         } else if (selectedPeriod.id != "all") {
-            selectedPeriod = allPeriodsOption
+            selectedPeriodId = allPeriodsOption.id
         } else {
             viewModel.clearPendingMarkSubjectScroll()
         }
@@ -429,7 +419,7 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
                     StudyPeriodSelectorRow(
                         periods = periodOptions,
                         selectedPeriod = selectedPeriod,
-                        onPeriodSelected = { selectedPeriod = it }
+                        onPeriodSelected = { selectedPeriodId = it.id }
                     )
                 }
 
@@ -1206,7 +1196,7 @@ fun SubjectMarksCard(
                         val t = selectedPeriod?.title?.lowercase().orEmpty()
                         val id = selectedPeriod?.id?.lowercase().orEmpty()
                         when {
-                            id == "all" || t.contains("год") || t.contains("весь") -> "Годовая оценка выставлена"
+                            id == "all" || (t.contains("год") && !t.contains("полугод")) || t.contains("весь") -> "Годовая оценка выставлена"
                             t.contains("па") || t.contains("аттест") || t.contains("итог") || t.contains("экз") -> "Итоговая оценка выставлена"
                             t.contains("полугод") || t.contains("семестр") -> "Полугодовая оценка выставлена"
                             t.contains("триместр") -> "Триместровая оценка выставлена"

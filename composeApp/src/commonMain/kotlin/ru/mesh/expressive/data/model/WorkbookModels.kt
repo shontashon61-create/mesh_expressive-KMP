@@ -244,12 +244,9 @@ object WorkbookTimeUtils {
     val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif")
 
     fun parseScheduleLessonId(rawId: String): Long? {
-        val cleaned = rawId.trim()
-        cleaned.toLongOrNull()?.let { return it }
-        if (cleaned.startsWith("ev_")) {
-            return cleaned.removePrefix("ev_").substringBefore("_").toLongOrNull()
-        }
-        return null
+        // A missing event ID is represented as ev_<lesson number>_<date>.
+        // Its number is a position, not a server ID. Keep legacy ev_<id> only.
+        return rawId.trim().removePrefix("ev_").toLongOrNull()?.takeIf { it > 0L }
     }
 
     fun resolveLessonWindowMs(
@@ -416,7 +413,10 @@ object WorkbookDataMapper {
     fun mapWorkDetail(dto: WorkbookWorkDetailDto): WorkbookWorkDetail {
         val rawTaskFiles = dto.taskFiles.orEmpty()
         val rawWorkFiles = dto.workFiles.orEmpty()
-        val isArchived = rawTaskFiles.any { it.isArchived } || rawWorkFiles.any { it.isArchived }
+        val activeTasks = rawTaskFiles.filterNot { it.isArchived }
+        val activeWorks = rawWorkFiles.filterNot { it.isArchived }
+        val isArchived = (rawTaskFiles.isNotEmpty() || rawWorkFiles.isNotEmpty()) &&
+            activeTasks.isEmpty() && activeWorks.isEmpty()
 
         return WorkbookWorkDetail(
             studentWorkId = dto.studentWorkId,
@@ -427,8 +427,8 @@ object WorkbookDataMapper {
             workType = WorkbookWorkType.fromRaw(dto.workType),
             isArchived = isArchived,
             marks = mapMarks(dto.marks),
-            workFiles = if (isArchived) emptyList() else mapFiles(rawWorkFiles),
-            taskFiles = if (isArchived) emptyList() else mapFiles(rawTaskFiles)
+            workFiles = mapFiles(activeWorks),
+            taskFiles = mapFiles(activeTasks)
         )
     }
 }

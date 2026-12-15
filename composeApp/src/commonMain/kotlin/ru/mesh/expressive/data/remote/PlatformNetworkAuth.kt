@@ -58,6 +58,7 @@ expect fun getDeviceTypeForOAuth(): String
 expect fun getDeviceModelName(): String
 expect fun getOsTypeName(): String
 expect fun getOsVersionName(): String
+internal const val APP_VERSION_NAME = "3.0.0"
 expect fun getCurrentAppVersion(): String
 expect fun sha256(bytes: ByteArray): ByteArray
 expect fun secureRandomBytes(size: Int): ByteArray

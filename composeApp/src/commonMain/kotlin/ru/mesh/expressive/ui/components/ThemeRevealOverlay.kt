@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
 import kotlin.math.max
@@ -70,8 +71,14 @@ fun ThemeRevealHost(
             isCapturing = true
             scope.launch {
                 try {
-                    val bmp = graphicsLayer.toImageBitmap()
-                    isCapturing = false
+                    val bmp = try {
+                        graphicsLayer.toImageBitmap()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        onApply()
+                        return@launch
+                    }
                     revealOrigin = origin ?: Offset(hostSize.width * 0.5f, hostSize.height * 0.5f)
                     snapshotBitmap = bmp
                     revealProgress.snapTo(0f)
@@ -84,10 +91,9 @@ fun ThemeRevealHost(
                             easing = CubicBezierEasing(0.22f, 0.0f, 0.0f, 1.0f)
                         )
                     )
+                } finally {
                     snapshotBitmap = null
-                } catch (_: Throwable) {
                     isCapturing = false
-                    onApply()
                 }
             }
         }

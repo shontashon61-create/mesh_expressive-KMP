@@ -332,6 +332,25 @@ internal fun CdzAiAssistantSheetContent(
             }
         }
 
+        // При отказе до первой дельты текст пуст. Показываем причину и действие
+        // рядом, не заставляя искать их внизу и не сжимая заголовок на телефоне.
+        val retryReport = report?.takeIf {
+            it.fatalError != null && scriptText.isBlank() && onRegenerateAi != null
+        }
+        if (retryReport != null && onRegenerateAi != null) {
+            AiScriptReportCard(report = retryReport)
+            FilledTonalButton(
+                onClick = onRegenerateAi,
+                enabled = !applyingScript && !streaming,
+                modifier = Modifier.fillMaxWidth(),
+                shape = PillShape,
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Повторить запрос к ИИ")
+            }
+        }
+
         val hasPartialProgress = unsolvedCount in 1 until taskCount
         if (hasPartialProgress) {
             FilterChip(
@@ -731,8 +750,9 @@ internal fun CdzAiAssistantSheetContent(
             }
         }
 
-        AnimatedVisibility(visible = report != null) {
-            report?.let { res ->
+        val footerReport = report?.takeIf { retryReport == null }
+        AnimatedVisibility(visible = footerReport != null) {
+            footerReport?.let { res ->
                 AiScriptReportCard(report = res)
             }
         }

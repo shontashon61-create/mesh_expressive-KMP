@@ -17,6 +17,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import ru.mesh.expressive.data.remote.GitHubReleaseInfo
 import ru.mesh.expressive.data.remote.getOsTypeName
@@ -54,9 +55,11 @@ fun UpdateAvailableDialog(
         else -> releaseInfo.apkDownloadUrl
     }
 
+    val canInstall = updater.supportsInAppInstall && !targetDownloadUrl.isNullOrBlank()
+
     fun startDownloadAndInstall() {
-        val downloadUrl = targetDownloadUrl
-        if (!updater.supportsInAppInstall || downloadUrl.isNullOrBlank()) {
+        if (isDownloading) return
+        if (!canInstall) {
             onFallbackOpenBrowser(releaseInfo.htmlUrl)
             return
         }
@@ -64,12 +67,19 @@ fun UpdateAvailableDialog(
         errorText = null
         progress = 0f
         scope.launch {
-            val result = updater.downloadAndInstall(
-                downloadUrl = downloadUrl,
-                tagName = releaseInfo.tagName,
-                onProgress = { p -> progress = p }
-            )
-            isDownloading = false
+            val result = try {
+                updater.downloadAndInstall(
+                    downloadUrl = targetDownloadUrl,
+                    tagName = releaseInfo.tagName,
+                    onProgress = { p -> progress = p }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                UpdateActionResult.Error("Не удалось загрузить обновление. Попробуйте ещё раз.")
+            } finally {
+                isDownloading = false
+            }
             when (result) {
                 UpdateActionResult.Installed -> Unit
                 UpdateActionResult.NeedsPermission -> needsPermission = true
@@ -174,7 +184,7 @@ fun UpdateAvailableDialog(
                 if (isDownloading) {
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = if (progress > 0f) "Скачивание APK: ${(progress * 100).toInt()}%" else "Подготовка к скачиванию...",
+                        text = if (progress > 0f) "Скачивание обновления: ${(progress * 100).toInt()}%" else "Подготовка к скачиванию...",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
@@ -239,7 +249,7 @@ fun UpdateAvailableDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (updater.supportsInAppInstall && !updater.canRequestInstall()) {
+                    if (canInstall && !updater.canRequestInstall()) {
                         needsPermission = true
                         updater.requestInstallPermission()
                     } else {
@@ -253,7 +263,7 @@ fun UpdateAvailableDialog(
                 Icon(
                     imageVector = when {
                         needsPermission -> Icons.Rounded.Security
-                        updater.supportsInAppInstall && !targetDownloadUrl.isNullOrBlank() -> Icons.Rounded.Download
+                        canInstall -> Icons.Rounded.Download
                         else -> Icons.AutoMirrored.Rounded.ArrowForward
                     },
                     contentDescription = null,
@@ -264,7 +274,7 @@ fun UpdateAvailableDialog(
                     text = when {
                         isDownloading -> "Скачивание..."
                         needsPermission -> "Разрешить"
-                        updater.hasDownloadedUpdate() -> "Установить"
+                        canInstall && updater.hasDownloadedUpdate() -> "Установить"
                         else -> "Обновить"
                     },
                     style = MaterialTheme.typography.labelLarge

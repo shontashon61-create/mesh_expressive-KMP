@@ -75,7 +75,7 @@ fun CdzInlineChoiceContent(
             modifier = modifier.fillMaxWidth(),
         ) {
             Text(
-                text = "Тип «${task.type}» пока не поддерживается полностью. Можно ввести ответ текстом.",
+                text = "Тип «${task.type}» не удалось отобразить. Откройте задание в браузере.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(14.dp),

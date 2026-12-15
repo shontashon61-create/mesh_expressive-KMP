@@ -210,7 +210,7 @@ data class EmiasMedicalRecommendationDTO(
     @SerialName("date") val date: String = "",
     @SerialName("student_profile_id") val studentProfileId: Long = 0L,
     @SerialName("subject_ids") val subjectIds: List<Long> = emptyList(),
-    @SerialName("type") val type: String = "SICK"
+    @SerialName("type") val type: String = ""
 )
 
 @Serializable

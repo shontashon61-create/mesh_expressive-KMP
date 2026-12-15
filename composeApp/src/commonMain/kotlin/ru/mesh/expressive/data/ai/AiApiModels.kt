@@ -32,6 +32,7 @@ data class AiChatResponse(
 data class AiChatChoice(
     @SerialName("message") val message: AiChatMessageResponse? = null,
     @SerialName("text") val text: String? = null,
+    @SerialName("finish_reason") val finishReason: String? = null,
 )
 
 @Serializable

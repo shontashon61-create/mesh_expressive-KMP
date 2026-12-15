@@ -54,6 +54,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ru.mesh.expressive.data.remote.getCurrentAppVersion
 import ru.mesh.expressive.data.ai.AiEndpoint
 import ru.mesh.expressive.data.ai.AiEndpointStore
 import ru.mesh.expressive.ui.components.*
@@ -189,9 +190,10 @@ fun SettingsScreen(
         val scrollIdx = when (key) {
             "cfg_theme", "cfg_wallpaper" -> 0
             "cfg_dock", "cfg_drawer" -> 1
-            "cfg_gpa" -> 1
+            "cfg_gpa" -> 2
             "cfg_notify" -> 0
-            "cfg_updates" -> 1
+            "cfg_updates" -> if (viewModel.isLoggedIn && (isParentAccount || childrenList.size > 1) &&
+                childrenList.isNotEmpty()) 2 else 1
             else -> 0
         }
         kotlinx.coroutines.delay(80)
@@ -1395,7 +1397,7 @@ fun SettingsScreen(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
                 ) {
                     Text(
-                        text = "Дневник МЭШ Expressive • v2.9.4",
+                        text = "Дневник МЭШ Expressive • v${getCurrentAppVersion()}",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
@@ -2440,8 +2442,8 @@ private fun GpaTargetScoreContent(
     ru.mesh.expressive.ui.components.M3ExpressiveSlider(
         value = gpaTargetScore,
         onValueChange = { onValueChange((it * 100).roundToInt() / 100f) },
-        valueRange = 4.00f..5.00f,
-        steps = 9,
+        valueRange = 2.00f..5.00f,
+        steps = 29,
         valueLabel = { formatDecimal(it.toDouble(), 2) }
     )
 }
@@ -2646,10 +2648,19 @@ fun CustomClubsSettingsSection(
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Добавить кружок (после 16:50)")
+                Text("Добавить кружок")
             }
         }
     }
+}
+
+private val clubTimePattern = Regex("[0-9]{1,2}:[0-9]{2}")
+
+internal fun validClubTimes(start: String, end: String): Boolean {
+    fun minutes(value: String): Int? = value.trim().takeIf { clubTimePattern.matches(it) }
+        ?.let { ru.mesh.expressive.util.CollegeScheduleUtils.parseTimeMinutes(it) }
+    val begin = minutes(start) ?: return false
+    return end.isBlank() || (minutes(end) ?: return false) > begin
 }
 
 @OptIn(ExperimentalLayoutApi::class, kotlin.uuid.ExperimentalUuidApi::class)
@@ -2664,6 +2675,7 @@ fun CustomClubEditorDialog(
     var startTime by remember(existingClub) { mutableStateOf(existingClub?.startTime?.ifBlank { "16:50" } ?: "16:50") }
     var endTime by remember(existingClub) { mutableStateOf(existingClub?.endTime ?: "18:20") }
     var room by remember(existingClub) { mutableStateOf(existingClub?.room ?: "") }
+    val validTimes = validClubTimes(startTime, endTime)
 
     val dayOptions = remember {
         listOf(1 to "ПН", 2 to "ВТ", 3 to "СР", 4 to "ЧТ", 5 to "ПТ", 6 to "СБ", 7 to "ВС")
@@ -2735,6 +2747,13 @@ fun CustomClubEditorDialog(
                     )
                 }
 
+                if (!validTimes) {
+                    Text(
+                        "Укажите время в формате ЧЧ:ММ. Конец должен быть позже начала.",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
                 OutlinedTextField(
                     value = room,
                     onValueChange = { room = it },
@@ -2753,14 +2772,15 @@ fun CustomClubEditorDialog(
                             id = existingClub?.id ?: kotlin.uuid.Uuid.random().toString(),
                             title = title.trim(),
                             daysOfWeek = selectedDays,
-                            startTime = startTime.trim().ifBlank { "16:50" },
+                            startTime = startTime.trim(),
                             endTime = endTime.trim(),
                             room = room.trim(),
+                            teacher = existingClub?.teacher.orEmpty(),
                             isEnabled = existingClub?.isEnabled ?: true
                         )
                     )
                 },
-                enabled = title.isNotBlank() && selectedDays.isNotEmpty(),
+                enabled = title.isNotBlank() && selectedDays.isNotEmpty() && validTimes,
                 shape = PillShape
             ) {
                 Text("Сохранить")

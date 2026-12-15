@@ -129,6 +129,8 @@ compose.desktop {
         }
 
         nativeDistributions {
+            // The desktop OAuth callback uses com.sun.net.httpserver.HttpServer.
+            modules("jdk.httpserver")
             val hostOs = System.getProperty("os.name").lowercase()
             val formats = when {
                 hostOs.contains("mac") -> listOf(TargetFormat.Dmg)
