@@ -1,0 +1,208 @@
+name: Build unofficial Mesh 3.0.0 IPA
+
+on:
+  push:
+    branches:
+      - build/ios-v300-bugfix-only-0f667d5
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesh-ios-v300-bugfix-only
+  cancel-in-progress: false
+
+env:
+  SOURCE_BASE: 0c077b50f7499c13ad9745248d9a6441eb023fa8
+  SOURCE_COMMIT: 0f667d55f843b603802546c924a3015cb0e29d91
+  SOURCE_TREE: 4b963a95442c8b1bfa8830a08753d36a78c60307
+  IPA_NAME: MeshExpressive-3.0.0-unofficial-ios-arm64.ipa
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  build-ipa:
+    if: github.repository == 'shontashon61-create/mesh_expressive-KMP' && github.ref == 'refs/heads/build/ios-v300-bugfix-only-0f667d5'
+    runs-on: macos-26-intel
+    timeout-minutes: 110
+
+    steps:
+      - name: Fetch build recipe and application source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify and select exact bugfix-only source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$SOURCE_COMMIT"
+          test "$(git rev-parse "$SOURCE_COMMIT^")" = "$SOURCE_BASE"
+          test "$(git rev-parse "$SOURCE_COMMIT^{tree}")" = "$SOURCE_TREE"
+          test "$(git diff --name-only "$SOURCE_COMMIT" HEAD)" = '.github/workflows/ios-bugfix-only.yml'
+          git checkout --detach "$SOURCE_COMMIT"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf 'Build source: %s\nSource tree: %s\nUpstream: %s\n' "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_BASE"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Validate wrappers and set up Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          cache-read-only: true
+
+      - name: Install XcodeGen and check encryption tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          if [[ ! -x "$(brew --prefix openssl@3)/bin/openssl" ]]; then
+            brew install openssl@3
+          fi
+          "$(brew --prefix openssl@3)/bin/openssl" version
+
+      - name: Run shared Kotlin regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :composeApp:desktopTest --no-daemon
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          suites = [ET.parse(p).getroot() for p in Path("composeApp/build/test-results/desktopTest").glob("TEST-*.xml")]
+          totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "failures", "errors", "skipped")}
+          assert totals == dict(tests=42, failures=0, errors=0, skipped=0), totals
+          print("42/42 regression tests passed")
+          PY
+
+      - name: Select Xcode 26 for Kotlin/Native and the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          for candidate in /Applications/Xcode_26.6.app/Contents/Developer "$(xcode-select -p)" /Applications/Xcode_26*.app/Contents/Developer; do
+            [[ -x "$candidate/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$candidate"
+            xcodebuild -version | grep -E '^Xcode 26\.' || continue
+            xcrun --sdk iphoneos --show-sdk-version | grep -E '^26\.' || continue
+            xcrun --sdk iphoneos --find clang >/dev/null || continue
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            exit 0
+          done
+          echo 'No Xcode 26 with the required iPhoneOS SDK was found.' >&2
+          exit 1
+
+      - name: Build release ComposeApp framework for iPhone arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILT_PRODUCTS_DIR="$PWD/iosApp/build" CONTENTS_FOLDER_PATH=resources \
+            PLATFORM_NAME=iphoneos ARCHS=arm64 ./gradlew \
+            --max-workers=1 "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=768M -XX:+UseG1GC -Dfile.encoding=UTF-8" \
+            :composeApp:linkReleaseFrameworkIosArm64 :composeApp:syncComposeResourcesForIos --no-daemon
+          test -s composeApp/build/bin/iosArm64/releaseFramework/ComposeApp.framework/ComposeApp
+          test -n "$(find iosApp/build/resources/compose-resources -type f -name '*.ttf' -print -quit)"
+
+      - name: Generate project and archive unsigned iOS app
+        working-directory: iosApp
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          xcodebuild -project MeshExpressive.xcodeproj -scheme MeshExpressive \
+            -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
+            -showBuildSettings >/dev/null
+          xcodebuild archive -project MeshExpressive.xcodeproj -scheme MeshExpressive \
+            -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
+            -archivePath "$PWD/build/MeshExpressive.xcarchive" \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+
+      - name: Package and verify device IPA without changing bundle metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ipa/Payload build/encrypted
+          cp -R iosApp/build/MeshExpressive.xcarchive/Products/Applications/MeshExpressive.app build/ipa/Payload/
+          app=build/ipa/Payload/MeshExpressive.app
+          plist="$app/Info.plist"
+          plist_read() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist"; }
+          bundle_id="$(plist_read CFBundleIdentifier)"
+          version="$(plist_read CFBundleShortVersionString)"
+          build="$(plist_read CFBundleVersion)"
+          min_ios="$(plist_read MinimumOSVersion)"
+          test "$bundle_id" = 'ru.mesh.expressive'
+          test "$version" = '2.9.7'
+          test "$build" = '42'
+          test "$min_ios" = '15.0'
+          test -x "$app/MeshExpressive"
+          test "$(xcrun lipo -archs "$app/MeshExpressive")" = arm64
+          xcrun vtool -show-build "$app/MeshExpressive"
+          test ! -f "$app/embedded.mobileprovision"
+          plist_read CFBundleIcons >/dev/null
+          (cd build/ipa && zip -qry "../$IPA_NAME" Payload)
+          unzip -tq "build/$IPA_NAME"
+          unzip -Z1 "build/$IPA_NAME" > build/ipa/entries.txt
+          grep -Fx 'Payload/MeshExpressive.app/Assets.car' build/ipa/entries.txt
+          while IFS= read -r resource; do
+            relative="$(printf '%s' "$resource" | sed 's#^iosApp/build/resources/##')"
+            grep -Fx "Payload/MeshExpressive.app/$relative" build/ipa/entries.txt >/dev/null
+          done < <(find iosApp/build/resources/compose-resources -type f)
+          (cd build && shasum -a 256 "$IPA_NAME") > "build/encrypted/$IPA_NAME.sha256"
+          printf '%s\n' \
+            'label=Unofficial build from Mesh Expressive KMP 3.0.0' \
+            "upstream=$SOURCE_BASE" "source=$SOURCE_COMMIT" "tree=$SOURCE_TREE" \
+            "recipe=$GITHUB_SHA" "run_id=$GITHUB_RUN_ID" "run_number=$GITHUB_RUN_NUMBER" \
+            "bundle_id=$bundle_id" "bundle_version=$version" "bundle_build=$build" \
+            "min_ios=$min_ios" 'arch=arm64' 'signing=unsigned' 'tests=42/42' \
+            > build/encrypted/provenance.txt
+
+      - name: Encrypt IPA for private handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This certificate contains only the ephemeral public key, not the decryption key.
+          cat > build/ci-recipient.pem <<'PUBLIC_CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEKTCCApGgAwIBAgIUdtOxd8s8XDaF/aPPZ4k1xIaEuBcwDQYJKoZIhvcNAQEL
+          BQAwJDEiMCAGA1UEAwwZTWVzaCAzLjAuMCBidWlsZCB0cmFuc2ZlcjAeFw0yNjEy
+          MTUxNDQwMDZaFw0yNjEyMjIxNDQwMDZaMCQxIjAgBgNVBAMMGU1lc2ggMy4wLjAg
+          YnVpbGQgdHJhbnNmZXIwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQCX
+          TU2I8WTa3IQwdxDOpT7iqwSDv0+ZOZZccKAi/y8whQXLbt9aHkTWBSqm4jimtW6b
+          rZo2hgGWIX3heRt/+RXmBETnVZWWVJi/4s0whZA0kZVHNgfNz3f759hM60OyO8Tr
+          pLaR6QOaVB9hmUjBZjeca5rA39P6kTUa+JKuyxtrJxINO1kXUcLvkrEDujGPSmr5
+          o8su0Umh56Hf/u5ET8Kv0LIiul8DPq1JdPnP1OmMCs1uriiSwjB/N2nZ0SVgNHW+
+          +Hch8ABWUQbh3zf0/mUZIyfxwytYP3j5GADSuRTAfyPNQIFyPI1UWQI6Yfr+e+UM
+          i82vBjfdVGWwFEKntKluvf6ROK/lGk05/JKpf691q5ce92pXU1qFehHdWO8iWvsM
+          fH3i8JcZjhEA2CEZHkpWapigxWL3r8mKodKeWbvOtveB+GR/QVKtH7+rKqT5vLby
+          zGiX2km2Ita/NLR3wJhYKVoYQgZ2lpS05RfMoCbXcAsUiJgNKQ9NlCF1k2O1SScC
+          AwEAAaNTMFEwHQYDVR0OBBYEFKJaY+BeupgiPcht+vD/ZM/eiAhxMB8GA1UdIwQY
+          MBaAFKJaY+BeupgiPcht+vD/ZM/eiAhxMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
+          hvcNAQELBQADggGBABkPkLroqJmtwRQKkuHcnnUJNh1tuWMVYLzRGdASa0b+rhEo
+          UJYmXhv2Jpy6+RET2NazZRl5jd5sw9T+yehz+JAkYWZynqEs+7CGW6D2ZAfiz9xh
+          Iak+sWFez1EDv4TatjN12aovi5LlUuQNlsqw4tvEg789ZI1qNceMFCVVdJq/TDsl
+          Yo4ZEOICLmOWjmMggFGmUMoldSh/+wkbmOnmns7TxQ/pUPO6WJJ3L9wvaLZVcai3
+          GbTc2MlfuzN1E6OROVMZC2r8qt/CqcI+k8y9yhQ0je70iuwnFQR/FCCLeOo3f+XW
+          Trg/c0edFpuMXf8UqzEUrwkSiCXMckdvpbMF7zczg3KdbAOD+c7G32pMZvdfdWjR
+          bWYnrPTgDTw1KPWI3EuNGxNg/xH43AsurLiG8aokQLdBS7kB8WX5KkBqSrXa9U+w
+          H7FD8Kg43go3OX4JZiFcEJTwamD2dhsNWp27ullm/BBEZEqzzNhTc0JgMUi3Vu2h
+          dGXlssvKd3oBh+KEvw==
+          -----END CERTIFICATE-----
+          PUBLIC_CERT
+          "$(brew --prefix openssl@3)/bin/openssl" cms \
+            -encrypt -binary -aes-256-gcm -outform DER \
+            -in "build/$IPA_NAME" -out "build/encrypted/$IPA_NAME.cms" \
+            -recip build/ci-recipient.pem -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
+          test -s "build/encrypted/$IPA_NAME.cms"
+
+      - name: Upload only encrypted IPA and public provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mesh-v3.0.0-unofficial-encrypted-${{ github.run_number }}
+          path: build/encrypted/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
