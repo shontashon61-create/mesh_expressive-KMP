@@ -468,7 +468,7 @@ class MeshMainViewModel(
     }
 
     fun sendTestMarksNotification() {
-        showPlatformToast("Тестовое уведомление отправлено")
+        showPlatformToast("Тестовое уведомление МЭШ")
     }
 
     private val _customClubs = MutableStateFlow(sessionManager.customClubs)

@@ -1773,6 +1773,18 @@ data class GovExamItem(
 
     val numericBasis: Int?
         get() = normalizedMarkBasis.toIntOrNull()
+
+    /** Missing marks and absent thresholds do not imply success or failure. */
+    val passed: Boolean?
+        get() = when {
+            isCredit -> when (normalizedMarkValue) {
+                "1" -> true
+                "0" -> false
+                else -> null
+            }
+            positiveResultThreshold > 0 -> numericMark?.let { it >= positiveResultThreshold }
+            else -> null
+        }
 }
 
 @Serializable

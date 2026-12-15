@@ -392,7 +392,7 @@ fun AttendanceScreen(viewModel: MeshMainViewModel) {
                                     color = ScoreOrangeContainer
                                 ) {
                                     Text(
-                                        text = "Согласован",
+                                        text = "Запланирован",
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Bold,

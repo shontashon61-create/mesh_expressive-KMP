@@ -58,6 +58,12 @@ enum class RecipientSelectionMode {
     MANUAL
 }
 
+internal fun giftRecipient(mode: RecipientSelectionMode, manualId: String, selectedId: String, selectedName: String): RecipientOption {
+    val manual = mode == RecipientSelectionMode.MANUAL
+    val id = if (manual) manualId.trim().uppercase() else selectedId
+    return RecipientOption(id, if (manual) id else selectedName.ifBlank { id }, "")
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun GiftSendScreen(
@@ -78,24 +84,24 @@ fun GiftSendScreen(
     val schoolClassStudents by viewModel.schoolClassStudents.collectAsState()
     val isSchoolStudentsLoading by viewModel.isSchoolStudentsLoading.collectAsState()
 
-    val myGamifId = gamification.gamificationId ?: studentProfile.contingentGuid.ifEmpty { "SELF" }
+    val myGamifId = gamification.gamificationId?.takeIf { it.isNotBlank() } ?: "SELF"
 
     val initialGift by viewModel.selectedGiftForSend.collectAsState()
     val initialRecipientId by viewModel.targetRecipientGamifId.collectAsState()
 
-    var selectedGiftId by remember(initialGift, rewards) {
-        mutableStateOf(initialGift?.id ?: rewards.firstOrNull()?.id ?: "306")
+    var selectedGiftId by remember(initialGift?.id, studentProfile.id) {
+        mutableStateOf(initialGift?.id)
     }
     var isChangingGift by remember(initialGift) {
         mutableStateOf(initialGift == null)
     }
 
     var recipientSearchQuery by remember { mutableStateOf("") }
-    var selectedRecipientId by remember(initialRecipientId) {
+    var selectedRecipientId by remember(initialRecipientId, studentProfile.id) {
         mutableStateOf(initialRecipientId ?: "")
     }
-    var selectedRecipientName by remember { mutableStateOf("") }
-    var manualRecipientId by remember { mutableStateOf("") }
+    var selectedRecipientName by remember(initialRecipientId, studentProfile.id) { mutableStateOf("") }
+    var manualRecipientId by remember(studentProfile.id) { mutableStateOf("") }
     var recipientMode by remember { mutableStateOf(RecipientSelectionMode.CLASSMATES) }
 
     LaunchedEffect(recipientMode) {
@@ -112,8 +118,8 @@ fun GiftSendScreen(
     var resultDialogText by remember { mutableStateOf<String?>(null) }
     var isSuccessResult by remember { mutableStateOf(false) }
 
-    val selectedGift = rewards.find { it.id == selectedGiftId } ?: rewards.firstOrNull()
-    val giftCost = selectedGift?.costStars ?: 50
+    val selectedGift = if (selectedGiftId == null) rewards.firstOrNull() else rewards.find { it.id == selectedGiftId }
+    val giftCost = selectedGift?.costStars ?: 0
 
     val filteredGifts = remember(rewards, selectedCategory) {
         when (selectedCategory) {
@@ -125,7 +131,7 @@ fun GiftSendScreen(
     }
 
     // Comprehensive list of all available classmates
-    val allRecipients = remember(classmates, starLeaders) {
+    val allRecipients = remember(classmates, starLeaders, viewModel.isLoggedIn) {
         val fromClass = classmates.filter { !it.isCurrentUser }.map {
             RecipientOption(
                 id = it.gamificationId,
@@ -143,7 +149,7 @@ fun GiftSendScreen(
             )
         }
         val combined = (fromClass + fromLeaders).distinctBy { it.id.ifEmpty { it.name } }
-        if (combined.isEmpty()) {
+        if (combined.isEmpty() && !viewModel.isLoggedIn) {
             listOf(
                 RecipientOption("DEMO1001", "Алексей Смирнов", "ID: DEMO1001"),
                 RecipientOption("DEMO1002", "Дарья Васильева", "ID: DEMO1002", isBirthday = true),
@@ -182,11 +188,11 @@ fun GiftSendScreen(
         }
     }
 
-    val activeRecipientId = if (recipientMode == RecipientSelectionMode.MANUAL) manualRecipientId.trim().uppercase() else selectedRecipientId
+    val recipient = giftRecipient(recipientMode, manualRecipientId, selectedRecipientId, selectedRecipientName)
     val userCoins = gamification.coinsCount
     val isInfinite = gamification.infiniteStarsOverride
     val canAfford = userCoins >= giftCost
-    val canSend = canAfford && activeRecipientId.isNotBlank() && !isSending
+    val canSend = !selectedGift?.id.isNullOrBlank() && canAfford && recipient.id.isNotBlank() && !isSending
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -267,8 +273,9 @@ fun GiftSendScreen(
                             val statusText = when {
                                 isInfinite && !canAfford -> "В режиме бесконечных звезд отправка на сервер недоступна (нужно $giftCost реальных звезд)"
                                 !canAfford -> "Не хватает звезд на балансе"
-                                activeRecipientId.isBlank() -> "Выберите получателя ниже"
-                                else -> "Получатель: ${selectedRecipientName.ifBlank { activeRecipientId }}"
+                                selectedGift == null -> "Выберите подарок"
+                                recipient.id.isBlank() -> "Выберите получателя ниже"
+                                else -> "Получатель: ${recipient.name}"
                             }
                             Text(
                                 text = statusText,
@@ -298,14 +305,14 @@ fun GiftSendScreen(
 
                     Button(
                         onClick = {
-                            if (canSend) {
+                            if (canSend && !isSending) {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 isSending = true
                                 val finalComment = customWish.trim()
                                 viewModel.sendGift(
-                                    rewardId = selectedGiftId,
+                                    rewardId = selectedGift.id,
                                     costStars = giftCost,
-                                    gamificationId = activeRecipientId,
+                                    gamificationId = recipient.id,
                                     comment = finalComment,
                                     isAnonymous = isAnonymous
                                 ) { success, msg ->
@@ -514,7 +521,7 @@ fun GiftSendScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         pair.forEach { giftItem ->
-                            val isSelected = giftItem.id == selectedGiftId
+                            val isSelected = giftItem.id == selectedGift?.id
                             Box(modifier = Modifier.weight(1f)) {
                                 GiftItemCard(
                                     gift = giftItem,

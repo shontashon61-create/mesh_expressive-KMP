@@ -78,7 +78,8 @@ data class SimulationResult(
     /** Marks that could not be counted ("4-", out of range, expired point on an unknown scale). */
     val droppedMarksCount: Int = 0,
     /** False when five-point thresholds do not apply (confirmed ten-point scale or average above 5). */
-    val fivePointForecast: Boolean = true
+    val fivePointForecast: Boolean = true,
+    val mixedScales: Boolean = false
 )
 
 object MarkCalculatorEngine {
@@ -96,6 +97,14 @@ object MarkCalculatorEngine {
         limits: RoundingLimits
     ): SimulationResult {
         val scale = MarkScale.scaleOf(subject.marks)
+        // The diary also refuses to average marks on different scales.
+        if (scale == GradeScale.UNKNOWN && subject.marks.any { it.scale != GradeScale.UNKNOWN }) {
+            return SimulationResult(
+                baseAverage = 0.0, simAverage = 0.0, delta = 0.0, baseFinalMark = 0, simFinalMark = 0,
+                weightedSum = 0.0, totalWeight = 0.0, activePointsCount = 0, expiredPointsCount = 0,
+                goalHints = emptyMap(), safetyMargin = null, fivePointForecast = false, mixedScales = true
+            )
+        }
         var baseSum = 0.0
         var baseWeight = 0.0
         var sum = 0.0
@@ -103,7 +112,11 @@ object MarkCalculatorEngine {
         var droppedCount = 0
 
         for (item in existingMarks) {
-            val w = if (showWeighted) item.original.weight.coerceAtLeast(0.1) else 1.0
+            val w = if (showWeighted) item.original.weight else 1.0
+            if (!w.isFinite() || w <= 0.0) {
+                if (!item.isExcluded && item.simCountedValue != null) droppedCount++
+                continue
+            }
             // Base uses the same marks and rules as the simulation, so an unchanged set gives delta 0.
             // (It used to be compared with the server average, which showed a fake delta.)
             val baseValue = MarkScale.countedValue(item.original)
@@ -133,7 +146,8 @@ object MarkCalculatorEngine {
 
         for (vm in virtualMarks) {
             if (MarkScale.isInRange(vm.value, scale)) {
-                val w = if (showWeighted) vm.weight.coerceAtLeast(0.1) else 1.0
+                val w = if (showWeighted) vm.weight else 1.0
+                if (!w.isFinite() || w <= 0.0) continue
                 sum += vm.value * w
                 weight += w
             }

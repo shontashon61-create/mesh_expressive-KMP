@@ -44,6 +44,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import org.jetbrains.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ru.mesh.expressive.data.model.GradeScale
+import ru.mesh.expressive.data.model.MarkScale
 import ru.mesh.expressive.data.model.MarkItem
 import ru.mesh.expressive.data.model.RoundingLimits
 import ru.mesh.expressive.data.model.SubjectSummary
@@ -104,8 +106,8 @@ fun MarkCalculatorContent(
     var virtualMarks by remember(subject) {
         mutableStateOf<List<VirtualMark>>(emptyList())
     }
-    var editingExistingMark by remember { mutableStateOf<SimulatedExistingMark?>(null) }
-    var showLimitsDialog by remember { mutableStateOf(false) }
+    var editingExistingMark by remember(subject) { mutableStateOf<SimulatedExistingMark?>(null) }
+    var showLimitsDialog by remember(subject) { mutableStateOf(false) }
 
     val simResult = remember(subject, existingMarks, virtualMarks, showWeighted, roundingLimits) {
         MarkCalculatorEngine.calculate(
@@ -150,6 +152,8 @@ fun MarkCalculatorContent(
                             overflow = TextOverflow.Ellipsis
                         )
                         val limitsLabel = when {
+                            simResult.mixedScales -> "У оценок разные шкалы"
+                            simResult.scale == GradeScale.TEN -> "10-балльная шкала"
                             roundingLimits.isManualOverride -> "Свои пороги округления"
                             roundingLimits.isFromServer -> "Школьные пороги МЭШ"
                             else -> "Стандарт МЭШ (${formatScore(roundingLimits.three)} / ${formatScore(roundingLimits.four)} / ${formatScore(roundingLimits.five)})"
@@ -173,7 +177,7 @@ fun MarkCalculatorContent(
                             )
                         }
                     }
-                    ExpressiveIconButton(tooltipText = "Пороги округления", onClick = { showLimitsDialog = true }) {
+                    if (simResult.fivePointForecast) ExpressiveIconButton(tooltipText = "Пороги округления", onClick = { showLimitsDialog = true }) {
                         Icon(
                             imageVector = Icons.Rounded.Tune,
                             contentDescription = "Пороги округления"
@@ -202,7 +206,7 @@ fun MarkCalculatorContent(
             )
 
             // 2. Quick Add Sandbox
-            Surface(
+            if (!simResult.mixedScales) Surface(
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.fillMaxWidth()
@@ -218,6 +222,7 @@ fun MarkCalculatorContent(
                     ) {
                         Text(
                             text = "Добавить оценки в песочницу",
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
@@ -243,12 +248,14 @@ fun MarkCalculatorContent(
                         )
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
+                        maxItemsInEachRow = 5,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        listOf(5, 4, 3, 2).forEach { value ->
-                            val (bg, fg) = gradeColors(value, isDark)
+                        MarkScale.calculatorChoices(simResult.scale).forEach { value ->
+                            val (bg, fg) = gradeColors(value, isDark, simResult.scale)
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = bg,
@@ -294,7 +301,7 @@ fun MarkCalculatorContent(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 virtualMarks.forEach { vm ->
-                                    val (bg, fg) = gradeColors(vm.value, isDark)
+                                    val (bg, fg) = gradeColors(vm.value, isDark, simResult.scale)
                                     Surface(
                                         shape = PillShape,
                                         color = bg,
@@ -461,7 +468,9 @@ fun MarkCalculatorContent(
                         }
                     }
 
-                    if (existingMarks.isEmpty()) {
+                    if (simResult.mixedScales) {
+                        Text("Оценки по разным шкалам нельзя усреднять вместе.", style = MaterialTheme.typography.bodySmall)
+                    } else if (existingMarks.isEmpty()) {
                         Text(
                             text = "Список отдельных оценок пуст — расчёт идёт от среднего балла.",
                             style = MaterialTheme.typography.bodySmall,
@@ -496,6 +505,7 @@ fun MarkCalculatorContent(
     editingExistingMark?.let { target ->
         ExistingMarkEditDialog(
             item = target,
+            scale = target.original.scale.takeUnless { it == GradeScale.UNKNOWN } ?: simResult.scale,
             onDismiss = { editingExistingMark = null },
             onSelectOverride = { newVal ->
                 existingMarks = existingMarks.map {
@@ -645,7 +655,7 @@ private fun HeroSimulationCard(
             }
 
             // Threshold track 2.00 .. 5.00
-            ThresholdProgressTrack(
+            if (simResult.fivePointForecast) ThresholdProgressTrack(
                 average = animatedAvg.toDouble(),
                 limits = limits,
                 barColor = animGradeFg,
@@ -766,21 +776,23 @@ private fun ExistingSimMarkPlaque(
     val displayText = when {
         item.isExcluded -> item.original.rawValue.ifBlank { item.original.effectiveValue.toString() }
         item.overrideValue != null -> "${item.overrideValue}"
-        item.isPointLike && item.original.isPointExpired -> "2"
+        item.isPointLike && item.original.isPointExpired -> item.simCountedValue?.toString() ?: "—"
         item.isPointLike -> "•"
         else -> item.original.rawValue.ifBlank { item.original.value.toString() }
     }
 
     val (bg, fg) = when {
         item.isExcluded -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
-        item.overrideValue != null -> gradeColors(item.overrideValue, isDark)
-        item.isPointLike && item.original.isPointExpired -> gradeColors(2, isDark)
+        item.overrideValue != null -> gradeColors(item.overrideValue, isDark, item.original.scale)
+        item.isPointLike && item.original.isPointExpired -> item.simCountedValue?.let {
+            gradeColors(it, isDark, item.original.scale)
+        } ?: (MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant)
         item.isPointLike -> {
             val amberBg = if (isDark) Color(0xFF4E342E) else Color(0xFFFFF3E0)
             val amberFg = if (isDark) Color(0xFFFFB74D) else Color(0xFFE65100)
             amberBg to amberFg
         }
-        item.original.value in 2..5 -> gradeColors(item.original.value, isDark)
+        item.original.value in 2..5 -> gradeColors(item.original.value, isDark, item.original.scale)
         else -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface
     }
 
@@ -825,9 +837,11 @@ private fun ExistingSimMarkPlaque(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ExistingMarkEditDialog(
     item: SimulatedExistingMark,
+    scale: GradeScale,
     onDismiss: () -> Unit,
     onSelectOverride: (Int) -> Unit,
     onToggleExclude: () -> Unit,
@@ -850,12 +864,14 @@ private fun ExistingMarkEditDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
+                    maxItemsInEachRow = 5,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(5, 4, 3, 2).forEach { v ->
-                        val (bg, fg) = gradeColors(v, isDark)
+                    MarkScale.calculatorChoices(scale).forEach { v ->
+                        val (bg, fg) = gradeColors(v, isDark, scale)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = bg,
@@ -1008,7 +1024,10 @@ private fun LimitSliderRow(
     }
 }
 
-private fun gradeColors(value: Int, isDark: Boolean): Pair<Color, Color> {
+private fun gradeColors(value: Int, isDark: Boolean, scale: GradeScale = GradeScale.FIVE): Pair<Color, Color> {
+    // Don't flag a 10 as a failing grade using the five-point palette.
+    if (scale == GradeScale.TEN) return if (isDark) Color(0xFF1A3248) to Color(0xFF64B5F6)
+        else Color(0xFFE3F2FD) to Color(0xFF1565C0)
     return when (value) {
         5 -> if (isDark) Color(0xFF1B3B22) to Color(0xFF81C784) else Color(0xFFE8F5E9) to Color(0xFF2E7D32)
         4 -> if (isDark) Color(0xFF1A3248) to Color(0xFF64B5F6) else Color(0xFFE3F2FD) to Color(0xFF1565C0)

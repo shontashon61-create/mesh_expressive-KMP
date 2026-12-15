@@ -1147,16 +1147,13 @@ fun SettingsScreen(
                     }
                     ExpressiveSegmentedCard(index = 4, count = 5) {
                         FilledTonalButton(
-                            onClick = {
-                                viewModel.sendTestMarksNotification()
-                                showPlatformToast("Тестовое уведомление отправлено")
-                            },
+                            onClick = viewModel::sendTestMarksNotification,
                             shape = PillShape,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Rounded.Notifications, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Отправить тестовое уведомление")
+                            Text("Показать тестовое уведомление")
                         }
                     }
                 }

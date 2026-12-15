@@ -531,7 +531,7 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "Пока без оценок в четверти",
+                                text = "Нет данных в этом рейтинге",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -551,7 +551,7 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
                         }
                     }
 
-                    items(unratedStudents, key = { it.profileId }) { cm ->
+                    items(unratedStudents) { cm ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = ExpressiveCardShape,
@@ -592,7 +592,8 @@ fun RatingScreen(viewModel: MeshMainViewModel) {
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
                                         Text(
-                                            text = "ID: ${cm.gamificationId} • Не аттестован(а)",
+                                            text = if (cm.gamificationId.isBlank()) "Нет данных о месте"
+                                                else "ID: ${cm.gamificationId} • Нет данных о месте",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                                         )

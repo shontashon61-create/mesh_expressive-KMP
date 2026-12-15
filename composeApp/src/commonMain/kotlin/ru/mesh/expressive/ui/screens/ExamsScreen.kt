@@ -313,7 +313,8 @@ private fun ExamsResultsTab(
 
 @Composable
 private fun ExamsHeroSummaryCard(exams: List<GovExamItem>) {
-    val passedCount = exams.count { isExamPassed(it) }
+    val results = exams.mapNotNull { it.passed }
+    val passedCount = results.count { it }
     val egeScores = exams
         .filter { it.formaGia.equals("ЕГЭ", ignoreCase = true) || it.percentMarkValue != null }
         .mapNotNull { it.percentMarkValue ?: it.numericMark }
@@ -322,7 +323,7 @@ private fun ExamsHeroSummaryCard(exams: List<GovExamItem>) {
         .mapNotNull { it.numericMark }
         .filter { it in 2..5 }
 
-    val progressFraction = if (exams.isNotEmpty()) passedCount.toFloat() / exams.size.toFloat() else 0f
+    val progressFraction = if (results.isNotEmpty()) passedCount.toFloat() / results.size else 0f
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -368,7 +369,7 @@ private fun ExamsHeroSummaryCard(exams: List<GovExamItem>) {
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            M3WavyProgressIndicator(
+            if (results.isNotEmpty()) M3WavyProgressIndicator(
                 progress = progressFraction,
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.16f)
@@ -385,7 +386,8 @@ private fun ExamsHeroSummaryCard(exams: List<GovExamItem>) {
                     color = MaterialTheme.colorScheme.surface
                 ) {
                     Text(
-                        text = "Порог пройден: $passedCount/${exams.size}",
+                        text = if (results.isEmpty()) "Нет данных о сдаче"
+                            else "Порог пройден: $passedCount/${results.size}",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -437,7 +439,7 @@ private fun GovExamCard(
     val statusColor = resolveExamColor(exam, isDark)
     val badgeText = when {
         exam.percentMarkValue != null && exam.isApprobation -> "% выполнения"
-        exam.isCredit || exam.formaGia.equals("Другое", ignoreCase = true) -> "Зачётная работа"
+        exam.isCredit -> "Зачётная работа"
         else -> "Тестовый балл"
     }
 
@@ -577,8 +579,8 @@ private fun ExamCircularBadge(
 ) {
     val targetFraction = remember(exam) {
         when {
-            exam.isCredit || exam.formaGia.equals("Другое", ignoreCase = true) -> {
-                if (exam.normalizedMarkValue == "1") 1f else 0.15f
+            exam.isCredit -> {
+                if (exam.passed == true) 1f else 0f
             }
             exam.percentMarkValue != null && exam.isApprobation -> {
                 (exam.percentMarkValue.toFloat() / 100f).coerceIn(0f, 1f)
@@ -601,8 +603,12 @@ private fun ExamCircularBadge(
 
     val displayValue = remember(exam) {
         when {
-            exam.isCredit || exam.formaGia.equals("Другое", ignoreCase = true) -> {
-                if (exam.normalizedMarkValue == "1") "Зачёт" else "Незач."
+            exam.isCredit -> {
+                when (exam.passed) {
+                    true -> "Зачёт"
+                    false -> "Незач."
+                    null -> "—"
+                }
             }
             exam.percentMarkValue != null && exam.isApprobation -> "${exam.percentMarkValue}%"
             exam.normalizedMarkValue.isNotBlank() -> exam.normalizedMarkValue
@@ -650,7 +656,7 @@ private fun GovExamDetailBottomSheet(
     val scope = rememberCoroutineScope()
     val isDark = ru.mesh.expressive.ui.theme.LocalIsDarkTheme.current
     val statusColor = resolveExamColor(exam, isDark)
-    val passed = isExamPassed(exam)
+    val passed = exam.passed
     var isDownloading by remember { mutableStateOf(false) }
 
     PlatformModalBottomSheet(
@@ -699,7 +705,11 @@ private fun GovExamDetailBottomSheet(
                             color = statusColor.copy(alpha = 0.15f)
                         ) {
                             Text(
-                                text = if (passed) "Порог пройден" else "Ниже порога",
+                                text = when (passed) {
+                                    true -> if (exam.isCredit) "Зачёт" else "Порог пройден"
+                                    false -> if (exam.isCredit) "Незачёт" else "Ниже порога"
+                                    null -> if (exam.numericMark == null || exam.isCredit) "Нет результата" else "Порог неизвестен"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = statusColor,
@@ -1448,44 +1458,10 @@ private fun ExamsRatingTab(
     }
 }
 
-private fun isExamPassed(exam: GovExamItem): Boolean {
-    if (exam.isCredit || exam.formaGia.equals("Другое", ignoreCase = true)) {
-        return exam.normalizedMarkValue == "1"
-    }
-    val numeric = exam.numericMark ?: return false
-    return if (exam.positiveResultThreshold > 0) {
-        numeric >= exam.positiveResultThreshold
-    } else if (numeric in 2..5) {
-        numeric >= 3
-    } else {
-        true
-    }
-}
-
-private fun resolveExamColor(exam: GovExamItem, isDark: Boolean): Color {
-    val green = if (isDark) ScoreGreenDark else ScoreGreenLight
-    val orange = if (isDark) ScoreOrangeDark else ScoreOrangeLight
-    val red = if (isDark) ScoreRedDark else ScoreRedLight
-
-    if (exam.isCredit || exam.formaGia.equals("Другое", ignoreCase = true)) {
-        return if (exam.normalizedMarkValue == "1") green else red
-    }
-
-    if (exam.formaGia.equals("ОГЭ", ignoreCase = true) || exam.formaGia.startsWith("ГВЭ", ignoreCase = true)) {
-        return when (exam.normalizedMarkValue) {
-            "5" -> green
-            "4" -> orange
-            else -> red
-        }
-    }
-
-    val score = exam.percentMarkValue ?: exam.numericMark ?: return orange
-    return when {
-        exam.positiveResultThreshold > 0 && score < exam.positiveResultThreshold -> red
-        score >= 85 -> green
-        score >= 50 -> orange
-        else -> red
-    }
+private fun resolveExamColor(exam: GovExamItem, isDark: Boolean): Color = when (exam.passed) {
+    true -> if (isDark) ScoreGreenDark else ScoreGreenLight
+    false -> if (isDark) ScoreRedDark else ScoreRedLight
+    null -> if (isDark) Color.LightGray else Color.DarkGray
 }
 
 private fun formatExamDate(raw: String): String {

@@ -255,4 +255,50 @@ class MarkScaleTest {
         assertEquals(1, result.droppedMarksCount)
         assertEquals(GradeScale.TEN, result.scale)
     }
+
+    @Test fun invalidWeightsDoNotInventMarksOrPoisonAverage() {
+        val subject = SubjectSummary(marks = listOf(mark(4), mark(3, weight = 0.0),
+            mark(5, weight = Double.POSITIVE_INFINITY), mark(2, weight = -1.0)))
+        val avg = MarkScale.average(subject.marks, weighted = true)
+        assertNear(4.0, avg.value)
+        assertEquals(1, avg.countedMarks)
+        assertEquals(3, avg.droppedMarks)
+        val marks = MarkCalculatorEngine.buildInitialExistingMarks(subject)
+        val weighted = MarkCalculatorEngine.calculate(subject, marks, emptyList(), true, RoundingLimits())
+        assertNear(avg.value, weighted.simAverage)
+        assertEquals(3, weighted.droppedMarksCount)
+        val simple = MarkCalculatorEngine.calculate(subject, marks, emptyList(), false, RoundingLimits())
+        assertNear(3.5, simple.simAverage)
+    }
+
+    @Test fun smallPositiveWeightIsNotSilentlyRoundedUp() {
+        val subject = SubjectSummary(marks = listOf(mark(5, weight = 0.05), mark(3)))
+        val marks = MarkCalculatorEngine.buildInitialExistingMarks(subject)
+        val weighted = MarkCalculatorEngine.calculate(subject, marks, emptyList(), true, RoundingLimits())
+        assertNear(MarkScale.average(subject.marks, true).value, weighted.simAverage)
+    }
+
+    @Test fun tenPointChoicesAndEditsCoverActualScale() {
+        assertEquals((10 downTo 1).toList(), MarkScale.calculatorChoices(GradeScale.TEN).toList())
+        assertEquals((5 downTo 2).toList(), MarkScale.calculatorChoices(GradeScale.FIVE).toList())
+        val subject = SubjectSummary(marks = listOf(mark(3, scale = GradeScale.TEN)))
+        val marks = MarkCalculatorEngine.buildInitialExistingMarks(subject)
+        val add = MarkCalculatorEngine.calculate(subject, marks,
+            listOf(ru.mesh.expressive.util.VirtualMark(1, 10, 1.0)), true, RoundingLimits())
+        assertNear(6.5, add.simAverage)
+        val edit = MarkCalculatorEngine.calculate(subject, listOf(marks.single().copy(overrideValue = 1)),
+            emptyList(), true, RoundingLimits())
+        assertNear(1.0, edit.simAverage)
+        assertFalse(edit.fivePointForecast)
+    }
+
+    @Test fun mixedScalesDoNotProduceBogusForecast() {
+        val subject = SubjectSummary(marks = listOf(mark(5, scale = GradeScale.FIVE), mark(3, scale = GradeScale.TEN)))
+        val result = MarkCalculatorEngine.calculate(subject, MarkCalculatorEngine.buildInitialExistingMarks(subject),
+            emptyList(), true, RoundingLimits())
+        assertTrue(result.mixedScales)
+        assertFalse(result.fivePointForecast)
+        assertNear(0.0, result.simAverage)
+        assertTrue(result.goalHints.isEmpty())
+    }
 }

@@ -138,6 +138,7 @@ private fun CollegeLegendChip(
 fun ScheduleScreen(viewModel: MeshMainViewModel) {
     val haptic = LocalHapticFeedback.current
     val weekSchedule by viewModel.weekSchedule.collectAsState()
+    val student by viewModel.studentProfile.collectAsState()
     val scheduleToday by viewModel.scheduleToday.collectAsState()
     val scheduleTomorrow by viewModel.scheduleTomorrow.collectAsState()
     val isCompactSchedule by viewModel.isCompactSchedule.collectAsState()
@@ -204,7 +205,7 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
     }
 
     // Автоматическая подгрузка расписания уроков для выбранной недели, если данных еще нет в кэше
-    LaunchedEffect(weekOffset) {
+    LaunchedEffect(weekDays.firstOrNull()?.dateStr, student.id, student.contingentGuid) {
         val firstDate = weekDays.firstOrNull()?.dateStr ?: return@LaunchedEffect
         val lastDate = weekDays.lastOrNull()?.dateStr ?: return@LaunchedEffect
         val isAlreadyCached = weekDays.all { weekSchedule.containsKey(it.dateStr) }

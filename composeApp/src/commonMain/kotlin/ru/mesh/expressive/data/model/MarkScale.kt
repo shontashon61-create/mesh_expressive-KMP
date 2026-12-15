@@ -99,6 +99,9 @@ object MarkScale {
         return if (explicit.size == 1) explicit.first() else GradeScale.UNKNOWN
     }
 
+    internal fun calculatorChoices(scale: GradeScale): IntProgression =
+        if (scale == GradeScale.TEN) TEN_RANGE.reversed() else FIVE_RANGE.reversed()
+
     fun isInRange(value: Int, scale: GradeScale): Boolean = when (scale) {
         GradeScale.FIVE -> value in FIVE_RANGE
         GradeScale.TEN -> value in TEN_RANGE
@@ -154,11 +157,13 @@ object MarkScale {
             when (val c = classify(mark)) {
                 is MarkCount.Counted -> {
                     val w = if (weighted) mark.weight else 1.0
-                    if (w > 0.0) {
+                    if (w.isFinite() && w > 0.0) {
                         sum += c.value * w
                         totalWeight += w
+                        counted++
+                    } else {
+                        dropped++
                     }
-                    counted++
                 }
                 MarkCount.PendingPoint -> pending++
                 MarkCount.Dropped -> dropped++

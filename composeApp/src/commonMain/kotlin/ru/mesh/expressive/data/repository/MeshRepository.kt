@@ -1000,6 +1000,13 @@ class MeshRepository(val sessionManager: SessionManager) {
         _unauthorizedEvent.tryEmit(Unit)
     }
 
+    // A profile switch must not split a refresh between two children.
+    private val profileDataMutex = Mutex()
+    private val fetchStateMutex = Mutex()
+    @Volatile
+    private var isFetchingRemote = false
+    private var pendingForceRefresh = false
+
     init {
         MeshNetworkClient.onUnauthorizedListener = {
             notifyUnauthorized()
@@ -1835,6 +1842,17 @@ class MeshRepository(val sessionManager: SessionManager) {
         _works.value = emptyList()
         _mealsBalance.value = MealsBalance()
         _ratingInfo.value = RatingInfo()
+        _academicClassRanks.value = emptyList()
+        _cachedLessonRanksMap.clear()
+        _eventsFeed.value = emptyList()
+        _periodsSchedules.value = emptyList()
+        _corePeriods.value = emptyList()
+        _vacationPeriods.value = emptyList()
+        _upcomingVacation.value = null
+        _workbookState.value = WorkbookUiState()
+        lessonWorkIdCache.clear()
+        realCoinsCount = null
+        rawAttendanceDto = null
         _attendance.value = AttendanceSummary()
         _portfolioAchievements.value = emptyList()
         _portfolioDiagnostics.value = emptyList()
@@ -1851,15 +1869,15 @@ class MeshRepository(val sessionManager: SessionManager) {
         _softSkillsState.value = SoftSkillsUiState()
     }
 
-    private val fetchStateMutex = Mutex()
-    @Volatile
-    private var isFetchingRemote = false
-    private var pendingForceRefresh = false
-
     /**
      * Лёгкое фоновое обновление только оценок (отдельный поток раз в 2 мин).
      */
-    suspend fun refreshMarksOnly() = withContext(Dispatchers.IO) {
+    suspend fun refreshMarksOnly() {
+        if (isFetchingRemote) return
+        profileDataMutex.withLock { refreshCurrentMarks() }
+    }
+
+    private suspend fun refreshCurrentMarks() = withContext(Dispatchers.IO) {
         if (isFetchingRemote || !sessionManager.isLoggedIn) return@withContext
         if (RegionRegistry.currentRegion.isGosuslugiProvider) {
             fetchGosuslugiRemoteDataInternal()
@@ -1960,18 +1978,17 @@ class MeshRepository(val sessionManager: SessionManager) {
         forceRefresh: Boolean = false,
         onCriticalDataReady: (() -> Unit)? = null
     ) = withContext(Dispatchers.IO) {
-        val shouldStart = fetchStateMutex.withLock {
-            if (isFetchingRemote) {
-                if (forceRefresh) {
-                    pendingForceRefresh = true
-                }
-                false
-            } else {
-                isFetchingRemote = true
-                true
-            }
+        val alreadyRunning = fetchStateMutex.withLock {
+            if (isFetchingRemote && forceRefresh) pendingForceRefresh = true
+            isFetchingRemote
         }
-        if (!shouldStart) return@withContext
+        if (!alreadyRunning) profileDataMutex.withLock {
+            refreshCurrentProfile(forceRefresh, onCriticalDataReady)
+        }
+    }
+
+    private suspend fun refreshCurrentProfile(forceRefresh: Boolean, onCriticalDataReady: (() -> Unit)?) {
+        fetchStateMutex.withLock { isFetchingRemote = true }
         try {
             fetchRemoteDataInternal(
                 forceRefresh = forceRefresh,
@@ -1981,6 +1998,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 val hasPending = fetchStateMutex.withLock {
                     val pending = pendingForceRefresh
                     pendingForceRefresh = false
+                    if (!pending) isFetchingRemote = false
                     pending
                 }
                 if (!hasPending) break
@@ -1998,8 +2016,11 @@ class MeshRepository(val sessionManager: SessionManager) {
                 )
             }
         } finally {
-            fetchStateMutex.withLock {
-                isFetchingRemote = false
+            withContext(kotlinx.coroutines.NonCancellable) {
+                fetchStateMutex.withLock {
+                    isFetchingRemote = false
+                    pendingForceRefresh = false
+                }
             }
         }
     }
@@ -6971,7 +6992,10 @@ class MeshRepository(val sessionManager: SessionManager) {
         return EpguWelcomeResult(lastCode, null)
     }
 
-    suspend fun loadScheduleForDateRange(beginDate: String, endDate: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun loadScheduleForDateRange(beginDate: String, endDate: String): Boolean =
+        profileDataMutex.withLock { loadCurrentSchedule(beginDate, endDate) }
+
+    private suspend fun loadCurrentSchedule(beginDate: String, endDate: String): Boolean = withContext(Dispatchers.IO) {
         if (ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.isGosuslugiProvider) {
             return@withContext loadGosuslugiScheduleForDateRange(beginDate, endDate)
         }
@@ -7174,28 +7198,31 @@ class MeshRepository(val sessionManager: SessionManager) {
     }
 
     suspend fun selectChild(childId: String) {
-        if (childId.isBlank()) return
-        val currentChildren = _childrenList.value
-        val selected = currentChildren.firstOrNull { it.id == childId }
-        sessionManager.selectedChildId = childId
-        if (RegionRegistry.currentRegion.isGosuslugiProvider) {
-            sessionManager.epguStudentId = childId
-            sessionManager.epguMdmId = null
-        } else {
-            val numericId = childId.toLongOrNull() ?: 0L
-            if (numericId > 0L) {
-                sessionManager.studentId = numericId
-                sessionManager.personId = numericId
+        profileDataMutex.withLock {
+            if (childId.isBlank()) return
+            val children = _childrenList.value
+            val selected = children.firstOrNull { it.id == childId } ?: return
+            val isEpgu = RegionRegistry.currentRegion.isGosuslugiProvider
+            val studentId = childId.toLongOrNull()?.takeIf { it > 0L }
+            if (!isEpgu && studentId == null) return
+
+            sessionManager.selectedChildId = childId
+            if (isEpgu) {
+                sessionManager.epguStudentId = childId
+                sessionManager.epguMdmId = null
+            } else if (studentId != null) {
+                sessionManager.studentId = studentId
+                sessionManager.personId = studentId
             }
-        }
-        val savedChildren = _childrenList.value
-        val savedParentFlag = _isParentAccount.value
-        sessionManager.clearCache()
-        sessionManager.cachedChildrenList = savedChildren
-        sessionManager.isParentAccount = savedParentFlag
-        if (selected != null) {
-            _studentProfile.value = _studentProfile.value.copy(
+            sessionManager.classUid = ""
+            sessionManager.classUnitId = 0L
+            sessionManager.clearCache()
+            sessionManager.cachedChildrenList = children
+            sessionManager.isParentAccount = _isParentAccount.value
+            clearToEmpty()
+            _studentProfile.value = StudentProfile(
                 id = selected.id,
+                personId = if (isEpgu) 0L else studentId ?: 0L,
                 firstName = selected.firstName,
                 lastName = selected.lastName,
                 middleName = selected.middleName,
@@ -7203,21 +7230,16 @@ class MeshRepository(val sessionManager: SessionManager) {
                 schoolName = selected.schoolName
             )
         }
-        _weekSchedule.value = emptyMap()
-        _homeworkList.value = emptyList()
-        _subjectSummaries.value = emptyList()
-        fetchRemoteData()
+        fetchRemoteData(forceRefresh = true)
     }
 
     fun logout() {
         _childrenList.value = emptyList()
         _isParentAccount.value = false
         sessionManager.logout()
-        _corePeriods.value = emptyList()
         _epguRegions.value = emptyList()
         _epguSyncError.value = null
-        _workbookState.value = WorkbookUiState()
-        _cachedLessonRanksMap.clear()
+        clearToEmpty()
         loadDemoData()
     }
 
