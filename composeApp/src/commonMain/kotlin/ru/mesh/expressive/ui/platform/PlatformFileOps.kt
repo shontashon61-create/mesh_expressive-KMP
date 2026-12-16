@@ -19,6 +19,9 @@ expect fun platformOpenAttachment(url: String, fileName: String)
 
 expect fun platformGetDownloadedFileNames(): Set<String>
 
-expect suspend fun platformReadBytesFromUriOrPath(uriOrPath: String): Pair<String, Pair<String, ByteArray>>?
+expect suspend fun platformReadBytesFromUriOrPath(
+    uriOrPath: String,
+    maxBytes: Long = DOCUMENT_READ_LIMIT
+): Pair<String, Pair<String, ByteArray>>?
 
 expect fun platformClearWebCookies()

@@ -91,6 +91,53 @@ class CdzFeatureRegressionTest {
     }
 
     @Test
+    fun filteredAiPromptAndReapplyUseOriginalTaskNumbers() {
+        val tasks = listOf(10L, 20L, 30L).map { id ->
+            val withImage = obj("""{"question":[{"type":"content/image","file_url":"/assets/q$id.png"}]}""")
+            CdzTask(id, 1, 0, "answer/free", withImage.optJSONArray("question")!!, emptyJsonObject(), null)
+        }
+        val filtered = listOf(tasks[1], tasks[2])
+        val numbers = tasks.cdzAiTaskNumbers()
+        val imageData = collectCdzImages(filtered, numbers)
+        assertEquals(setOf(2, 3), imageData.imageTagsByTask.keys)
+        assertTrue(imageData.imageTagsByTask.getValue(2).single().contains("/assets/q20.png"))
+        val prompt = buildCdzPromptText(
+            "ЦДЗ", filtered, CdzPromptMode.SCRIPT, 0, emptyList(), imageData.imageTagsByTask, numbers,
+        )
+        assertFalse(prompt.contains("Задание 1 ["))
+        assertTrue(prompt.contains("Задание 2 ["))
+        assertTrue(prompt.contains("Задание 3 ["))
+        val script = """{"answers":[{"task":2,"answer":"первый"},{"task":3,"answer":"второй"}]}"""
+        val original = parseAiScriptResponse(script, filtered, numbers)
+        val reapplied = parseAiScriptResponse(script, tasks, numbers)
+        assertEquals(setOf(20L, 30L), original.answersByTaskId.keys)
+        assertEquals(original.answersByTaskId, reapplied.answersByTaskId)
+        val guessed = parseAiScriptResponse("""[{"answer":"мимо"},{"task":1,"answer":"мимо"}]""", filtered, numbers)
+        assertTrue(guessed.answersByTaskId.isEmpty())
+        assertEquals(2, guessed.warnings.size)
+    }
+
+    @Test
+    fun clearedLocalAnswerSurvivesRestoreWithoutResurrectingServerText() {
+        val remote = obj("""{"@answer_type":"answer/free","string":"server"}""")
+        val task = CdzTask(7L, 1, 0, "answer/free", emptyJsonArray(), emptyJsonObject(), remote)
+        val clear = updateCdzDraft(CdzDraftState(mapOf(7L to remote), setOf(7L)), 7L, emptyJsonObject())
+        assertEquals(emptyJsonObject(), clear.answers[7L])
+        assertTrue(clear.saved.isEmpty())
+        val restored = restoreCdzDraft(listOf(task), JsonObject(clear.answers.mapKeys { it.key.toString() }), clear.saved)
+        assertEquals(clear, restored)
+    }
+
+    @Test
+    fun autoFinishWaitsBeforeDecidingAndDoesNotDiscardLocalEdits() {
+        assertEquals(CdzAutoFinishDecision.Wait, cdzAutoFinishDecision(true, true, true))
+        assertEquals(CdzAutoFinishDecision.Wait, cdzAutoFinishDecision(true, true, false))
+        assertEquals(CdzAutoFinishDecision.Confirm, cdzAutoFinishDecision(true, false, true))
+        assertEquals(CdzAutoFinishDecision.Complete, cdzAutoFinishDecision(true, false, false))
+        assertEquals(CdzAutoFinishDecision.Stop, cdzAutoFinishDecision(false, true, false))
+    }
+
+    @Test
     fun olderGapInputFormatIsVisibleInResults() {
         val answer = obj("""{"text_input_answer":[{"position_id":"a","string":"one"},{"position_id":"b","input_strings":["two","two","second"]}]}""")
         val result = gapAnswers(answer, null)

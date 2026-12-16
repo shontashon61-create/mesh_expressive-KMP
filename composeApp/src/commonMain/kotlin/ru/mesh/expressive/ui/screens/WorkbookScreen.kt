@@ -109,7 +109,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.datetime.Clock
+import kotlinx.datetime.Instant
 import kotlinx.datetime.Month
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -297,8 +299,25 @@ fun WorkbookScreen(viewModel: MeshMainViewModel) {
     val replacePhotoLauncher = rememberImagePickerLauncher { acceptReplacement(it) }
     val replaceCameraLauncher = rememberPlatformCameraLauncher { acceptReplacement(it) }
 
-    LaunchedEffect(profileKey) {
-        if (state.subjects.isEmpty() && state.latestWorks.isEmpty() && !state.isLoading) {
+    val weekSchedule by viewModel.weekSchedule.collectAsState()
+    val scheduleToday by viewModel.scheduleToday.collectAsState()
+    val timeZone = TimeZone.currentSystemDefault()
+    val day = Instant.fromEpochMilliseconds(nowMs).toLocalDateTime(timeZone).date.toString()
+    val windows = remember(day, weekSchedule[day], scheduleToday, timeZone) {
+        WorkbookTimeUtils.lessonWindows(weekSchedule[day] ?: scheduleToday.forDiaryDate(day), timeZone)
+    }
+    // The existing one-second timer drives the boundary check, not one network request per tick.
+    val activeWindows = WorkbookTimeUtils.activeWindows(windows, nowMs)
+    LaunchedEffect(profileKey, day, activeWindows) {
+        if (!isCurrentStudent() || state.isUnsupportedRegion) return@LaunchedEffect
+        if (state.isLoading) {
+            // A successful overview refreshes active lessons itself. On failure,
+            // do not lose a lesson boundary crossed while the overview was loading.
+            val loaded = viewModel.workbookState.first { !it.isLoading }
+            if (isCurrentStudent() && !loaded.isUnsupportedRegion && !loaded.isLoadingActiveLessons && loaded.error != null) {
+                viewModel.refreshActiveWorkbookLessons()
+            }
+        } else if (state.subjects.isEmpty() && state.latestWorks.isEmpty()) {
             viewModel.loadWorkbookOverview()
         } else {
             viewModel.refreshActiveWorkbookLessons()

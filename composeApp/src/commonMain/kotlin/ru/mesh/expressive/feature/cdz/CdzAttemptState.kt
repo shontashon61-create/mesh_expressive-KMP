@@ -23,7 +23,7 @@ internal fun restoreCdzDraft(
     val saved = linkedSetOf<Long>()
     for (task in tasks) {
         val cached = local.optJSONObject(task.id.toString())
-        val edited = cached != null && task.id !in localSaved
+        val edited = cached != null && (cached.isEmpty() || task.id !in localSaved)
         val answer = if (edited) cached else task.serverAnswer?.takeIf { it.isNotEmpty() } ?: cached
         if (answer != null) {
             answers[task.id] = answer
@@ -40,6 +40,30 @@ internal fun isCdzSaveCurrent(
     submitted: JsonObject,
     currentDraft: JsonObject?,
 ): Boolean = requestedAttempt == currentAttempt && submitted == currentDraft
+
+internal fun updateCdzDraft(
+    state: CdzDraftState,
+    taskId: Long,
+    answer: JsonObject,
+): CdzDraftState {
+    // An empty entry represents an explicit clear, not a missing local answer.
+    val next = if (hasAnswer(answer)) answer else emptyJsonObject()
+    if (state.answers[taskId] == next) return state
+    return CdzDraftState(state.answers + (taskId to next), state.saved - taskId)
+}
+
+internal enum class CdzAutoFinishDecision { Stop, Wait, Confirm, Complete }
+
+internal fun cdzAutoFinishDecision(
+    sameActiveAttempt: Boolean,
+    busy: Boolean,
+    hasUnsaved: Boolean,
+): CdzAutoFinishDecision = when {
+    !sameActiveAttempt -> CdzAutoFinishDecision.Stop
+    busy -> CdzAutoFinishDecision.Wait
+    hasUnsaved -> CdzAutoFinishDecision.Confirm
+    else -> CdzAutoFinishDecision.Complete
+}
 
 data class CdzSolveResult(val score: Double, val max: Double)
 

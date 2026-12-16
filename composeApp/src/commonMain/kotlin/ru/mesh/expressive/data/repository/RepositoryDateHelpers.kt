@@ -104,3 +104,12 @@ internal fun replaceScheduleRange(
     }
     return result
 }
+
+/** Prune old dates only on disk. A background refresh must not erase a visible week. */
+internal fun scheduleForDisk(
+    schedule: Map<String, List<LessonScheduleItem>>,
+    today: String
+): Map<String, List<LessonScheduleItem>> {
+    val cutoff = LocalDate.parse(today).minus(21, DateTimeUnit.DAY).toString()
+    return schedule.filterKeys { it >= cutoff }
+}

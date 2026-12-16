@@ -14,6 +14,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -32,63 +34,25 @@ class GitHubUpdateManager(
     private val httpClient: HttpClient = createConfiguredHttpClient()
 ) {
     companion object {
-        private const val GITHUB_REPO = "ametistik1337/mesh_expressive"
         private const val BUFFER_SIZE = 32 * 1024
     }
 
+    // null means a successful check with no newer stable release, never a transport error.
     suspend fun checkForUpdates(): GitHubReleaseInfo? = withContext(Dispatchers.IO) {
         try {
-            val response = httpClient.get("https://api.github.com/repos/$GITHUB_REPO/releases/latest") {
+            val response = httpClient.get("https://api.github.com/repos/$UPDATE_REPOSITORY/releases/latest") {
                 header("User-Agent", "MeshExpressive-KMP")
                 header("Accept", "application/vnd.github+json")
             }
-
-            if (response.status.isSuccess()) {
-                val responseText = response.bodyAsText()
-                val json = meshJson.parseToJsonElement(responseText).jsonObject
-                val tagName = json["tag_name"]?.jsonPrimitive?.content ?: ""
-                val name = json["name"]?.jsonPrimitive?.content ?: tagName
-                val body = json["body"]?.jsonPrimitive?.content ?: ""
-                val htmlUrl = json["html_url"]?.jsonPrimitive?.content
-                    ?: "https://github.com/$GITHUB_REPO/releases/latest"
-
-                var apkDownloadUrl: String? = null
-                var iosDownloadUrl: String? = null
-                val desktopAssets = mutableListOf<Pair<String, String>>()
-                val assets = json["assets"]?.jsonArray
-                if (assets != null) {
-                    for (elem in assets) {
-                        val asset = elem.jsonObject
-                        val assetName = asset["name"]?.jsonPrimitive?.content ?: ""
-                        val url = asset["browser_download_url"]?.jsonPrimitive?.content ?: continue
-                        val lower = assetName.lowercase()
-                        when {
-                            lower.endsWith(".apk") && apkDownloadUrl == null -> apkDownloadUrl = url
-                            lower.endsWith(".ipa") && iosDownloadUrl == null -> iosDownloadUrl = url
-                            else -> desktopAssets += lower to url
-                        }
-                    }
-                }
-                val desktopDownloadUrl = desktopInstallerUrl(desktopAssets)
-
-                val currentVersion = getCurrentAppVersion()
-                if (isNewerVersion(tagName, currentVersion)) {
-                    return@withContext GitHubReleaseInfo(
-                        tagName = tagName,
-                        name = name,
-                        body = body,
-                        htmlUrl = htmlUrl,
-                        apkDownloadUrl = apkDownloadUrl,
-                        desktopDownloadUrl = desktopDownloadUrl,
-                        iosDownloadUrl = iosDownloadUrl
-                    )
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
+            if (!response.status.isSuccess()) throw updateHttpFailure(response.status.value)
+            parseStableRelease(response.bodyAsText(), getCurrentAppVersion())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: UpdateCheckFailure) {
+            throw error
+        } catch (error: Exception) {
+            throw UpdateCheckFailure("Не удалось связаться с GitHub", error)
         }
-        null
     }
 
     fun isNewerVersion(remoteTag: String, currentVersion: String): Boolean =
@@ -155,6 +119,45 @@ class GitHubUpdateManager(
     }
 }
 
+internal class UpdateCheckFailure(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+internal fun updateHttpFailure(status: Int) = UpdateCheckFailure(
+    if (status == 404) "Стабильный релиз не найден или недоступен (HTTP 404)"
+    else "Ошибка проверки обновлений: GitHub вернул HTTP $status"
+)
+
+internal fun parseStableRelease(response: String, currentVersion: String): GitHubReleaseInfo? {
+    try {
+        val json = Json.parseToJsonElement(response).jsonObject
+        val tag = json["tag_name"]?.jsonPrimitive?.takeIf { it.isString }?.content
+            ?: throw UpdateCheckFailure("В ответе GitHub нет версии релиза")
+        val newer = newerReleaseOrNull(tag, currentVersion)
+            ?: throw UpdateCheckFailure("Не удалось сравнить версии приложения и релиза")
+        if (!newer) return null
+
+        val assets = json["assets"]?.jsonArray.orEmpty().mapNotNull { elem ->
+            val asset = elem.jsonObject
+            val name = asset["name"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: return@mapNotNull null
+            val url = asset["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            name to url
+        }
+        return GitHubReleaseInfo(
+            tagName = tag,
+            name = json["name"]?.jsonPrimitive?.contentOrNull ?: tag,
+            body = json["body"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            htmlUrl = json["html_url"]?.jsonPrimitive?.contentOrNull
+                ?: "https://github.com/$UPDATE_REPOSITORY/releases/latest",
+            apkDownloadUrl = assets.firstOrNull { it.first.endsWith(".apk") }?.second,
+            desktopDownloadUrl = desktopInstallerUrl(assets),
+            iosDownloadUrl = assets.firstOrNull { it.first.endsWith(".ipa") }?.second
+        )
+    } catch (failure: UpdateCheckFailure) {
+        throw failure
+    } catch (error: IllegalArgumentException) {
+        throw UpdateCheckFailure("Не удалось прочитать данные релиза GitHub", error)
+    }
+}
+
 // Only Windows supports desktop in-app installation. Other packages belong on the release page.
 internal fun desktopInstallerUrl(assets: List<Pair<String, String>>): String? =
     listOf(".msi", ".exe").firstNotNullOfOrNull { suffix ->
@@ -163,8 +166,14 @@ internal fun desktopInstallerUrl(assets: List<Pair<String, String>>): String? =
         }?.second
     }
 
-internal fun isNewerRelease(remoteTag: String, currentVersion: String): Boolean {
+internal fun isNewerRelease(remoteTag: String, currentVersion: String): Boolean =
+    newerReleaseOrNull(remoteTag, currentVersion) == true
+
+private val versionFormat = Regex("""[vV]?[0-9]+(?:\.[0-9]+)*(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?""")
+
+private fun newerReleaseOrNull(remoteTag: String, currentVersion: String): Boolean? {
     fun version(value: String): Pair<List<Int>, List<String>>? {
+        if (!versionFormat.matches(value.trim())) return null
         val tag = value.trim().removePrefix("v").removePrefix("V").substringBefore('+')
         val parts = tag.substringBefore('-').split('.').map { part ->
             if (part.any { !it.isDigit() }) return null
@@ -173,8 +182,8 @@ internal fun isNewerRelease(remoteTag: String, currentVersion: String): Boolean 
         val suffix = tag.substringAfter('-', "").split('.').filter { it.isNotBlank() }
         return parts to suffix
     }
-    val (remote, remotePre) = version(remoteTag) ?: return false
-    val (current, currentPre) = version(currentVersion) ?: return false
+    val (remote, remotePre) = version(remoteTag) ?: return null
+    val (current, currentPre) = version(currentVersion) ?: return null
     for (i in 0 until maxOf(remote.size, current.size)) {
         val comparison = remote.getOrElse(i) { 0 }.compareTo(current.getOrElse(i) { 0 })
         if (comparison != 0) return comparison > 0

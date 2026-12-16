@@ -275,9 +275,9 @@ object WorkbookTimeUtils {
         }
     }
 
-    fun selectActiveLessons(
+    /** Parse today's windows once, including future lessons, without querying details. */
+    internal fun lessonWindows(
         lessons: List<LessonScheduleItem>,
-        nowMs: Long,
         timeZone: TimeZone = TimeZone.currentSystemDefault()
     ): List<WorkbookActiveLessonItem> {
         return lessons.mapNotNull { lesson ->
@@ -285,7 +285,6 @@ object WorkbookTimeUtils {
             val lessonId = parseScheduleLessonId(lesson.id) ?: return@mapNotNull null
             val (beginMs, endMs) = resolveLessonWindowMs(lesson, timeZone) ?: return@mapNotNull null
             val deadlineMs = endMs + ACTIVE_EDIT_AFTER_LESSON_END_MS
-            if (nowMs < beginMs || nowMs >= deadlineMs) return@mapNotNull null
 
             val sw = lesson.studentWork
             WorkbookActiveLessonItem(
@@ -303,7 +302,20 @@ object WorkbookTimeUtils {
                 variant = sw?.variant,
                 files = sw?.files.orEmpty()
             )
-        }.sortedWith(
+        }
+    }
+
+    internal fun activeWindows(
+        windows: List<WorkbookActiveLessonItem>,
+        nowMs: Long
+    ) = windows.filter { nowMs >= it.beginMs && nowMs < it.deadlineMs }
+
+    fun selectActiveLessons(
+        lessons: List<LessonScheduleItem>,
+        nowMs: Long,
+        timeZone: TimeZone = TimeZone.currentSystemDefault()
+    ): List<WorkbookActiveLessonItem> {
+        return activeWindows(lessonWindows(lessons, timeZone), nowMs).sortedWith(
             compareBy<WorkbookActiveLessonItem> { it.timerStatus(nowMs) != WorkbookTimerStatus.IN_PROGRESS }
                 .thenByDescending { it.endMs }
         )

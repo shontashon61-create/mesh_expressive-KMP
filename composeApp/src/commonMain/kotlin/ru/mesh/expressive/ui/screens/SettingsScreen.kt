@@ -64,7 +64,6 @@ import ru.mesh.expressive.ui.platform.rememberFilePickerLauncher
 import ru.mesh.expressive.ui.platform.rememberImagePickerLauncher
 import ru.mesh.expressive.ui.platform.showPlatformToast
 import ru.mesh.expressive.ui.theme.*
-import ru.mesh.expressive.ui.viewmodel.MainTab
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
 import ru.mesh.expressive.util.ProfileNameFormatter
 import kotlin.math.roundToInt
@@ -122,8 +121,6 @@ fun SettingsScreen(
     val cardOpacity by viewModel.cardOpacity.collectAsState()
     val dockOpacity by viewModel.dockOpacity.collectAsState()
     val dockTabs by viewModel.dockTabs.collectAsState()
-    val drawerVisibleTabs by viewModel.drawerVisibleTabs.collectAsState()
-    val isCollegeRegion by viewModel.isCollegeRegion.collectAsState()
     val cookieSessionLogin by viewModel.cookieSessionLogin.collectAsState()
     val customClubs by viewModel.customClubs.collectAsState()
 
@@ -1479,53 +1476,10 @@ fun SettingsScreen(
     }
 
     if (showDockTabsDialog) {
-        val isGosuslugiProvider = ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.isGosuslugiProvider
-        val allAvailableTabs = remember(isGosuslugiProvider, isCollegeRegion) {
-            MainTab.entries.filter {
-                it != MainTab.AUTH &&
-                    !(it == MainTab.SOFT_SKILLS && isGosuslugiProvider) &&
-                    !(it == MainTab.WORKBOOK && isGosuslugiProvider) &&
-                    (isCollegeRegion || (it != MainTab.GRADEBOOK && it != MainTab.STUDENT_CARD))
-            }
-        }
-        DockTabsEditorDialog(
-            currentTabs = dockTabs,
-            allAvailableTabs = allAvailableTabs,
-            tabLabel = { mainTabMeta(it).third },
-            tabIcon = { mainTabMeta(it).first },
-            onSave = { tabs ->
-                viewModel.setDockTabs(tabs)
-                showDockTabsDialog = false
-            },
-            onReset = {
-                viewModel.resetDockTabs()
-                showDockTabsDialog = false
-            },
-            onDismiss = { showDockTabsDialog = false }
-        )
+        DockTabsSettingsDialog(viewModel) { showDockTabsDialog = false }
     }
-
     if (showDrawerVisibilityDialog) {
-        val isGosuslugiProvider = ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.isGosuslugiProvider
-        val allDrawerTabs = remember(isGosuslugiProvider, isCollegeRegion) {
-            buildAllDrawerTabs(
-                isCollegeRegion = isCollegeRegion,
-                isGosuslugiProvider = isGosuslugiProvider,
-                includeMoskvenok = true
-            )
-        }
-        DrawerVisibilityDialog(
-            visibleTabs = drawerVisibleTabs,
-            allDrawerTabs = allDrawerTabs,
-            tabLabel = { mainTabMeta(it).third },
-            tabIcon = { mainTabMeta(it).first },
-            onToggleTab = { tab, visible ->
-                viewModel.toggleDrawerTabVisibility(tab, visible)
-            },
-            onDismiss = { showDrawerVisibilityDialog = false },
-            menuStyle = menuStyle,
-            onSelectMenuStyle = { viewModel.setMenuStyle(it) }
-        )
+        DrawerSettingsDialog(viewModel) { showDrawerVisibilityDialog = false }
     }
 
     if (showTokenDialog) {

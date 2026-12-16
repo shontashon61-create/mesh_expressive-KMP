@@ -68,6 +68,7 @@ import ru.mesh.expressive.ui.platform.openExternalUrl
 import ru.mesh.expressive.ui.screens.*
 import ru.mesh.expressive.ui.theme.*
 import ru.mesh.expressive.ui.viewmodel.MainTab
+import ru.mesh.expressive.ui.viewmodel.TabAvailability
 import ru.mesh.expressive.ui.viewmodel.MeshMainViewModel
 import ru.mesh.expressive.util.ProfileNameFormatter
 import kotlin.math.abs
@@ -233,9 +234,10 @@ fun MeshMainApp(
     var showDockMenuContextMenu by remember { mutableStateOf(false) }
     var showDockTabsDialog by remember { mutableStateOf(false) }
     var showDrawerVisibilityDialog by remember { mutableStateOf(false) }
-    val isCollegeRegion by viewModel.isCollegeRegion.collectAsState()
+    val region by ru.mesh.expressive.data.remote.RegionRegistry.activeRegionFlow.collectAsState()
+    val availability = remember(region) { TabAvailability(region) }
     val isDashboardEditMode by viewModel.isDashboardEditMode.collectAsState()
-    val isGosuslugiProvider = ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.isGosuslugiProvider
+    val isGosuslugiProvider = availability.gosuslugi
     var isSearchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var searchFocusRequestCounter by remember { mutableIntStateOf(0) }
@@ -384,15 +386,14 @@ fun MeshMainApp(
         )
     }
 
-    val filteredCollegeServices = remember(collegeServices, drawerVisibleTabs, isCollegeRegion) {
-        if (isCollegeRegion) collegeServices.filter { it.tab in drawerVisibleTabs } else emptyList()
+    val filteredCollegeServices = remember(collegeServices, drawerVisibleTabs, availability) {
+        collegeServices.filter { it.tab in drawerVisibleTabs && availability.supports(it.tab) }
     }
-    val filteredSchoolServices = remember(schoolServices, drawerVisibleTabs, isGosuslugiProvider, eventsFeedPlacement) {
+    val filteredSchoolServices = remember(schoolServices, drawerVisibleTabs, availability, eventsFeedPlacement) {
         schoolServices.filter { entry ->
-            if (entry.tab == MainTab.EVENTS_FEED) {
-                eventsFeedPlacement == "DRAWER" && !isGosuslugiProvider
-            } else {
-                entry.tab in drawerVisibleTabs && !((entry.tab == MainTab.SOFT_SKILLS || entry.tab == MainTab.CIRCLES || entry.tab == MainTab.WORKBOOK) && isGosuslugiProvider)
+            availability.supports(entry.tab) && when (entry.tab) {
+                MainTab.EVENTS_FEED -> eventsFeedPlacement == "DRAWER"
+                else -> entry.tab in drawerVisibleTabs
             }
         }
     }
@@ -1580,51 +1581,10 @@ fun MeshMainApp(
         }
 
         if (showDockTabsDialog) {
-            val allAvailableTabs = remember(isGosuslugiProvider, isCollegeRegion) {
-                MainTab.entries.filter {
-                    it != MainTab.AUTH &&
-                        !(it == MainTab.SOFT_SKILLS && isGosuslugiProvider) &&
-                        !(it == MainTab.WORKBOOK && isGosuslugiProvider) &&
-                        (isCollegeRegion || (it != MainTab.GRADEBOOK && it != MainTab.STUDENT_CARD))
-                }
-            }
-            DockTabsEditorDialog(
-                currentTabs = dockTabs,
-                allAvailableTabs = allAvailableTabs,
-                tabLabel = { mainTabMeta(it).third },
-                tabIcon = { mainTabMeta(it).first },
-                onSave = { tabs ->
-                    viewModel.setDockTabs(tabs)
-                    showDockTabsDialog = false
-                },
-                onReset = {
-                    viewModel.resetDockTabs()
-                    showDockTabsDialog = false
-                },
-                onDismiss = { showDockTabsDialog = false }
-            )
+            DockTabsSettingsDialog(viewModel) { showDockTabsDialog = false }
         }
-
         if (showDrawerVisibilityDialog) {
-            val allDrawerTabs = remember(isGosuslugiProvider, isCollegeRegion) {
-                buildAllDrawerTabs(
-                    isCollegeRegion = isCollegeRegion,
-                    isGosuslugiProvider = isGosuslugiProvider,
-                    includeMoskvenok = true
-                )
-            }
-            DrawerVisibilityDialog(
-                visibleTabs = drawerVisibleTabs,
-                allDrawerTabs = allDrawerTabs,
-                tabLabel = { mainTabMeta(it).third },
-                tabIcon = { mainTabMeta(it).first },
-                onToggleTab = { tab, visible ->
-                    viewModel.toggleDrawerTabVisibility(tab, visible)
-                },
-                onDismiss = { showDrawerVisibilityDialog = false },
-                menuStyle = menuStyle,
-                onSelectMenuStyle = { viewModel.setMenuStyle(it) }
-            )
+            DrawerSettingsDialog(viewModel) { showDrawerVisibilityDialog = false }
         }
 
         availableUpdate?.let { release ->

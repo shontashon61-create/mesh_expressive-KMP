@@ -130,69 +130,10 @@ fun MarksScreen(viewModel: MeshMainViewModel) {
 
     // Фильтрация предметов и пересчет среднего балла и итоговых оценок под выбранный период
     val displaySubjectSummaries = remember(subjectSummaries, selectedPeriod, showWeightedGpa, today, latestCompletedPeriod) {
-        if (selectedPeriod.id == "all") {
-            subjectSummaries
-        } else {
-            subjectSummaries.map { subj ->
-                // A blank title used to match every period ("x".contains("") == true).
-                val matchingPeriod = subj.periods.firstOrNull { p ->
-                    p.title.isNotBlank() && selectedPeriod.title.isNotBlank() && (
-                        p.title.contains(selectedPeriod.title, ignoreCase = true) ||
-                            selectedPeriod.title.contains(p.title, ignoreCase = true)
-                        )
-                }
-
-                val periodMarksByDate = if (selectedPeriod.startDate.isNotBlank() && selectedPeriod.endDate.isNotBlank()) {
-                    subj.marks.filter { m ->
-                        val mDate = m.date.substringBefore("T").trim()
-                        mDate.isNotBlank() && mDate in selectedPeriod.startDate..selectedPeriod.endDate
-                    }
-                } else {
-                    emptyList()
-                }
-                val rawBasePeriodMarks = matchingPeriod?.marks.orEmpty()
-                val basePeriodMarks = if (selectedPeriod.startDate.isNotBlank() && selectedPeriod.endDate.isNotBlank()) {
-                    rawBasePeriodMarks.filter { m ->
-                        val mDate = m.date.substringBefore("T").trim()
-                        mDate.isBlank() || mDate in selectedPeriod.startDate..selectedPeriod.endDate
-                    }
-                } else {
-                    rawBasePeriodMarks
-                }
-                val periodMarks = if (basePeriodMarks.isNotEmpty() && periodMarksByDate.isNotEmpty()) {
-                    val baseIds = basePeriodMarks.mapNotNull { it.id.takeIf(String::isNotBlank) }.toHashSet()
-                    val extraFromAll = periodMarksByDate.filter { it.id.isBlank() || it.id !in baseIds }
-                    (extraFromAll + basePeriodMarks).sortedWith(
-                        compareByDescending<MarkItem> { it.createdAt ?: it.date }
-                            .thenByDescending { it.id.toLongOrNull() ?: 0L }
-                    )
-                } else if (basePeriodMarks.isNotEmpty()) {
-                    basePeriodMarks
-                } else {
-                    periodMarksByDate
-                }
-
-                // Server period average is shown as the server's; the local value is computed separately
-                // from the period marks and never replaces it silently.
-                val periodServerAvg = matchingPeriod?.serverAverage?.takeIf { it > 0.0 }
-                val periodAvg = periodServerAvg ?: MarkScale.average(periodMarks, showWeightedGpa).value
-
-                // Финальная аттестационная оценка:
-                // 1) Из конкретного периода в API (matchingPeriod.fixedValue)
-                // 2) Либо, если periods не возвращены API, финальная оценка принадлежит последней завершенной четверти
-                val isCompletedPeriod = selectedPeriod.endDate.isNotBlank() && selectedPeriod.endDate < todayDateStr
-                val periodFinalMark = matchingPeriod?.fixedValue
-                    ?: if (isCompletedPeriod && (latestCompletedPeriod == null || selectedPeriod.id == latestCompletedPeriod.id)) {
-                        subj.finalMark
-                    } else null
-
-                subj.copy(
-                    averageMark = periodAvg,
-                    serverAverage = periodServerAvg,
-                    finalMark = periodFinalMark,
-                    marks = periodMarks
-                )
-            }
+        if (selectedPeriod.id == "all") subjectSummaries else subjectSummaries.map { subj ->
+            ru.mesh.expressive.util.DateUtils.scopeSubjectToPeriod(
+                subj, selectedPeriod, showWeightedGpa, latestCompletedPeriod, todayDateStr
+            )
         }
     }
 

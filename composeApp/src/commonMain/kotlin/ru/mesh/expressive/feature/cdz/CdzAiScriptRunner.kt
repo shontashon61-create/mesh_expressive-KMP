@@ -38,7 +38,13 @@ data class CdzAiParseResult(
 )
 
 /** Собирает список всех изображений из вопросов, вариантов и таблиц-сеток ЦДЗ. */
-internal fun collectCdzImages(tasks: List<CdzTask>): CdzExtractedExport {
+internal fun List<CdzTask>.cdzAiTaskNumbers(): Map<Long, Int> =
+    mapIndexed { index, task -> task.id to index + 1 }.toMap()
+
+internal fun collectCdzImages(
+    tasks: List<CdzTask>,
+    taskNumbers: Map<Long, Int> = tasks.cdzAiTaskNumbers(),
+): CdzExtractedExport {
     val imageObjs = mutableListOf<JsonObject>()
     val seenImageUrls = linkedSetOf<String>()
     val tagsByTask = LinkedHashMap<Int, MutableList<String>>()
@@ -55,8 +61,8 @@ internal fun collectCdzImages(tasks: List<CdzTask>): CdzExtractedExport {
         }
     }
 
-    tasks.forEachIndexed { idx, task ->
-        val taskNumber = idx + 1
+    tasks.forEach { task ->
+        val taskNumber = taskNumbers[task.id] ?: return@forEach
         for (bIdx in 0 until task.question.size) {
             val block = task.question.optJSONObject(bIdx) ?: continue
             collectBlockImages(block, taskNumber, ::addImage)
@@ -101,6 +107,7 @@ internal fun buildCdzPromptText(
     copiedImagesCount: Int,
     failedImageLinks: List<String>,
     imageTagsByTask: Map<Int, List<String>>,
+    taskNumbers: Map<Long, Int> = tasks.cdzAiTaskNumbers(),
 ): String {
     val sb = StringBuilder()
     when (mode) {
@@ -115,6 +122,7 @@ internal fun buildCdzPromptText(
             sb.append(") и верни JSON со СВОИМИ РЕШЁННЫМИ ОТВЕТАМИ для автозаполнения.\n")
             sb.append("Никаких заглушек: сначала прочитай вопрос и варианты каждого задания, затем вычисли правильный ответ и запиши его в поле \"answer\".\n")
             sb.append("Выводи только валидный JSON (можно внутри ```json ... ```).\n\n")
+            sb.append("В поле task укажи номер, написанный рядом с заданием. Не перенумеровывай список, даже если некоторые номера пропущены.\n\n")
             sb.append("СТРУКТУРА JSON:\n")
             sb.append("{\n")
             sb.append("  \"answers\": [\n")
@@ -147,8 +155,8 @@ internal fun buildCdzPromptText(
 
     sb.append("=== ЗАДАНИЯ ===\n\n")
 
-    tasks.forEachIndexed { idx, task ->
-        val taskNumber = idx + 1
+    tasks.forEach { task ->
+        val taskNumber = taskNumbers[task.id] ?: return@forEach
         sb.append("Задание $taskNumber [${shortTypeHint(task.type)}]:\n")
 
         val questionText = extractQuestionText(task)
@@ -324,7 +332,11 @@ internal fun buildCdzPromptText(
 }
 
 /** Разбирает сгенерированный нейросетью JSON-скрипт и переводит ответы в нативный формат API МЭШ. */
-internal fun parseAiScriptResponse(rawScript: String, tasks: List<CdzTask>): CdzAiParseResult {
+internal fun parseAiScriptResponse(
+    rawScript: String,
+    tasks: List<CdzTask>,
+    taskNumbers: Map<Long, Int> = tasks.cdzAiTaskNumbers(),
+): CdzAiParseResult {
     val jsonText = extractJsonPayload(rawScript)
     if (jsonText.isNullOrBlank()) {
         return CdzAiParseResult(
@@ -335,7 +347,10 @@ internal fun parseAiScriptResponse(rawScript: String, tasks: List<CdzTask>): Cdz
         )
     }
 
-    val entries = parseScriptEntries(jsonText)
+    val tasksByNumber = tasks.mapNotNull { task ->
+        taskNumbers[task.id]?.let { it to task }
+    }.toMap()
+    val entries = parseScriptEntries(jsonText, allowImplicitNumbers = tasksByNumber.size == taskNumbers.size)
     if (entries == null) {
         return CdzAiParseResult(
             answersByTaskId = emptyMap(),
@@ -349,11 +364,15 @@ internal fun parseAiScriptResponse(rawScript: String, tasks: List<CdzTask>): Cdz
     val warnings = mutableListOf<String>()
 
     entries.forEach { (taskNum, rawValue) ->
-        if (taskNum !in 1..tasks.size) {
-            warnings += "Задание $taskNum: такого номера нет в тесте"
+        if (taskNum == null) {
+            warnings += "В ответе не указан исходный номер задания"
             return@forEach
         }
-        val task = tasks[taskNum - 1]
+        val task = tasksByNumber[taskNum]
+        if (task == null) {
+            warnings += "Задание $taskNum: этого номера нет среди выбранных заданий"
+            return@forEach
+        }
         if (rawValue == null || rawValue is JsonNull) {
             warnings += "Задание $taskNum: пустой ответ"
             return@forEach
@@ -382,15 +401,18 @@ internal fun parseAiScriptResponse(rawScript: String, tasks: List<CdzTask>): Cdz
     )
 }
 
-private fun parseScriptEntries(jsonText: String): List<Pair<Int, JsonElement?>>? {
+private fun parseScriptEntries(
+    jsonText: String,
+    allowImplicitNumbers: Boolean,
+): List<Pair<Int?, JsonElement?>>? {
     val trimmed = jsonText.trim()
-    val items = mutableListOf<Pair<Int, JsonElement?>>()
+    val items = mutableListOf<Pair<Int?, JsonElement?>>()
     val element = runCatching { meshJson.parseToJsonElement(trimmed) }.getOrNull() ?: return null
 
     if (element is JsonArray) {
         for (i in 0 until element.size) {
             val obj = element.optJSONObject(i) ?: continue
-            val num = extractTaskNumber(obj) ?: (i + 1)
+            val num = extractTaskNumber(obj) ?: (i + 1).takeIf { allowImplicitNumbers }
             val ans = obj["answer"] ?: obj["value"] ?: obj["ans"]
             items += num to ans
         }
@@ -404,7 +426,7 @@ private fun parseScriptEntries(jsonText: String): List<Pair<Int, JsonElement?>>?
         if (arr != null) {
             for (i in 0 until arr.size) {
                 val entry = arr.optJSONObject(i) ?: continue
-                val num = extractTaskNumber(entry) ?: (i + 1)
+                val num = extractTaskNumber(entry) ?: (i + 1).takeIf { allowImplicitNumbers }
                 val ans = entry["answer"] ?: entry["value"] ?: entry["ans"]
                 items += num to ans
             }
@@ -1124,7 +1146,7 @@ private fun collectBlockImages(
     addImage: (Int, String, String) -> Unit,
 ) {
     if (cdzAtomicMediaType(block) == "image") {
-        val imgUrl = block.optString("relative_url").ifBlank { block.optString("preview_url") }
+        val imgUrl = cdzImageUrl(block)
         val desc = block.optString("description").trim().ifBlank { "Фото к заданию $taskNumber" }
         addImage(taskNumber, imgUrl, "Задание $taskNumber: $desc")
     }

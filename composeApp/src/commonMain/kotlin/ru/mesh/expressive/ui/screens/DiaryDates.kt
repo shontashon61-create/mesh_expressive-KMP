@@ -5,6 +5,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import kotlinx.coroutines.delay
 import kotlinx.datetime.Clock
+import kotlinx.datetime.DayOfWeek
 import kotlinx.datetime.Instant
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
@@ -15,10 +16,27 @@ import ru.mesh.expressive.util.CollegeScheduleUtils
 internal fun List<LessonScheduleItem>.forDiaryDate(date: String) =
     filter { it.date.isBlank() || it.date.substringBefore("T") == date }
 
-// Week offset + zero-based day index. The school calendar has no Sunday column.
-internal fun schedulePosition(today: LocalDate, tomorrow: Boolean): Pair<Int, Int>? {
+// Week offset + zero-based day index. Sunday is shown only when it has activities.
+internal fun schedulePosition(
+    today: LocalDate, tomorrow: Boolean, hasSundayActivities: Boolean = false
+): Pair<Int, Int>? {
     val index = today.dayOfWeek.ordinal + if (tomorrow) 1 else 0
-    return if (index == 6) null else (index / 7) to (index % 7)
+    return if (index == 6 && !hasSundayActivities) null else (index / 7) to (index % 7)
+}
+
+internal fun openFollowingWeek(today: LocalDate, todayEmpty: Boolean, tomorrowEmpty: Boolean) =
+    todayEmpty && when (today.dayOfWeek) {
+        DayOfWeek.SUNDAY -> true
+        DayOfWeek.SATURDAY -> tomorrowEmpty
+        else -> false
+    }
+
+internal fun defaultScheduleDay(
+    today: LocalDate, tomorrow: Boolean, hasSundayActivities: Boolean, todayEmpty: Boolean
+): Int {
+    if (today.dayOfWeek == DayOfWeek.SUNDAY) return if (hasSundayActivities) DayOfWeek.SUNDAY.ordinal else 0
+    if (today.dayOfWeek == DayOfWeek.SATURDAY && hasSundayActivities && todayEmpty) return DayOfWeek.SUNDAY.ordinal
+    return schedulePosition(today, tomorrow, hasSundayActivities)?.second ?: today.dayOfWeek.ordinal
 }
 
 internal fun isLessonCurrentlyOngoing(

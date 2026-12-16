@@ -2,6 +2,7 @@ package ru.mesh.expressive.ui.platform
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import org.jetbrains.skia.Image
@@ -32,7 +33,15 @@ actual fun rememberImagePickerLauncher(onPicked: (pathOrUri: String?) -> Unit): 
 
 @Composable
 actual fun rememberFilePickerLauncher(onPicked: (PickedFile?) -> Unit): () -> Unit {
-    return remember(onPicked) { { launchIosDocumentPicker(onPicked) } }
+    val scope = rememberCoroutineScope()
+    val reader = remember(scope) { DocumentReader(scope) }
+    return {
+        reader.cancel()
+        launchIosDocumentPicker { url ->
+            if (url == null) onPicked(null)
+            else reader.load(onPicked) { readIosPickedFile(url, DOCUMENT_READ_LIMIT) }
+        }
+    }
 }
 
 actual fun isAndroidPlatform(): Boolean = false

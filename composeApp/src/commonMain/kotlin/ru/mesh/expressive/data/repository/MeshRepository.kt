@@ -927,32 +927,6 @@ class MeshRepository(val sessionManager: SessionManager) {
         return cleaned.ifBlank { null }
     }
 
-    private fun mapEventMarks(ev: EventCalendarItemDTO, dateKey: String): List<MarkItem> {
-        return ev.marks.orEmpty().map { m ->
-            val rawStr = m.value?.trim().orEmpty()
-            val isPt = m.isPoint == true || rawStr.endsWith(".") || rawStr == "."
-            val cleanVal = rawStr.removeSuffix(".").removeSuffix("*").trim().toIntOrNull() ?: 0
-            val isCorrected = rawStr.contains("*") || rawStr.endsWith("*")
-            MarkItem(
-                id = m.id?.toString() ?: "",
-                subject = ev.subjectName ?: "Урок",
-                subjectId = ev.subjectId ?: 0L,
-                value = cleanVal,
-                rawValue = rawStr,
-                isPoint = isPt,
-                pointDate = m.pointDate,
-                weight = m.weight ?: 1.0,
-                date = dateKey,
-                topic = m.comment ?: "",
-                isExam = m.isExam == true,
-                comment = m.comment,
-                isPointCorrected = isCorrected,
-                hasCorrection = isCorrected,
-                scale = MarkScale.fromValuesJson(m.values)
-            )
-        }
-    }
-
     private val _mealsBalance = MutableStateFlow(MealsBalance())
     val mealsBalance: StateFlow<MealsBalance> = _mealsBalance.asStateFlow()
 
@@ -996,6 +970,7 @@ class MeshRepository(val sessionManager: SessionManager) {
     private val _softSkillsState = MutableStateFlow(SoftSkillsUiState())
     val softSkillsState: StateFlow<SoftSkillsUiState> = _softSkillsState.asStateFlow()
 
+    private val activeWorkbookRead = MutableStateFlow<Any?>(null)
     private val _workbookState = MutableStateFlow(WorkbookUiState())
     val workbookState: StateFlow<WorkbookUiState> = _workbookState.asStateFlow()
 
@@ -1041,10 +1016,8 @@ class MeshRepository(val sessionManager: SessionManager) {
             notifyUnauthorized()
         }
         if (sessionManager.isLoggedIn) {
+            // The screen owner starts the initial refresh in its lifecycle scope.
             loadCachedData()
-            CoroutineScope(Dispatchers.IO).launch {
-                fetchRemoteData()
-            }
         } else {
             loadDemoData()
         }
@@ -1711,7 +1684,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
         if (changed) {
             _weekSchedule.value = updatedWeek
-            sessionManager.cachedWeekSchedule = updatedWeek
+            sessionManager.cachedWeekSchedule = scheduleForDisk(updatedWeek, todayStr)
             _scheduleToday.value = updatedWeek[todayStr].orEmpty()
             _scheduleTomorrow.value = updatedWeek[tomorrowStr].orEmpty()
             sessionManager.cachedScheduleToday = _scheduleToday.value
@@ -1725,14 +1698,14 @@ class MeshRepository(val sessionManager: SessionManager) {
         tomorrowStr: String,
         completeRange: ClosedRange<LocalDate>? = null,
     ) {
-        val cutoff = LocalDate.parse(todayStr).minus(21, DateTimeUnit.DAY).toString()
-        val cached = _weekSchedule.value.filterKeys { it >= cutoff }
+        // An open historical week is still in use, even outside the disk cache window.
+        val cached = _weekSchedule.value
         val events = eventMap.mapValues { (_, lessons) -> deduplicateDayLessons(lessons) }
         val merged = if (completeRange == null) cached + events else {
             replaceScheduleRange(cached, events, completeRange)
         }
         _weekSchedule.value = merged
-        sessionManager.cachedWeekSchedule = merged
+        sessionManager.cachedWeekSchedule = scheduleForDisk(merged, todayStr)
         if (todayStr in merged) {
             _scheduleToday.value = merged[todayStr].orEmpty()
             sessionManager.cachedScheduleToday = _scheduleToday.value
@@ -1893,6 +1866,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         _corePeriods.value = emptyList()
         _vacationPeriods.value = emptyList()
         _upcomingVacation.value = null
+        activeWorkbookRead.value = null
         _workbookState.value = WorkbookUiState()
         lessonWorkIdCache.clear()
         realCoinsCount = null
@@ -1924,7 +1898,14 @@ class MeshRepository(val sessionManager: SessionManager) {
     private suspend fun refreshCurrentMarks() = withContext(Dispatchers.IO) {
         if (isFetchingRemote || !sessionManager.isLoggedIn) return@withContext
         if (RegionRegistry.currentRegion.isGosuslugiProvider) {
-            fetchGosuslugiRemoteDataInternal()
+            // A timer tick must not hold up manual refresh for a full datamart polling cycle.
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(12_000L) { refreshEpguMarksOnly() }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                RegionDiagnosticsLog.log("EPGU_MARKS", error::class.simpleName ?: "Refresh failed")
+            }
             return@withContext
         }
 
@@ -1974,28 +1955,9 @@ class MeshRepository(val sessionManager: SessionManager) {
                             hasCorrection = isPtCorrected,
                             scale = MarkScale.fromValuesJson(m.values)
                         )
-                    }.distinctBy { it.id.ifBlank { "${it.date}_${it.rawValue}_${it.topic}" } }
-                    val prev = oldMap[sName]
-                    val prevMarks = prev?.marks.orEmpty()
-                    val finalMarks = if (mapped.isNotEmpty()) {
-                        val mappedIds = mapped.mapNotNull { it.id.takeIf(String::isNotBlank) }.toHashSet()
-                        val minMappedDate = mapped
-                            .mapNotNull { it.date.substringBefore("T").trim().takeIf(String::isNotBlank) }
-                            .minOrNull()
-                        val preservedOlder = prevMarks.filter { oldM ->
-                            val notInMapped = oldM.id.isBlank() || oldM.id !in mappedIds
-                            val oldDate = oldM.date.substringBefore("T").trim()
-                            notInMapped && (minMappedDate == null || (oldDate.isNotBlank() && oldDate < minMappedDate))
-                        }
-                        (mapped + preservedOlder)
-                            .distinctBy { it.id.ifBlank { "${it.date}_${it.rawValue}_${it.topic}" } }
-                            .sortedWith(
-                                compareByDescending<MarkItem> { it.createdAt ?: it.date }
-                                    .thenByDescending { it.id.toLongOrNull() ?: 0L }
-                            )
-                    } else {
-                        prevMarks
                     }
+                    val prev = oldMap[sName]
+                    val finalMarks = mergeRecentMarks(prev?.marks.orEmpty(), mapped)
                     val reportedAverage = subj.average?.replace(",", ".")?.toDoubleOrNull()?.takeIf { it > 0.0 }
                     val avg = reportedAverage ?: MarkScale.average(finalMarks, weighted = true).value
                     SubjectSummary(
@@ -2004,15 +1966,16 @@ class MeshRepository(val sessionManager: SessionManager) {
                         averageMark = avg,
                         serverAverage = reportedAverage,
                         marks = finalMarks,
-                        periods = prev?.periods.orEmpty(),
+                        periods = prev?.periods.orEmpty().map { it.afterShortRefresh(finalMarks, subj) },
                         targetMark = prev?.targetMark ?: 4.60,
                         finalMark = prev?.finalMark
                     )
                 }
                 if (summaries.isNotEmpty()) {
-                    val oldSummaries = _subjectSummaries.value
                     _subjectSummaries.value = summaries
                     sessionManager.cachedSubjectSummaries = summaries
+                    val today = KmpDateHelpers.today()
+                    syncMarksIntoSchedule(summaries, today.toString(), today.plus(1, DateTimeUnit.DAY).toString())
                 }
             }
         }
@@ -2807,105 +2770,36 @@ class MeshRepository(val sessionManager: SessionManager) {
                     endDate = twoWeeksSundayStr
                 )
                 if (evResp.isSuccessful && evResp.body()?.response != null) {
-                    val eventsList = evResp.body()!!.response.orEmpty()
-                    val eventMap = mutableMapOf<String, MutableList<LessonScheduleItem>>()
-
-                    eventsList.sortedBy { it.startAt }.forEach { ev ->
-                        val startIso = ev.startAt ?: ""
-                        val dateKey = startIso.take(10).takeIf { runCatching { LocalDate.parse(it) }.isSuccess } ?: return@forEach
-                        val startTime = if (startIso.length >= 16) startIso.substring(11, 16) else ""
-                        val finishIso = ev.finishAt ?: ""
-                        val endTime = if (finishIso.length >= 16) finishIso.substring(11, 16) else ""
-
-                        val roomFormatted = when {
-                            !ev.roomNumber.isNullOrBlank() -> "Каб. ${ev.roomNumber}"
-                            !ev.roomName.isNullOrBlank() -> "Каб. ${ev.roomName}"
-                            ev.lessonType.equals("ELECTRONIC", ignoreCase = true) -> ""
-                            else -> "Кабинет"
-                        }
-
-                        val teacherObj = ev.teacher ?: ev.author
-                        val teacherFormatted = if (teacherObj != null) {
-                            val f = teacherObj.firstName?.firstOrNull()?.let { "$it." } ?: ""
-                            val m = teacherObj.middleName?.firstOrNull()?.let { "$it." } ?: ""
-                            "${teacherObj.lastName ?: ""} $f$m".trim()
-                        } else "Учитель"
-
-                        val hwDesc = ev.homework?.descriptions?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()?.joinToString("; ")?.ifBlank { null }
-                        val mappedMarks = mapEventMarks(ev, dateKey)
-                        val firstMark = ev.marks?.firstOrNull()
-                        val rawMarkStr = firstMark?.value?.trim()
-                        val isPt = firstMark?.isPoint == true || rawMarkStr?.endsWith(".") == true || rawMarkStr == "."
-                        val markVal = rawMarkStr?.removeSuffix(".")?.removeSuffix("*")?.trim()?.toIntOrNull()
-                        val markW = firstMark?.weight ?: 1.0
-
-                        val currentDayLessons = eventMap.getOrPut(dateKey) { mutableListOf() }
-                        val lessonNum = currentDayLessons.size + 1
-
-                        val eventMatCount = (ev.homework?.materials?.let { (it.countHomework ?: 0) + (it.countLearn ?: 0) + (it.countExecute ?: 0) } ?: 0) +
-                            (ev.materials?.let { (it.countHomework ?: 0) + (it.countLearn ?: 0) + (it.countExecute ?: 0) } ?: 0)
-
-                        val lessonItem = LessonScheduleItem(
-                            id = ev.id?.toString() ?: "ev_${lessonNum}_$dateKey",
-                            subject = ev.subjectName ?: "Урок",
-                            subjectId = ev.subjectId ?: 0L,
-                            date = dateKey,
-                            lessonNumber = lessonNum,
-                            startTime = startTime,
-                            endTime = endTime,
-                            room = roomFormatted,
-                            teacherName = if (teacherFormatted.isNotBlank()) teacherFormatted else "Учитель",
-                            isOngoing = false,
-                            isCanceled = ev.cancelled == true,
-                            isReplaced = ev.replaced == true || ev.isReplacedField == true || !ev.replacementGroupsIds.isNullOrEmpty(),
-                            attendanceStatus = if (ev.isMissedLesson == true) AttendanceType.ABSENT_UNEXCUSED else AttendanceType.PRESENT,
-                            mark = markVal,
-                            rawMark = rawMarkStr,
-                            isPoint = isPt,
-                            pointDate = firstMark?.pointDate,
-                            markId = firstMark?.id,
-                            markWeight = markW,
-                            markComment = firstMark?.comment,
-                            marks = mappedMarks,
-                            homework = hwDesc,
-                            topic = ev.lessonTheme ?: ev.title,
-                            isControlWork = ev.courseLessonType == "THEMATIC_TEST" ||
-                                ev.courseLessonType == "MODULE_TEST" ||
-                                ev.lessonForm?.name?.contains("контрольн", ignoreCase = true) == true,
-                            lessonFormName = ev.lessonForm?.name,
-                            materialsCount = eventMatCount,
-                            source = ev.source,
-                            lessonType = ev.lessonType
-                        )
-                        currentDayLessons.add(lessonItem)
-
-                        if (!hwDesc.isNullOrBlank()) {
-                            val formattedDate = formatApiDateToReadable(dateKey, todayStr, tomorrowStr)
-                            val executeMatCount = (ev.homework?.materials?.countExecute ?: 0) +
-                                (ev.materials?.countExecute ?: 0)
-                            extraHwList.add(
-                                HomeworkItem(
-                                    id = "ev_hw_${ev.id ?: 0}_${dateKey}_${lessonNum}_${hwDesc.hashCode()}",
-                                    lessonId = ev.id,
-                                    subject = ev.subjectName ?: "Предмет",
-                                    description = hwDesc,
-                                    date = dateKey,
-                                    dueDate = formattedDate,
-                                    isDone = (ev.homework.executeCount ?: 0) >= (ev.homework.totalCount ?: 1),
-                                    hasDigitalTest = executeMatCount > 0,
-                                    rawDueDate = dateKey,
-                                    rawTargetDate = dateKey,
-                                    targetDate = formattedDate,
-                                    assignedDate = dateKey,
-                                    materialsCount = eventMatCount,
-                                    type = when {
-                                        ev.source.equals("EC", ignoreCase = true) -> "EC"
-                                        ev.source.equals("AE", ignoreCase = true) -> "AE"
-                                        else -> "OO"
-                                    }
-                                )
+                    val eventMap = mapScheduleEvents(evResp.body()!!.response.orEmpty()) { ev, lesson ->
+                        val dateKey = lesson.date
+                        val lessonNum = lesson.lessonNumber
+                        val hwDesc = lesson.homework ?: return@mapScheduleEvents
+                        val eventMatCount = lesson.materialsCount
+                        val formattedDate = formatApiDateToReadable(dateKey, todayStr, tomorrowStr)
+                        val executeMatCount = (ev.homework?.materials?.countExecute ?: 0) +
+                            (ev.materials?.countExecute ?: 0)
+                        extraHwList.add(
+                            HomeworkItem(
+                                id = "ev_hw_${ev.id ?: 0}_${dateKey}_${lessonNum}_${hwDesc.hashCode()}",
+                                lessonId = ev.id,
+                                subject = ev.subjectName ?: "Предмет",
+                                description = hwDesc,
+                                date = dateKey,
+                                dueDate = formattedDate,
+                                isDone = (ev.homework?.executeCount ?: 0) >= (ev.homework?.totalCount ?: 1),
+                                hasDigitalTest = executeMatCount > 0,
+                                rawDueDate = dateKey,
+                                rawTargetDate = dateKey,
+                                targetDate = formattedDate,
+                                assignedDate = dateKey,
+                                materialsCount = eventMatCount,
+                                type = when {
+                                    ev.source.equals("EC", ignoreCase = true) -> "EC"
+                                    ev.source.equals("AE", ignoreCase = true) -> "AE"
+                                    else -> "OO"
+                                }
                             )
-                        }
+                        )
                     }
 
                     mergeScheduleWeekAndCache(
@@ -3294,20 +3188,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         val mappedFromShort = subj.marks.orEmpty().map { m ->
                             mapWithDateMark(m, sName, sId)
                         }
-                        val mergedMarks = LinkedHashMap<String, MarkItem>()
-                        val unnamedMarks = mutableListOf<MarkItem>()
-                        (mappedFromRaw + mappedFromForSubj + mappedFromShort).forEach { item ->
-                            if (item.id.isBlank()) {
-                                unnamedMarks.add(item)
-                            } else if (!mergedMarks.containsKey(item.id)) {
-                                mergedMarks[item.id] = item
-                            }
-                        }
-                        val marksList = (mergedMarks.values + unnamedMarks)
-                            .sortedWith(
-                                compareByDescending<MarkItem> { it.createdAt ?: it.date }
-                                    .thenByDescending { it.id.toLongOrNull() ?: 0L }
-                            )
+                        val marksList = mergeMarkSources(mappedFromRaw, mappedFromForSubj, mappedFromShort)
 
                         val fixedVal = subj.fixedValue?.trim()?.ifBlank { null }
                         val periodStartYear = ru.mesh.expressive.util.DateUtils.getAcademicStartYear()
@@ -3317,17 +3198,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                             val pMarks = p.marks.orEmpty().map { pm -> mapWithDateMark(pm, sName, sId) }
                             val pStart = ru.mesh.expressive.util.DateUtils.normalizePeriodDate(p.startIso ?: p.start, periodStartYear)
                             val pEnd = ru.mesh.expressive.util.DateUtils.normalizePeriodDate(p.endIso ?: p.end, periodStartYear)
-                            val pMarkIds = pMarks.mapNotNull { it.id.takeIf(String::isNotBlank) }.toHashSet()
-                            val extraPeriodMarks = if (pStart.isNotBlank() && pEnd.isNotBlank()) {
-                                mappedFromRaw.filter { m ->
-                                    val mDate = m.date.substringBefore("T").trim()
-                                    mDate.isNotBlank() && mDate in pStart..pEnd && (m.id.isBlank() || m.id !in pMarkIds)
-                                }
-                            } else emptyList()
-                            val mergedPeriodMarks = (extraPeriodMarks + pMarks).sortedWith(
-                                compareByDescending<MarkItem> { it.createdAt ?: it.date }
-                                    .thenByDescending { it.id.toLongOrNull() ?: 0L }
-                            )
+                            val mergedPeriodMarks = marksForPeriod(marksList, pMarks, pStart, pEnd)
                             SubjectPeriodInfo(
                                 title = p.title.orEmpty(),
                                 average = pAvg,
@@ -6350,6 +6221,52 @@ class MeshRepository(val sessionManager: SessionManager) {
         false
     }
 
+    /** Background tick: leave discovery, role changes and full polling to the normal refresh. */
+    private suspend fun refreshEpguMarksOnly() {
+        val studentId = sessionManager.epguStudentId?.takeIf { it.isNotBlank() } ?: return
+        val region = RegionRegistry.currentRegion
+        val isCollege = sessionManager.epguIsCollege
+        val role = sessionManager.epguRole?.takeIf { it == "PARENT" || it == "STUDENT" } ?: return
+        fun stillCurrent() = !isFetchingRemote && sessionManager.isLoggedIn &&
+            RegionRegistry.currentRegion == region && region.isGosuslugiProvider &&
+            sessionManager.epguStudentId == studentId && sessionManager.selectedChildId == studentId &&
+            sessionManager.epguIsCollege == isCollege && _studentProfile.value.id == studentId
+
+        if (!stillCurrent()) return
+        val students = executeGosuslugiWithRefresh { gosuslugiApi.getStudents(role) }
+        val student = students.body()?.firstOrNull { it.studentId == studentId } ?: return
+        if (!students.isSuccessful || !stillCurrent()) return
+        if (student.permissionMark == false) {
+            _epguSyncError.value = "Проверьте согласие на участие в сервисе «Моя школа» на Госуслугах и обновите дневник."
+            return
+        }
+        val today = KmpDateHelpers.today()
+        val currentYear = if (isCollege) null else
+            executeGosuslugiWithRefresh { gosuslugiApi.getCurrentYear() }.body()?.currentYear
+
+        val query = EpguMarksQuery(studentId, isCollege, today, currentYear)
+        val responses = mutableListOf<EpguDatamartResponse>()
+        for (chunk in query.requests.chunked(25)) {
+            if (!stillCurrent()) return
+            val response = executeGosuslugiWithRefresh { gosuslugiApi.fetchDatamart(chunk) }
+            // An unfinished response is not a snapshot. Let the next tick or full refresh retry.
+            if (response.code() != 200) return
+            responses.addAll(response.body() ?: return)
+        }
+        val summaries = query.summaries(responses, _weekSchedule.value, _subjectSummaries.value) ?: return
+        kotlin.coroutines.coroutineContext.ensureActive()
+        if (!stillCurrent()) return
+        _subjectSummaries.value = summaries
+        sessionManager.cachedSubjectSummaries = summaries
+        syncMarksIntoSchedule(summaries, today.toString(), today.plus(1, DateTimeUnit.DAY).toString())
+        val averages = summaries.map { it.averageMark }.filter { it > 0.0 }
+        if (averages.isNotEmpty()) {
+            val profile = _studentProfile.value.copy(gpa = averages.average())
+            _studentProfile.value = profile
+            sessionManager.cachedProfile = profile
+        }
+    }
+
     private suspend fun fetchGosuslugiRemoteDataInternal() = withContext(Dispatchers.IO) {
         try {
             _epguSyncError.value = null
@@ -6975,79 +6892,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                 endDate = endDate
             )
             if (evResp.isSuccessful && evResp.body()?.response != null) {
-                val eventsList = evResp.body()!!.response.orEmpty()
-                val eventMap = mutableMapOf<String, MutableList<LessonScheduleItem>>()
-
-                eventsList.sortedBy { it.startAt }.forEach { ev ->
-                    val startIso = ev.startAt ?: ""
-                    val dateKey = startIso.take(10).takeIf { runCatching { LocalDate.parse(it) }.isSuccess } ?: return@forEach
-                    val startTime = if (startIso.length >= 16) startIso.substring(11, 16) else ""
-                    val finishIso = ev.finishAt ?: ""
-                    val endTime = if (finishIso.length >= 16) finishIso.substring(11, 16) else ""
-
-                    val roomFormatted = when {
-                        !ev.roomNumber.isNullOrBlank() -> "Каб. ${ev.roomNumber}"
-                        !ev.roomName.isNullOrBlank() -> "Каб. ${ev.roomName}"
-                        ev.lessonType.equals("ELECTRONIC", ignoreCase = true) -> ""
-                        else -> "Кабинет"
-                    }
-
-                    val teacherObj = ev.teacher ?: ev.author
-                    val teacherFormatted = if (teacherObj != null) {
-                        val f = teacherObj.firstName?.firstOrNull()?.let { "$it." } ?: ""
-                        val m = teacherObj.middleName?.firstOrNull()?.let { "$it." } ?: ""
-                        "${teacherObj.lastName ?: ""} $f$m".trim()
-                    } else "Учитель"
-
-                    val hwDesc = ev.homework?.descriptions?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()?.joinToString("; ")?.ifBlank { null }
-                    val mappedMarks = mapEventMarks(ev, dateKey)
-                    val firstMark = ev.marks?.firstOrNull()
-                    val rawMarkStr = firstMark?.value?.trim()
-                    val isPt = firstMark?.isPoint == true || rawMarkStr?.endsWith(".") == true || rawMarkStr == "."
-                    val markVal = rawMarkStr?.removeSuffix(".")?.removeSuffix("*")?.trim()?.toIntOrNull()
-                    val markW = firstMark?.weight ?: 1.0
-
-                    val currentDayLessons = eventMap.getOrPut(dateKey) { mutableListOf() }
-                    val lessonNum = currentDayLessons.size + 1
-
-                    val eventMatCount = (ev.homework?.materials?.let { (it.countHomework ?: 0) + (it.countLearn ?: 0) + (it.countExecute ?: 0) } ?: 0) +
-                        (ev.materials?.let { (it.countHomework ?: 0) + (it.countLearn ?: 0) + (it.countExecute ?: 0) } ?: 0)
-
-                    val lessonItem = LessonScheduleItem(
-                        id = ev.id?.toString() ?: "ev_${lessonNum}_$dateKey",
-                        subject = ev.subjectName ?: "Урок",
-                        subjectId = ev.subjectId ?: 0L,
-                        date = dateKey,
-                        lessonNumber = lessonNum,
-                        startTime = startTime,
-                        endTime = endTime,
-                        room = roomFormatted,
-                        teacherName = if (teacherFormatted.isNotBlank()) teacherFormatted else "Учитель",
-                        isOngoing = false,
-                        isCanceled = ev.cancelled == true,
-                        isReplaced = ev.replaced == true || ev.isReplacedField == true || !ev.replacementGroupsIds.isNullOrEmpty(),
-                        attendanceStatus = if (ev.isMissedLesson == true) AttendanceType.ABSENT_UNEXCUSED else AttendanceType.PRESENT,
-                        mark = markVal,
-                        rawMark = rawMarkStr,
-                        isPoint = isPt,
-                        pointDate = firstMark?.pointDate,
-                        markId = firstMark?.id,
-                        markWeight = markW,
-                        markComment = firstMark?.comment,
-                        marks = mappedMarks,
-                        homework = hwDesc,
-                        topic = ev.lessonTheme ?: ev.title,
-                        isControlWork = ev.courseLessonType == "THEMATIC_TEST" ||
-                            ev.courseLessonType == "MODULE_TEST" ||
-                            ev.lessonForm?.name?.contains("контрольн", ignoreCase = true) == true,
-                        lessonFormName = ev.lessonForm?.name,
-                        materialsCount = eventMatCount,
-                        source = ev.source,
-                        lessonType = ev.lessonType
-                    )
-                    currentDayLessons.add(lessonItem)
-                }
-
+                val eventMap = mapScheduleEvents(evResp.body()!!.response.orEmpty())
                 replaceAndPublishScheduleRange(eventMap, LocalDate.parse(beginDate)..LocalDate.parse(endDate))
                 return@withContext true
             }
@@ -7415,7 +7260,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             if (scheduleChanged) {
                 val tomorrowStr = KmpDateHelpers.today().plus(1, DateTimeUnit.DAY).toString()
                 _weekSchedule.value = updatedWeek
-                sessionManager.cachedWeekSchedule = updatedWeek
+                sessionManager.cachedWeekSchedule = scheduleForDisk(updatedWeek, todayStr)
                 _scheduleToday.value = updatedWeek[todayStr].orEmpty()
                 _scheduleTomorrow.value = updatedWeek[tomorrowStr].orEmpty()
                 sessionManager.cachedScheduleToday = _scheduleToday.value
@@ -9059,20 +8904,23 @@ class MeshRepository(val sessionManager: SessionManager) {
 
     suspend fun refreshActiveWorkbookLessons(nowMs: Long = KmpDateHelpers.nowEpochMillis()) = withContext(Dispatchers.IO) {
         if (RegionRegistry.currentRegion.isGosuslugiProvider) return@withContext
+        val request = Any()
+        activeWorkbookRead.value = request
+        fun publish(transform: (WorkbookUiState) -> WorkbookUiState) {
+            _workbookState.update { current ->
+                if (activeWorkbookRead.value === request) transform(current) else current
+            }
+        }
         val todayStr = Instant.fromEpochMilliseconds(nowMs).toLocalDateTime(TimeZone.currentSystemDefault()).date.toString()
         val todayLessons = _weekSchedule.value[todayStr]
-            ?.takeIf { it.isNotEmpty() }
-            ?: _scheduleToday.value
+            ?: _scheduleToday.value.filter { it.date.isBlank() || it.date.substringBefore("T") == todayStr }
         val candidateLessons = WorkbookTimeUtils.selectActiveLessons(todayLessons, nowMs)
         if (candidateLessons.isEmpty()) {
-            _workbookState.value = _workbookState.value.copy(
-                isLoadingActiveLessons = false,
-                activeLessons = emptyList()
-            )
+            publish { it.copy(isLoadingActiveLessons = false, activeLessons = emptyList()) }
             return@withContext
         }
 
-        _workbookState.value = _workbookState.value.copy(isLoadingActiveLessons = true)
+        publish { it.copy(isLoadingActiveLessons = true) }
         val existingById = _workbookState.value.activeLessons.associateBy { it.lessonScheduleItemId }
         val enriched = coroutineScope {
             candidateLessons.map { base ->
@@ -9096,10 +8944,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }.map { it.await() }
         }.filter { nowMs >= it.beginMs && nowMs < it.deadlineMs }
 
-        _workbookState.value = _workbookState.value.copy(
-            isLoadingActiveLessons = false,
-            activeLessons = enriched
-        )
+        publish { it.copy(isLoadingActiveLessons = false, activeLessons = enriched) }
     }
 
     suspend fun uploadWorkbookPhotos(

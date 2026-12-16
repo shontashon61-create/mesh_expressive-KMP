@@ -4,13 +4,14 @@ import android.graphics.BitmapFactory
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -66,33 +67,24 @@ actual fun rememberImagePickerLauncher(onPicked: (pathOrUri: String?) -> Unit): 
 
 @Composable
 actual fun rememberFilePickerLauncher(onPicked: (PickedFile?) -> Unit): () -> Unit {
-    val context = LocalContext.current
+    val resolver = LocalContext.current.applicationContext.contentResolver
+    val scope = rememberCoroutineScope()
+    val reader = remember(scope) { DocumentReader(scope) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) {
             onPicked(null)
-            return@rememberLauncherForActivityResult
-        }
-        try {
-            val resolver = context.contentResolver
-            val mimeType = resolver.getType(uri) ?: "application/octet-stream"
-            var name = "file_${System.currentTimeMillis()}"
-            resolver.query(uri, null, null, null, null)?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) {
-                    name = cursor.getString(idx) ?: name
-                }
+        } else {
+            reader.load(onPicked) {
+                resolver.readPickedFile(
+                    uri, DOCUMENT_READ_LIMIT, "file_${System.currentTimeMillis()}", "application/octet-stream"
+                )
             }
-            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-            if (bytes != null) {
-                onPicked(PickedFile(name = name, bytes = bytes, mimeType = mimeType))
-            } else {
-                onPicked(null)
-            }
-        } catch (_: Exception) {
-            onPicked(null)
         }
     }
-    return { launcher.launch(arrayOf("*/*")) }
+    return {
+        reader.cancel()
+        launcher.launch(arrayOf("*/*"))
+    }
 }
 
 actual fun isAndroidPlatform(): Boolean = true

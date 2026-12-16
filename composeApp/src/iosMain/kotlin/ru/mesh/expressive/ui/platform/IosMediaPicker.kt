@@ -2,12 +2,21 @@
 
 package ru.mesh.expressive.ui.platform
 
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.usePinned
 import platform.Foundation.NSData
+import platform.Foundation.NSFileManager
+import platform.Foundation.NSFileSize
+import platform.Foundation.NSNumber
+import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSUUID
 import platform.Foundation.NSTemporaryDirectory
 import platform.Foundation.NSURL
-import platform.Foundation.dataWithContentsOfURL
 import platform.Foundation.writeToFile
+import platform.posix.fclose
+import platform.posix.ferror
+import platform.posix.fopen
+import platform.posix.fread
 import platform.PhotosUI.PHPickerConfiguration
 import platform.PhotosUI.PHPickerFilter
 import platform.PhotosUI.PHPickerResult
@@ -68,12 +77,44 @@ private fun writeTemporaryData(data: NSData, prefix: String, extension: String):
     return path.takeIf { data.writeToFile(it, atomically = true) }
 }
 
+// The photo provider's URL expires on callback return. Copy the file directly,
+// without loading the entire photo into an NSData first.
 private fun copyPickedFile(url: NSURL, prefix: String): String? {
-    val data = NSData.dataWithContentsOfURL(url) ?: return null
-    val extension = url.pathExtension?.takeIf { it.isNotBlank() } ?: "jpg"
-    return writeTemporaryData(data, prefix, extension)
+    val source = url.path ?: return null
+    val target = temporaryPath(prefix, url.pathExtension?.takeIf { it.isNotBlank() } ?: "jpg")
+    return target.takeIf { NSFileManager.defaultManager.copyItemAtPath(source, it, null) }
 }
 
+/** Called on Dispatchers.IO. Import mode normally supplies an in-sandbox URL;
+ * when the provider grants a security scope, keep it through the entire read. */
+internal suspend fun readIosPickedFile(url: NSURL, maxBytes: Long): PickedFile {
+    val scoped = url.startAccessingSecurityScopedResource()
+    try {
+        val path = checkNotNull(url.path)
+        val attributes = NSFileManager.defaultManager.attributesOfItemAtPath(path, null)
+        val size = (attributes?.get(NSFileSize) as? NSNumber)?.longLongValue
+        val stream = checkNotNull(fopen(path, "rb"))
+        val bytes = try {
+            // Kotlin/Native 2.1 does not bind os_proc_available_memory. Guard a
+            // single allocation conservatively; total RAM is NOT free app memory.
+            val budget = (NSProcessInfo.processInfo.physicalMemory / 16uL).toLong()
+            readSelectedBytes(size, maxBytes, budget) { buffer, offset, count ->
+                val n = buffer.usePinned {
+                    fread(it.addressOf(offset), 1uL, count.toULong(), stream).toInt()
+                }
+                check(ferror(stream) == 0) { "Не удалось прочитать файл" }
+                if (n == 0) -1 else n
+            }
+        } finally {
+            fclose(stream)
+        }
+        val name = url.lastPathComponent?.takeIf { it.isNotBlank() } ?: "file"
+        val extension = url.pathExtension?.takeIf { it.isNotBlank() } ?: name.substringAfterLast('.', "")
+        return PickedFile(name, bytes, iosMimeTypeForExtension(extension))
+    } finally {
+        if (scoped) url.stopAccessingSecurityScopedResource()
+    }
+}
 
 internal fun iosMimeTypeForExtension(extension: String): String = when (extension.lowercase()) {
     "jpg", "jpeg" -> "image/jpeg"
@@ -106,7 +147,7 @@ internal fun launchIosPhotoPicker(onPicked: (String?) -> Unit) {
     if (!presentPicker(picker, delegate)) onPicked(null)
 }
 
-internal fun launchIosDocumentPicker(onPicked: (PickedFile?) -> Unit) {
+internal fun launchIosDocumentPicker(onPicked: (NSURL?) -> Unit) {
     val picker = UIDocumentPickerViewController(
         documentTypes = listOf("public.item"),
         inMode = UIDocumentPickerMode.UIDocumentPickerModeImport
@@ -157,28 +198,14 @@ private class PhotoPickerDelegate(
 }
 
 private class DocumentPickerDelegate(
-    private val onPicked: (PickedFile?) -> Unit
+    private val onPicked: (NSURL?) -> Unit
 ) : NSObject(), UIDocumentPickerDelegateProtocol {
     override fun documentPicker(
         controller: UIDocumentPickerViewController,
         didPickDocumentsAtURLs: List<*>
     ) {
         val url = didPickDocumentsAtURLs.firstOrNull() as? NSURL
-        val pickedFile = url?.let { selected ->
-            val name = selected.lastPathComponent?.takeIf { it.isNotBlank() } ?: "file"
-            val extension = selected.pathExtension?.takeIf { it.isNotBlank() }
-                ?: name.substringAfterLast('.', "")
-            val copiedPath = copyPickedFile(selected, "PICKED_FILE")
-            val copiedUrl = copiedPath?.let { NSURL.fileURLWithPath(it) }
-            val data = copiedUrl?.let { NSData.dataWithContentsOfURL(it) }
-            val bytes = data?.toByteArray()?.takeIf { it.isNotEmpty() }
-            if (bytes == null) null else PickedFile(
-                name = name,
-                bytes = bytes,
-                mimeType = iosMimeTypeForExtension(extension)
-            )
-        }
-        dismissPicker(controller, this) { onPicked(pickedFile) }
+        dismissPicker(controller, this) { onPicked(url) }
     }
 
     override fun documentPickerWasCancelled(controller: UIDocumentPickerViewController) {

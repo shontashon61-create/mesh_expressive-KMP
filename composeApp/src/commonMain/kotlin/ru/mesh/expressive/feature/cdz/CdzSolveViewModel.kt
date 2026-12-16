@@ -5,11 +5,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.datetime.Clock
@@ -35,6 +37,7 @@ import ru.mesh.expressive.data.repository.CdzSolveException
 import ru.mesh.expressive.ui.platform.PlatformDownloadResult
 import ru.mesh.expressive.ui.platform.platformDownloadFile
 import kotlin.random.Random
+import kotlin.time.TimeSource
 
 enum class CdzPhase { Loading, Choice, Game }
 
@@ -111,7 +114,12 @@ class CdzSolveViewModel(
     val currentTask: CdzTask? get() = tasks.getOrNull(current)
     val currentAnswer: JsonObject get() = currentTask?.let { answerOf(it.id) } ?: emptyJsonObject()
     val solvedCount: Int get() = tasks.count { isDone(it.id) }
-    val hasUnsaved: Boolean get() = tasks.any { isAnswered(it.id) && it.id !in saved }
+    val hasUnsaved: Boolean get() = draft.keys.any { it !in saved }
+
+    private val draftEditVersions = mutableMapOf<Long, Long>()
+    private var draftWriteJob: Job? = null
+    private var draftDirty = false
+    private var aiGenerating by mutableStateOf(false)
 
     var delayedSendStatus by mutableStateOf<String?>(null)
         private set
@@ -120,6 +128,8 @@ class CdzSolveViewModel(
     var autoFinishRemainingSec by mutableLongStateOf(0L)
         private set
     var autoFinishActive by mutableStateOf(false)
+        private set
+    var autoFinishNeedsConfirmation by mutableStateOf(false)
         private set
     private var autoFinishJob: Job? = null
 
@@ -141,7 +151,8 @@ class CdzSolveViewModel(
     fun isDone(taskId: Long): Boolean = isSaved(taskId) && isAnswered(taskId)
 
     fun openChallenge() {
-        if (busy) return
+        if (busy || aiGenerating) return
+        flushDraft()
         cancelAutoFinish()
         phase = CdzPhase.Loading
         error = null
@@ -231,6 +242,8 @@ class CdzSolveViewModel(
     fun beginAttempt() {
         if (busy) return
         val api = client ?: return
+        flushDraft()
+        cancelAutoFinish()
         error = null
         viewModelScope.launch {
             busy = true
@@ -261,16 +274,27 @@ class CdzSolveViewModel(
     }
 
     fun updateAnswer(taskId: Long, answer: JsonObject) {
-        draft = if (!hasAnswer(answer)) {
-            draft - taskId
-        } else {
-            draft + (taskId to answer)
-        }
-        if (taskId in saved) saved = saved - taskId
-        persistDraft()
+        if (phase != CdzPhase.Game || result != null) return
+        val before = CdzDraftState(draft, saved)
+        val after = updateCdzDraft(before, taskId, answer)
+        if (after === before) return
+        draft = after.answers
+        saved = after.saved
+        draftEditVersions[taskId] = editVersion(taskId) + 1
+        scheduleDraftWrite()
+    }
+
+    private fun editVersion(taskId: Long): Long = draftEditVersions[taskId] ?: 0L
+    internal fun answerVersions(): Map<Long, Long> = draftEditVersions.toMap()
+
+    private fun acknowledgeAnswer(taskId: Long) {
+        saved = saved + taskId
+        draftDirty = true
+        flushDraft()
     }
 
     fun saveCurrent() {
+        if (busy || result != null) return
         val task = currentTask ?: return
         if (!isAnswered(task.id)) {
             val materializedOrder = when (task.type) {
@@ -294,28 +318,29 @@ class CdzSolveViewModel(
                 return
             }
         }
-        if (busy) return
         val api = client
         val fiz = fizikonClient
         if (api == null && fiz == null) return
         val answer = answerOf(task.id)
         val requestedAttempt = attemptId
+        val submittedVersion = editVersion(task.id)
+        busy = true
         viewModelScope.launch {
-            busy = true
             try {
                 if (fiz != null) {
                     fiz.sendAnswer(task.id, answer)
                 } else {
                     api!!.sendAnswer(task.id, requestedAttempt, answer)
                 }
-                if (!isCdzSaveCurrent(requestedAttempt, attemptId, answer, draft[task.id])) {
+                if (submittedVersion != editVersion(task.id) ||
+                    !isCdzSaveCurrent(requestedAttempt, attemptId, answer, draft[task.id])
+                ) {
                     if (requestedAttempt == attemptId) {
                         message = "Ответ изменён после отправки. Новая версия не сохранена."
                     }
                     return@launch
                 }
-                saved = saved + task.id
-                persistDraft()
+                acknowledgeAnswer(task.id)
                 message = "Ответ сохранён на сервере"
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -331,6 +356,7 @@ class CdzSolveViewModel(
         rawScript: String,
         targetTasks: List<CdzTask> = tasks,
         delayPerTaskSec: Int = 0,
+        versionsAtStart: Map<Long, Long> = answerVersions(),
     ): CdzAiBatchSaveReport {
         val api = client
         val fiz = fizikonClient
@@ -342,7 +368,7 @@ class CdzSolveViewModel(
                 fatalError = "Клиент ЦДЗ ещё не инициализирован.",
             )
         }
-        if (phase != CdzPhase.Game || attemptId <= 0L || tasks.isEmpty()) {
+        if (phase != CdzPhase.Game || result != null || attemptId <= 0L || tasks.isEmpty()) {
             return CdzAiBatchSaveReport(
                 savedCount = 0,
                 totalAttempted = 0,
@@ -359,7 +385,8 @@ class CdzSolveViewModel(
             )
         }
 
-        val parsed = parseAiScriptResponse(rawScript, targetTasks)
+        val taskNumberById = tasks.cdzAiTaskNumbers()
+        val parsed = parseAiScriptResponse(rawScript, targetTasks, taskNumberById)
         if (parsed.error != null) {
             return CdzAiBatchSaveReport(
                 savedCount = 0,
@@ -370,10 +397,8 @@ class CdzSolveViewModel(
         }
 
         val warnings = parsed.warnings.toMutableList()
-        val updatedDraft = draft.toMutableMap()
-        val updatedSaved = saved.toMutableSet()
+        val requestedAttempt = attemptId
         var savedCount = 0
-        val taskNumberById = tasks.mapIndexed { idx, task -> task.id to (idx + 1) }.toMap()
 
         busy = true
         try {
@@ -390,27 +415,35 @@ class CdzSolveViewModel(
                     }
                     delayedSendStatus = "Сохранение ${idx + 1} из $totalToSend..."
                 }
-                updatedDraft[taskId] = answerJson
+                val num = taskNumberById[taskId] ?: taskId
+                if (requestedAttempt != attemptId || (versionsAtStart[taskId] ?: 0L) != editVersion(taskId)) {
+                    warnings += "Задание $num: ответ изменён вручную, скрипт его не заменил"
+                    return@forEachIndexed
+                }
+                updateAnswer(taskId, answerJson)
+                val submittedVersion = editVersion(taskId)
                 try {
                     if (fiz != null) {
                         fiz.sendAnswer(taskId, answerJson)
                     } else {
-                        api!!.sendAnswer(taskId, attemptId, answerJson)
+                        api!!.sendAnswer(taskId, requestedAttempt, answerJson)
                     }
-                    updatedSaved += taskId
-                    savedCount++
+                    if (submittedVersion == editVersion(taskId) &&
+                        isCdzSaveCurrent(requestedAttempt, attemptId, answerJson, draft[taskId])
+                    ) {
+                        acknowledgeAnswer(taskId)
+                        savedCount++
+                    } else {
+                        warnings += "Задание $num: ответ изменён после отправки, новая версия не сохранена"
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    updatedSaved -= taskId
-                    val num = taskNumberById[taskId] ?: taskId
                     warnings += "Задание $num: не удалось сохранить (${failure.message ?: "ошибка сети"})"
                 }
             }
-            draft = updatedDraft
-            saved = updatedSaved
-            persistDraft()
         } finally {
+            flushDraft()
             delayedSendStatus = null
             busy = false
         }
@@ -466,22 +499,35 @@ class CdzSolveViewModel(
     }
 
     private fun launchAutoFinishCountdown(totalSec: Long) {
-        autoFinishJob?.cancel()
+        cancelAutoFinish()
+        val initialAttempt = attemptId
+        val started = TimeSource.Monotonic.markNow()
         autoFinishRemainingSec = totalSec
         autoFinishActive = true
         autoFinishJob = viewModelScope.launch {
-            var rem = totalSec
-            while (rem > 0L) {
-                autoFinishRemainingSec = rem
+            while (autoFinishRemainingSec > 0L) {
                 delay(1000L)
-                rem--
+                autoFinishRemainingSec = (totalSec - started.elapsedNow().inWholeSeconds).coerceAtLeast(0L)
             }
-            autoFinishRemainingSec = 0L
+            val decision = snapshotFlow {
+                cdzAutoFinishDecision(
+                    sameActiveAttempt = phase == CdzPhase.Game && attemptId == initialAttempt && result == null,
+                    busy = busy || aiGenerating,
+                    hasUnsaved = hasUnsaved,
+                )
+            }.first { it != CdzAutoFinishDecision.Wait }
+            autoFinishJob = null
             autoFinishActive = false
-            if (phase == CdzPhase.Game && !busy) {
-                finishAttempt()
+            when (decision) {
+                CdzAutoFinishDecision.Complete -> finishAttempt()
+                CdzAutoFinishDecision.Confirm -> autoFinishNeedsConfirmation = true
+                else -> Unit
             }
         }
+    }
+
+    fun setAiStreamActive(generating: Boolean) {
+        aiGenerating = generating
     }
 
     fun cancelAutoFinish() {
@@ -489,10 +535,12 @@ class CdzSolveViewModel(
         autoFinishJob = null
         autoFinishRemainingSec = 0L
         autoFinishActive = false
+        autoFinishNeedsConfirmation = false
     }
 
     override fun onCleared() {
-        autoFinishJob?.cancel()
+        flushDraft()
+        cancelAutoFinish()
         super.onCleared()
     }
 
@@ -536,12 +584,14 @@ class CdzSolveViewModel(
     }
 
     fun finishAttempt() {
-        if (busy || phase != CdzPhase.Game || result != null) return
+        if (busy || aiGenerating || phase != CdzPhase.Game || result != null) return
         val api = client
         val fiz = fizikonClient
         if (api == null && fiz == null) return
+        autoFinishNeedsConfirmation = false
+        flushDraft()
+        busy = true
         viewModelScope.launch {
-            busy = true
             try {
                 if (fiz != null) {
                     val summary = fiz.completeAttempt()
@@ -633,16 +683,17 @@ class CdzSolveViewModel(
             }
             previous += parseResultTasks(raw)
             val pending = parsed.count { task ->
-                task.serverAnswer == null && task.id !in saved &&
-                    !hasAnswer(draft[task.id] ?: emptyJsonObject())
+                task.serverAnswer == null && task.id !in saved && task.id !in draft
             }
             if (pending == 0) break
             if (prefillAnswers(parsed, previous, draft, saved).size >= pending) break
         }
 
+        // Don't overlap an explicit save or another operation that is already using the API.
+        snapshotFlow { busy }.first { !it }
+        if (attemptId != targetAttemptId || phase != CdzPhase.Game || result != null || client !== api) return
         val prefills = prefillAnswers(parsed, previous, draft, saved)
         if (prefills.isEmpty()) return
-        if (attemptId != targetAttemptId) return
 
         var applied = 0
         var failed = 0
@@ -650,14 +701,14 @@ class CdzSolveViewModel(
         try {
             prefills.forEach { (taskId, answer) ->
                 if (attemptId != targetAttemptId) return@forEach
-                if (taskId in saved || hasAnswer(draft[taskId] ?: emptyJsonObject())) {
+                if (taskId in saved || taskId in draft) {
                     return@forEach
                 }
                 try {
                     api.sendAnswer(taskId, targetAttemptId, answer)
-                    if (!hasAnswer(draft[taskId] ?: emptyJsonObject())) {
+                    if (taskId !in draft) {
                         draft = draft + (taskId to answer)
-                        saved = saved + taskId
+                        acknowledgeAnswer(taskId)
                         applied++
                     }
                 } catch (cancelled: CancellationException) {
@@ -667,7 +718,6 @@ class CdzSolveViewModel(
                 }
             }
         } finally {
-            persistDraft()
             busy = false
         }
 
@@ -761,15 +811,30 @@ class CdzSolveViewModel(
         val restored = restoreCdzDraft(tasks, local, localSaved)
         draft = restored.answers
         saved = restored.saved
+        draftEditVersions.clear()
+        draftDirty = false
     }
 
-    private fun persistDraft() {
-        if (!canWriteLocalData()) return
+    private fun scheduleDraftWrite() {
+        draftDirty = true
+        draftWriteJob?.cancel()
+        draftWriteJob = viewModelScope.launch {
+            delay(350L)
+            draftWriteJob = null
+            flushDraft()
+        }
+    }
+
+    internal fun flushDraft() {
+        draftWriteJob?.cancel()
+        draftWriteJob = null
+        if (!draftDirty || ownerPersonId != sessionManager.personId) return
         val json = buildJsonObject {
             draft.forEach { (taskId, answer) -> put(taskId.toString(), answer) }
         }
         sessionManager.putCdzRaw(draftKey(), meshJson.encodeToString(json))
         sessionManager.putCdzRaw("${draftKey()}_saved", saved.joinToString(","))
+        draftDirty = false
     }
 
     companion object {

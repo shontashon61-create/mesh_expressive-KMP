@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -46,30 +47,38 @@ internal actual suspend fun platformSaveCdzImagesToGallery(
 }
 
 internal actual suspend fun platformCopyCdzImagesAndTextToClipboard(
-    formattedText: String,
+    textForCopies: (Int) -> String,
     images: List<PreparedCdzImage>,
-) {
-    val context = androidFileOpsContext() ?: return
+): Int {
+    val context = checkNotNull(androidFileOpsContext())
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     val authority = "${context.packageName}.fileprovider"
     val cacheDir = File(context.cacheDir, "cdz_share").apply { mkdirs() }
 
+    var copied = 0
     for ((idx, img) in images.withIndex()) {
-        runCatching {
+        if (img.bytes.isEmpty()) continue
+        try {
             val file = File(cacheDir, "clip_${System.currentTimeMillis()}_${idx}_${img.fileName}")
             withContext(Dispatchers.IO) {
                 file.writeBytes(img.bytes)
             }
             val uri = FileProvider.getUriForFile(context, authority, file)
             clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, img.tag.ifBlank { "ЦДЗ фото" }, uri))
+            copied++
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            continue
         }
         delay(220L)
     }
-    clipboard.setPrimaryClip(ClipData.newPlainText("ЦДЗ промпт", formattedText))
+    platformCopyCdzPlainText(textForCopies(copied))
+    return copied
 }
 
 internal actual fun platformCopyCdzPlainText(text: String) {
-    val context = androidFileOpsContext() ?: return
+    val context = checkNotNull(androidFileOpsContext())
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     clipboard.setPrimaryClip(ClipData.newPlainText("ЦДЗ промпт", text))
 }

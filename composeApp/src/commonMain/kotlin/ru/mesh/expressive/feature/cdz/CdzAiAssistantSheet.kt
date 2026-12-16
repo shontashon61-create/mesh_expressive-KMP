@@ -436,15 +436,16 @@ internal fun CdzAiAssistantSheetContent(
                 }
             }
 
+            val exportPlatform = CdzExportPlatform.current
             val imagesReady = !preparingImages && preparedImagesCount > 0
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 AiSheetSegmentItem(
                     index = 0,
                     count = 3,
                     icon = Icons.Rounded.PhotoLibrary,
-                    title = "В галерею + промпт в буфер",
+                    title = exportPlatform.saveTitle,
                     subtitle = if (imagesReady) {
-                        "Сохранит фото ($preparedImagesCount шт.) в Pictures/MeshExpressive"
+                        "Фото ($preparedImagesCount шт.): ${exportPlatform.storage}"
                     } else if (preparingImages) {
                         "Ожидание загрузки изображений..."
                     } else {
@@ -458,8 +459,8 @@ internal fun CdzAiAssistantSheetContent(
                     index = 1,
                     count = 3,
                     icon = Icons.Rounded.ContentCopy,
-                    title = "В историю буфера (Gboard)",
-                    subtitle = "Фото по очереди в буфер обмена, затем текст промпта",
+                    title = exportPlatform.clipboardTitle,
+                    subtitle = exportPlatform.clipboardHint,
                     highlighted = false,
                     enabled = imagesReady,
                     onClick = { onExport(promptMode, CdzImageDestination.CLIPBOARD_HISTORY) },

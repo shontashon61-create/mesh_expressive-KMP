@@ -9,6 +9,26 @@ plugins {
     alias(libs.plugins.kotlinSerialization)
 }
 
+// Local builds retain the original stable channel. CI builds track their own fork.
+// Override explicitly with -PmeshUpdateRepository=owner/repository.
+val generateMeshUpdateConfig by tasks.registering {
+    val repository = providers.gradleProperty("meshUpdateRepository")
+        .orElse(providers.environmentVariable("GITHUB_REPOSITORY"))
+        .orElse("ametistik1337/mesh_expressive")
+    val sources = layout.buildDirectory.dir("generated/source/meshUpdate/commonMain")
+    inputs.property("repository", repository)
+    outputs.dir(sources)
+    doLast {
+        val repo = repository.get()
+        require(repo.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*"))) {
+            "meshUpdateRepository must be a GitHub owner/repository"
+        }
+        val file = sources.get().file("ru/mesh/expressive/data/remote/MeshUpdateConfig.kt").asFile
+        file.parentFile.mkdirs()
+        file.writeText("package ru.mesh.expressive.data.remote\n\ninternal const val UPDATE_REPOSITORY = \"$repo\"\n")
+    }
+}
+
 kotlin {
     androidTarget {
         compilerOptions {
@@ -42,6 +62,7 @@ kotlin {
             implementation(libs.ktor.client.okhttp)
         }
 
+        commonMain { kotlin.srcDir(generateMeshUpdateConfig) }
         commonMain.dependencies {
             implementation(compose.runtime)
             implementation(compose.foundation)

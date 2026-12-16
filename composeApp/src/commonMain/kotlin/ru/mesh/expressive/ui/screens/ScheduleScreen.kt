@@ -179,8 +179,8 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
         return CollegeScheduleUtils.mergeScheduleWithCustomClubs(paired, date, customClubs)
     }
 
-    val isSunday = todayDow == DayOfWeek.SUNDAY
-    val isNextWeekAuto = isSunday || (todayDow == DayOfWeek.SATURDAY && displayDay(todayDateStr).isEmpty())
+    val todayEmpty = displayDay(todayDateStr).isEmpty()
+    val isNextWeekAuto = openFollowingWeek(todayDate, todayEmpty, displayDay(tomorrowDateStr).isEmpty())
     var weekOffset by rememberSaveable(todayDateStr) { mutableIntStateOf(if (isNextWeekAuto) 1 else 0) }
 
     val weekDays = remember(weekOffset, todayDate) {
@@ -189,9 +189,9 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
         if (weekOffset != 0) {
             cursor = cursor.plus(weekOffset * 7, DateTimeUnit.DAY)
         }
-        val dayNames = listOf("ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ")
+        val dayNames = listOf("ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС")
 
-        (0 until 6).map { i ->
+        dayNames.indices.map { i ->
             val dateStr = cursor.toString()
             val dayNum = cursor.dayOfMonth.toString()
             val item = DaySelectorItem(
@@ -207,13 +207,12 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
     }
 
     // Автоматическая подгрузка расписания уроков для выбранной недели, если данных еще нет в кэше
-    LaunchedEffect(weekDays.firstOrNull()?.dateStr, student.id, student.contingentGuid) {
-        val firstDate = weekDays.firstOrNull()?.dateStr ?: return@LaunchedEffect
-        val lastDate = weekDays.lastOrNull()?.dateStr ?: return@LaunchedEffect
-        val isAlreadyCached = weekDays.all { weekSchedule.containsKey(it.dateStr) }
-        if (!isAlreadyCached) {
-            viewModel.loadScheduleForDates(firstDate, lastDate)
-        }
+    val hasWholeWeek = weekDays.all { it.dateStr in weekSchedule }
+    fun requestVisibleWeek() {
+        viewModel.loadScheduleForDates(weekDays.first().dateStr, weekDays.last().dateStr)
+    }
+    LaunchedEffect(weekDays.first().dateStr, student.id, student.contingentGuid, hasWholeWeek) {
+        if (!hasWholeWeek && viewModel.isLoggedIn) requestVisibleWeek()
     }
 
     val currentMonthYear = remember(weekDays, todayDate) {
@@ -243,8 +242,9 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
         weekDays, weekSchedule, scheduleToday, scheduleTomorrow, hideEmptyScheduleDays,
         hideExtraActivities, customClubs, isCollegeMode, todayDate
     ) {
-        if (!hideEmptyScheduleDays) weekDays else {
-            weekDays.filter { day -> day.isToday || displayDay(day.dateStr).isNotEmpty() }.ifEmpty { weekDays }
+        val visible = if (displayDay(weekDays.last().dateStr).isEmpty()) weekDays.dropLast(1) else weekDays
+        if (!hideEmptyScheduleDays) visible else {
+            visible.filter { day -> day.isToday || displayDay(day.dateStr).isNotEmpty() }.ifEmpty { visible }
         }
     }
 
@@ -252,20 +252,12 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
         weekDays.map { it.dateStr }
     }
 
-    val todayDayOfWeekIndex = remember(todayDate) {
-        todayDate.dayOfWeek.ordinal.coerceIn(0, 5)
-    }
-
-    val defaultSelectedDayIndex = remember(weekOffset, scheduleToday, todayDate) {
-        if (isSunday) {
-            0 // В воскресенье всегда выбираем понедельник
-        } else if (weekOffset == 0) {
+    val todayDayOfWeekIndex = todayDow.ordinal
+    val defaultSelectedDayIndex = remember(weekOffset, scheduleToday, todayDate, displayedWeekDays, todayEmpty) {
+        if (weekOffset == 0) {
             val isTomorrow = viewModel.computeSmartDefaultDay(scheduleToday) == ru.mesh.expressive.ui.viewmodel.DashboardDay.TOMORROW
-            if (isTomorrow && todayDayOfWeekIndex < 5) {
-                todayDayOfWeekIndex + 1
-            } else {
-                todayDayOfWeekIndex
-            }
+            val showSunday = displayedWeekDays.any { it.dayIndex == DayOfWeek.SUNDAY.ordinal }
+            defaultScheduleDay(todayDate, isTomorrow, showSunday, todayEmpty)
         } else {
             0
         }
@@ -300,10 +292,10 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
     ) {
         val target = pendingScheduleSubjectScroll ?: return@LaunchedEffect
         for (tomorrow in listOf(false, true)) {
-            val (week, day) = schedulePosition(todayDate, tomorrow) ?: continue
             val date = if (tomorrow) tomorrowDateStr else todayDateStr
             val idx = displayDay(date).indexOfFirst { it.subject.equals(target, ignoreCase = true) }
             if (idx < 0) continue
+            val (week, day) = schedulePosition(todayDate, tomorrow, hasSundayActivities = true) ?: continue
             userManuallySelectedDay = true
             if (weekOffset != week || selectedDayIndex != day) {
                 weekOffset = week
@@ -326,7 +318,13 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
 
     ExpressivePullToRefreshBox(
         isRefreshing = isRefreshing,
-        onRefresh = { viewModel.refreshData() },
+        onRefresh = {
+            // The normal refresh only covers a rolling window around today.
+            val epgu = viewModel.sessionManager.getActiveRegion().isGosuslugiProvider
+            val coveredWeeks = if (epgu) -1..1 else 0..2
+            if (viewModel.isLoggedIn && weekOffset !in coveredWeeks) requestVisibleWeek()
+            viewModel.refreshData()
+        },
         modifier = Modifier.fillMaxSize()
     ) {
         LazyColumn(
@@ -662,9 +660,10 @@ fun ScheduleScreen(viewModel: MeshMainViewModel) {
 
             if (lessons.isEmpty()) {
                 item(key = "schedule_empty_$selectedDayIndex") {
+                    val notLoaded = viewModel.isLoggedIn && selectedDateStr !in weekSchedule && !isCollegeMode
                     ru.mesh.expressive.ui.components.ExpressiveEmptyState(
-                        title = "Здесь ничего нет",
-                        subtitle = "На выбранный день уроков в расписании нет",
+                        title = if (notLoaded) "Расписание не загружено" else "Здесь ничего нет",
+                        subtitle = if (notLoaded) "Потяните вниз, чтобы обновить" else "На выбранный день уроков в расписании нет",
                         icon = Icons.Rounded.CalendarToday
                     )
                 }

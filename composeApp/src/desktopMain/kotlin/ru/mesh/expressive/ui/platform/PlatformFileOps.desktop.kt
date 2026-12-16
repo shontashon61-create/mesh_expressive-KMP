@@ -76,14 +76,18 @@ actual fun platformGetDownloadedFileNames(): Set<String> {
         ?.map { it.name }?.toSet() ?: emptySet()
 }
 
-actual suspend fun platformReadBytesFromUriOrPath(uriOrPath: String): Pair<String, Pair<String, ByteArray>>? =
+actual suspend fun platformReadBytesFromUriOrPath(uriOrPath: String, maxBytes: Long): Pair<String, Pair<String, ByteArray>>? =
     withContext(Dispatchers.IO) {
         try {
             val file = if (uriOrPath.startsWith("file:", ignoreCase = true)) File(URI(uriOrPath)) else File(uriOrPath)
             if (!file.isFile) return@withContext null
             val mime = Files.probeContentType(file.toPath()) ?: "image/jpeg"
-            val bytes = file.readBytes()
+            val bytes = file.inputStream().use { input -> readSelectedBytes(file.length(), maxBytes, read = input::read) }
             file.name to (mime to bytes)
+        } catch (e: FileSelectionError) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }

@@ -93,9 +93,10 @@ private fun mimeToExt(mime: String): String = when {
 
 internal expect suspend fun platformSaveCdzImagesToGallery(images: List<PreparedCdzImage>): Int
 
+/** Return the actual image count, and build the text only once that count is known. */
 internal expect suspend fun platformCopyCdzImagesAndTextToClipboard(
-    formattedText: String,
+    textForCopies: (Int) -> String,
     images: List<PreparedCdzImage>,
-)
+): Int
 
 internal expect fun platformCopyCdzPlainText(text: String)

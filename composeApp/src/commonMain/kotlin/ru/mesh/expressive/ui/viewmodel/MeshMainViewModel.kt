@@ -38,6 +38,7 @@ import ru.mesh.expressive.data.remote.AttestationResponseDTO
 import ru.mesh.expressive.data.remote.CdzResultUrl
 import ru.mesh.expressive.data.remote.GitHubReleaseInfo
 import ru.mesh.expressive.data.remote.GitHubUpdateManager
+import ru.mesh.expressive.data.remote.UpdateCheckFailure
 import ru.mesh.expressive.data.remote.OAuthRedirectBus
 import ru.mesh.expressive.data.remote.ensureDesktopOAuthServer
 import ru.mesh.expressive.data.remote.ParsedUrl
@@ -111,8 +112,7 @@ class MeshMainViewModel(
 
     fun resolveStartTab(): MainTab {
         val saved = try { MainTab.valueOf(sessionManager.startTab) } catch (_: Exception) { MainTab.DASHBOARD }
-        if (saved == MainTab.AUTH) return MainTab.DASHBOARD
-        if (!RegionRegistry.currentRegion.isCollege && (saved == MainTab.GRADEBOOK || saved == MainTab.STUDENT_CARD)) {
+        if (saved == MainTab.AUTH || !TabAvailability(RegionRegistry.currentRegion).supports(saved)) {
             return MainTab.DASHBOARD
         }
         return saved
@@ -300,16 +300,12 @@ class MeshMainViewModel(
         )
 
     private val _rawDockTabs = MutableStateFlow(parseDockTabs(sessionManager.dockTabsOrder))
-    val dockTabs: StateFlow<List<MainTab>> = combine(_rawDockTabs, isCollegeRegion) { tabs, isCollege ->
-        val filtered = if (isCollege) tabs else tabs.filter { it != MainTab.GRADEBOOK && it != MainTab.STUDENT_CARD }
-        if (filtered.size >= 2) filtered else DEFAULT_DOCK_TABS
+    val dockTabs: StateFlow<List<MainTab>> = combine(_rawDockTabs, RegionRegistry.activeRegionFlow) { tabs, region ->
+        TabAvailability(region).visibleDock(tabs)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
-        initialValue = parseDockTabs(sessionManager.dockTabsOrder).let { tabs ->
-            if (RegionRegistry.currentRegion.isCollege) tabs
-            else tabs.filter { it != MainTab.GRADEBOOK && it != MainTab.STUDENT_CARD }.takeIf { it.size >= 2 } ?: DEFAULT_DOCK_TABS
-        }
+        initialValue = TabAvailability(RegionRegistry.currentRegion).visibleDock(_rawDockTabs.value)
     )
 
     private val _drawerVisibleTabs = MutableStateFlow(parseDrawerVisibleTabs(sessionManager.drawerVisibleTabs))
@@ -611,8 +607,8 @@ class MeshMainViewModel(
 
     init {
         viewModelScope.launch {
-            isCollegeRegion.collect { isCollege ->
-                if (!isCollege && (_currentTab.value == MainTab.GRADEBOOK || _currentTab.value == MainTab.STUDENT_CARD)) {
+            RegionRegistry.activeRegionFlow.collect { region ->
+                if (!TabAvailability(region).supports(_currentTab.value)) {
                     _currentTab.value = MainTab.DASHBOARD
                     updateCanNavigateBack()
                 }
@@ -1066,7 +1062,9 @@ class MeshMainViewModel(
                 if (release != null && release.tagName != sessionManager.dismissedUpdateVersion) {
                     _availableUpdate.value = release
                 }
-            } catch (_: Exception) {}
+            } catch (_: UpdateCheckFailure) {
+                // A background failure must not show a dialog or dismiss a known update.
+            }
         }
     }
 
@@ -1089,16 +1087,16 @@ class MeshMainViewModel(
         viewModelScope.launch {
             try {
                 val release = gitHubUpdateManager.checkForUpdates()
-                _isCheckingUpdate.value = false
                 if (release != null) {
                     _availableUpdate.value = release
                     onResult(true, "Найдено обновление: ${release.tagName}")
                 } else {
                     onResult(false, "У вас установлена последняя версия")
                 }
-            } catch (e: Exception) {
+            } catch (e: UpdateCheckFailure) {
+                onResult(false, e.message ?: "Не удалось проверить обновления")
+            } finally {
                 _isCheckingUpdate.value = false
-                onResult(false, "Ошибка проверки: ${e.message ?: "нет сети"}")
             }
         }
     }
@@ -1164,9 +1162,7 @@ class MeshMainViewModel(
     }
 
     fun selectTab(tab: MainTab) {
-        if (!isCollegeRegion.value && (tab == MainTab.GRADEBOOK || tab == MainTab.STUDENT_CARD)) {
-            return
-        }
+        if (!TabAvailability(RegionRegistry.currentRegion).supports(tab)) return
         val cur = _currentTab.value
         if (tab != MainTab.DASHBOARD && _isDashboardEditMode.value) {
             _isDashboardEditMode.value = false
@@ -1367,7 +1363,7 @@ class MeshMainViewModel(
     ) {
         viewModelScope.launch {
             try {
-                val readResult = platformReadBytesFromUriOrPath(uriOrPath)
+                val readResult = platformReadBytesFromUriOrPath(uriOrPath, WorkbookTimeUtils.MAX_FILE_SIZE_BYTES)
                     ?: throw IllegalStateException("Не удалось прочитать файл")
                 val fileName = readResult.first
                 val (mimeType, bytes) = readResult.second
@@ -1411,7 +1407,7 @@ class MeshMainViewModel(
     ) {
         viewModelScope.launch {
             try {
-                val readResult = platformReadBytesFromUriOrPath(pathOrUri)
+                val readResult = platformReadBytesFromUriOrPath(pathOrUri, WorkbookTimeUtils.MAX_FILE_SIZE_BYTES)
                     ?: throw IllegalStateException("Не удалось прочитать файл")
                 val fileName = readResult.first
                 val (mimeType, bytes) = readResult.second
@@ -1671,7 +1667,7 @@ class MeshMainViewModel(
     }
 
     fun setDockTabs(tabs: List<MainTab>) {
-        val sanitized = tabs.filter { it != MainTab.AUTH }.distinct().take(5)
+        val sanitized = TabAvailability(RegionRegistry.currentRegion).dockItems(tabs).distinct().take(5)
         if (sanitized.size < 2) return
         sessionManager.dockTabsOrder = sanitized.joinToString(",") { it.name }
         _rawDockTabs.value = sanitized
@@ -1902,9 +1898,9 @@ class MeshMainViewModel(
                 base
             }
         }
-        val isGosuslugiProvider = RegionRegistry.currentRegion.isGosuslugiProvider
+        val availability = TabAvailability(RegionRegistry.currentRegion)
         for ((tab, title, keywords) in tabEntries) {
-            if ((tab == MainTab.SOFT_SKILLS || tab == MainTab.WORKBOOK) && isGosuslugiProvider) continue
+            if (!availability.supports(tab)) continue
             if (tab == MainTab.MOSKVENOK && !_cookieSessionLogin.value) continue
             val score = fuzzyScore(q, title, keywords)
             if (score != null) {
@@ -2019,7 +2015,7 @@ class MeshMainViewModel(
         val cleanedDigits = query.trim().removePrefix("#").removePrefix("id:").removePrefix("ID:").trim()
         val numericId = cleanedDigits.toLongOrNull()?.takeIf { it > 0L }
 
-        if (!isGosuslugiProvider) {
+        if (availability.supports(MainTab.CIRCLES)) {
             for (group in aeGroups.value) {
                 val idMatch = group.id > 0L && (group.id.toString() == cleanedDigits || group.id.toString().contains(cleanedDigits))
                 val score = if (idMatch) 0 else fuzzyScore(q, group.name, group.organizationName, group.teacherName)
@@ -2172,28 +2168,8 @@ class MeshMainViewModel(
     }
 
     companion object {
-        private val DEFAULT_DOCK_TABS = listOf(
-            MainTab.DASHBOARD,
-            MainTab.SCHEDULE,
-            MainTab.HOMEWORK,
-            MainTab.MARKS
-        )
-        private val DEFAULT_DRAWER_TABS = setOf(
-            MainTab.MEALS,
-            MainTab.MOSKVENOK,
-            MainTab.ATTENDANCE,
-            MainTab.CLASSMATES,
-            MainTab.CIRCLES,
-            MainTab.SOFT_SKILLS,
-            MainTab.WORKBOOK,
-            MainTab.PORTFOLIO,
-            MainTab.GIFTS,
-            MainTab.TOURNAMENTS,
-            MainTab.RATING,
-            MainTab.GRADEBOOK,
-            MainTab.STUDENT_CARD,
-            MainTab.SETTINGS
-        )
+        private val DEFAULT_DOCK_TABS = TabAvailability.DEFAULT_DOCK_TABS
+        private val DEFAULT_DRAWER_TABS = TabAvailability.DRAWER_TABS.toSet()
     }
 
     fun setStudyPeriodMode(mode: String) {
@@ -3406,7 +3382,7 @@ class MeshMainViewModel(
             _isUploadingWorkPhoto.value = true
             _workPhotoUploadError.value = null
             try {
-                val readResult = platformReadBytesFromUriOrPath(uriOrPath)
+                val readResult = platformReadBytesFromUriOrPath(uriOrPath, WorkbookTimeUtils.MAX_FILE_SIZE_BYTES)
                     ?: throw IllegalStateException("Не удалось прочитать файл")
                 val fileName = readResult.first
                 val (mimeType, bytes) = readResult.second

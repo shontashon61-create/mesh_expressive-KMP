@@ -10,6 +10,7 @@ import kotlinx.datetime.daysUntil
 import kotlinx.datetime.toLocalDateTime
 import ru.mesh.expressive.data.model.CorePeriodItemDTO
 import ru.mesh.expressive.data.model.MarkScale
+import ru.mesh.expressive.data.model.marksForPeriod
 import ru.mesh.expressive.data.model.PeriodScheduleItemDTO
 import ru.mesh.expressive.data.model.StudyPeriodOption
 import ru.mesh.expressive.data.model.SubjectSummary
@@ -446,35 +447,9 @@ object DateUtils {
                 )
         }
 
-        val periodMarksByDate = if (period.startDate.isNotBlank() && period.endDate.isNotBlank()) {
-            subj.marks.filter { m ->
-                val mDate = m.date.substringBefore("T").trim()
-                mDate.isNotBlank() && mDate in period.startDate..period.endDate
-            }
-        } else {
-            emptyList()
-        }
-        val rawBasePeriodMarks = matchingPeriod?.marks.orEmpty()
-        val basePeriodMarks = if (period.startDate.isNotBlank() && period.endDate.isNotBlank()) {
-            rawBasePeriodMarks.filter { m ->
-                val mDate = m.date.substringBefore("T").trim()
-                mDate.isBlank() || mDate in period.startDate..period.endDate
-            }
-        } else {
-            rawBasePeriodMarks
-        }
-        val periodMarks = if (basePeriodMarks.isNotEmpty() && periodMarksByDate.isNotEmpty()) {
-            val baseIds = basePeriodMarks.mapNotNull { it.id.takeIf(String::isNotBlank) }.toHashSet()
-            val extraFromAll = periodMarksByDate.filter { it.id.isBlank() || it.id !in baseIds }
-            (extraFromAll + basePeriodMarks).sortedWith(
-                compareByDescending<ru.mesh.expressive.data.model.MarkItem> { it.createdAt ?: it.date }
-                    .thenByDescending { it.id.toLongOrNull() ?: 0L }
-            )
-        } else if (basePeriodMarks.isNotEmpty()) {
-            basePeriodMarks
-        } else {
-            periodMarksByDate
-        }
+        val periodMarks = marksForPeriod(
+            subj.marks, matchingPeriod?.marks.orEmpty(), period.startDate, period.endDate
+        )
 
         val periodServerAvg = matchingPeriod?.serverAverage?.takeIf { it > 0.0 }
         val periodAvg = periodServerAvg ?: MarkScale.average(periodMarks, showWeighted).value

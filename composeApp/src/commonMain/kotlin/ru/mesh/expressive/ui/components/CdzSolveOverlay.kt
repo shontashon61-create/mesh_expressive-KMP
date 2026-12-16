@@ -44,6 +44,7 @@ fun CdzSolveOverlay(viewModel: MeshMainViewModel) {
     DisposableEffect(solveViewModel) {
         onDispose {
             // This manually constructed ViewModel has no ViewModelStore owner.
+            solveViewModel.flushDraft()
             solveViewModel.viewModelScope.cancel()
         }
     }

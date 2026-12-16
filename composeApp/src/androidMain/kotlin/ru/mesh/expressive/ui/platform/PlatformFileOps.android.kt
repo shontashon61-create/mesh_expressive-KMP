@@ -157,22 +157,52 @@ actual fun platformOpenAttachment(url: String, fileName: String) {
 actual fun platformGetDownloadedFileNames(): Set<String> =
     runCatching { fileOpsContext?.let { storedDownloads(it).keys } }.getOrNull().orEmpty()
 
-actual suspend fun platformReadBytesFromUriOrPath(uriOrPath: String): Pair<String, Pair<String, ByteArray>>? =
+internal suspend fun ContentResolver.readPickedFile(
+    uri: Uri,
+    maxBytes: Long,
+    defaultName: String,
+    defaultMime: String
+): PickedFile {
+    val mime = getType(uri)?.takeIf { it.isNotBlank() } ?: defaultMime
+    var name = defaultName
+    var size: Long? = null
+    // Metadata is optional; some document providers serve only a stream.
+    try {
+        query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIndex >= 0) name = cursor.getString(nameIndex)?.takeIf { it.isNotBlank() } ?: name
+                if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) size = cursor.getLong(sizeIndex)
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // Enforce the limit during streaming even without a size hint.
+    }
+    val bytes = checkNotNull(openInputStream(uri)).use { input ->
+        // Leave headroom for array growth, multipart data and the rest of the app.
+        val runtime = Runtime.getRuntime()
+        val used = runtime.totalMemory() - runtime.freeMemory()
+        val budget = (runtime.maxMemory() - used) / 3
+        readSelectedBytes(size, maxBytes, budget, input::read)
+    }
+    return PickedFile(name, bytes, mime)
+}
+
+actual suspend fun platformReadBytesFromUriOrPath(uriOrPath: String, maxBytes: Long): Pair<String, Pair<String, ByteArray>>? =
     withContext(Dispatchers.IO) {
         val ctx = fileOpsContext ?: return@withContext null
         try {
-            val uri = Uri.parse(uriOrPath)
-            val resolver = ctx.contentResolver
-            val mimeType = resolver.getType(uri) ?: "image/jpeg"
-            var fileName = "work_${System.currentTimeMillis()}.jpg"
-            resolver.query(uri, null, null, null, null)?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) {
-                    fileName = cursor.getString(idx) ?: fileName
-                }
-            }
-            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext null
-            fileName to (mimeType to bytes)
+            val file = ctx.contentResolver.readPickedFile(
+                Uri.parse(uriOrPath), maxBytes, "work_${System.currentTimeMillis()}.jpg", "image/jpeg"
+            )
+            file.name to (file.mimeType to file.bytes)
+        } catch (e: FileSelectionError) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }

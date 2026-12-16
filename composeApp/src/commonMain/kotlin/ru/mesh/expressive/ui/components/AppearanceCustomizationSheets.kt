@@ -145,6 +145,8 @@ import ru.mesh.expressive.data.model.DashboardBlockType
 import ru.mesh.expressive.ui.theme.AppFontPreferences
 import ru.mesh.expressive.ui.theme.MeshExpressiveTheme
 import ru.mesh.expressive.ui.viewmodel.MainTab
+import ru.mesh.expressive.ui.viewmodel.TabAvailability
+import ru.mesh.expressive.data.remote.RegionRegistry
 import kotlin.math.roundToInt
 
 private val ExpressiveSpring = spring<Float>(dampingRatio = 0.9f, stiffness = 700f)
@@ -1271,6 +1273,38 @@ private fun LabeledExpressiveSlider(
 }
 
 @Composable
+internal fun DockTabsSettingsDialog(viewModel: MeshMainViewModel, onDismiss: () -> Unit) {
+    val region by RegionRegistry.activeRegionFlow.collectAsState()
+    val tabs by viewModel.dockTabs.collectAsState()
+    DockTabsEditorDialog(
+        currentTabs = tabs,
+        allAvailableTabs = remember(region) { TabAvailability(region).dockItems() },
+        tabLabel = { mainTabMeta(it).third },
+        tabIcon = { mainTabMeta(it).first },
+        onSave = { viewModel.setDockTabs(it); onDismiss() },
+        onReset = { viewModel.resetDockTabs(); onDismiss() },
+        onDismiss = onDismiss
+    )
+}
+
+@Composable
+internal fun DrawerSettingsDialog(viewModel: MeshMainViewModel, onDismiss: () -> Unit) {
+    val region by RegionRegistry.activeRegionFlow.collectAsState()
+    val tabs by viewModel.drawerVisibleTabs.collectAsState()
+    val menuStyle by viewModel.menuStyle.collectAsState()
+    DrawerVisibilityDialog(
+        visibleTabs = tabs,
+        allDrawerTabs = remember(region) { buildAllDrawerTabs(region.isCollege, region.isGosuslugiProvider) },
+        tabLabel = { mainTabMeta(it).third },
+        tabIcon = { mainTabMeta(it).first },
+        onToggleTab = viewModel::toggleDrawerTabVisibility,
+        onDismiss = onDismiss,
+        menuStyle = menuStyle,
+        onSelectMenuStyle = viewModel::setMenuStyle
+    )
+}
+
+@Composable
 fun DockTabsEditorDialog(
     currentTabs: List<MainTab>,
     allAvailableTabs: List<MainTab>,
@@ -1280,7 +1314,7 @@ fun DockTabsEditorDialog(
     onReset: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var draftTabs by remember(currentTabs) { mutableStateOf(currentTabs) }
+    var draftTabs by remember(currentTabs, allAvailableTabs) { mutableStateOf(currentTabs) }
     val inactiveTabs = remember(draftTabs, allAvailableTabs) {
         allAvailableTabs.filter { it !in draftTabs }
     }
@@ -1832,22 +1866,11 @@ fun buildAllDrawerTabs(
     isCollegeRegion: Boolean,
     isGosuslugiProvider: Boolean,
     includeMoskvenok: Boolean = true
-): List<MainTab> = buildList {
-    if (isCollegeRegion) {
-        add(MainTab.STUDENT_CARD)
-        add(MainTab.GRADEBOOK)
+): List<MainTab> {
+    val availability = TabAvailability(isCollegeRegion, isGosuslugiProvider)
+    return TabAvailability.DRAWER_TABS.filter { tab ->
+        availability.supports(tab) && (tab != MainTab.MOSKVENOK || includeMoskvenok)
     }
-    add(MainTab.MEALS)
-    if (includeMoskvenok) add(MainTab.MOSKVENOK)
-    add(MainTab.ATTENDANCE)
-    add(MainTab.CLASSMATES)
-    if (!isGosuslugiProvider) add(MainTab.CIRCLES)
-    if (!isGosuslugiProvider) add(MainTab.SOFT_SKILLS)
-    if (!isGosuslugiProvider) add(MainTab.WORKBOOK)
-    add(MainTab.PORTFOLIO)
-    add(MainTab.GIFTS)
-    add(MainTab.RATING)
-    add(MainTab.SETTINGS)
 }
 
 data class ExpressivePopupMenuItem(

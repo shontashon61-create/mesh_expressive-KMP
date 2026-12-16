@@ -70,7 +70,6 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -129,11 +128,9 @@ fun CdzNativeScreen(
     var confirmStart by remember { mutableStateOf(false) }
     var timerDialogVisible by remember { mutableStateOf(false) }
     var aiSheetVisible by remember { mutableStateOf(false) }
-    var aiPreparedAssets by remember(viewModel.attemptId) { mutableStateOf<CdzAiPreparedState?>(null) }
-    var aiPreparingImages by remember { mutableStateOf(false) }
-    var aiImageCount by remember(viewModel.attemptId, viewModel.tasks) { mutableIntStateOf(0) }
     var aiPromptMode by remember { mutableStateOf(CdzPromptMode.SCRIPT) }
     var aiScriptText by remember(viewModel.attemptId) { mutableStateOf("") }
+    var aiScriptTaskIds by remember(viewModel.attemptId) { mutableStateOf<Set<Long>?>(null) }
     var aiApplyingScript by remember { mutableStateOf(false) }
     var aiReport by remember(viewModel.attemptId) { mutableStateOf<CdzAiBatchSaveReport?>(null) }
     var aiExportFeedback by remember { mutableStateOf<String?>(null) }
@@ -144,24 +141,24 @@ fun CdzNativeScreen(
     val hasPartialProgress = unsolvedTasks.isNotEmpty() && unsolvedTasks.size < viewModel.tasks.size
     val activeAiTasks = if (hasPartialProgress && aiOnlyUnsolved) unsolvedTasks else viewModel.tasks
 
-    fun refreshAiAssetsFor(targetTasks: List<CdzTask>) {
-        val extracted = collectCdzImages(targetTasks)
-        aiImageCount = extracted.imagesArray.size
-        aiPreparedAssets = null
-        if (aiImageCount > 0 && !aiPreparingImages) {
-            aiPreparingImages = true
-            coroutineScope.launch {
-                try {
-                    aiPreparedAssets = prepareNativeCdzAiAssets(
-                        pageUrl = pageUrl,
-                        tasks = targetTasks,
-                    )
-                } finally {
-                    aiPreparingImages = false
-                }
-            }
+    val taskNumbers = remember(viewModel.tasks) { viewModel.tasks.cdzAiTaskNumbers() }
+    val aiExtracted = if (aiSheetVisible) {
+        remember(activeAiTasks, taskNumbers) { collectCdzImages(activeAiTasks, taskNumbers) }
+    } else null
+    val aiImageCount = aiExtracted?.imagesArray?.size ?: 0
+    var aiPreparedAssets by remember(viewModel.attemptId, pageUrl, aiExtracted) {
+        mutableStateOf<CdzAiPreparedState?>(null)
+    }
+    val aiPreparingImages = aiImageCount > 0 && aiPreparedAssets == null
+    LaunchedEffect(viewModel.attemptId, pageUrl, aiExtracted) {
+        if (aiExtracted != null && aiImageCount > 0) {
+            aiPreparedAssets = prepareNativeCdzAiAssets(pageUrl, aiExtracted)
         }
     }
+
+    fun scriptTargetTasks(): List<CdzTask> =
+        aiScriptTaskIds?.let { ids -> viewModel.tasks.filter { it.id in ids } } ?: activeAiTasks
+
     val aiEndpoint = remember { viewModel.aiEndpoints.activeReadyEndpoint() }
     val aiRepository = remember { AiRepository() }
     var aiSolving by remember { mutableStateOf(false) }
@@ -179,17 +176,21 @@ fun CdzNativeScreen(
             aiSheetVisible = true
             return
         }
+        val tasks = activeAiTasks
+        val attempt = viewModel.attemptId
+        val answerVersions = viewModel.answerVersions()
         aiSolving = true
         aiStreaming = true
+        viewModel.setAiStreamActive(true)
         aiSheetVisible = true
         aiScriptText = ""
+        aiScriptTaskIds = tasks.map { it.id }.toSet()
         aiReport = null
         aiExportFeedback = null
         hasCachedAiResponse = false
         aiJob = coroutineScope.launch {
             try {
-                val tasks = activeAiTasks
-                val extracted = collectCdzImages(tasks)
+                val extracted = collectCdzImages(tasks, taskNumbers)
                 val prompt = buildCdzPromptText(
                     title = title,
                     tasks = tasks,
@@ -197,6 +198,7 @@ fun CdzNativeScreen(
                     copiedImagesCount = 0,
                     failedImageLinks = emptyList(),
                     imageTagsByTask = extracted.imageTagsByTask,
+                    taskNumbers = taskNumbers,
                 )
                 val aiResult = aiRepository.completeStreaming(endpoint, prompt) { delta ->
                     aiScriptText += delta
@@ -218,11 +220,13 @@ fun CdzNativeScreen(
                     if (!aiSheetVisible) launch { snackbar.showSnackbar(text) }
                     return@launch
                 }
+                if (attempt != viewModel.attemptId) return@launch
                 val answer = aiResult.getOrThrow()
                 aiScriptText = answer
                 hasCachedAiResponse = true
                 aiApplyingScript = true
-                val report = viewModel.applyAndSaveAiScriptAnswers(answer, tasks)
+                viewModel.setAiStreamActive(false)
+                val report = viewModel.applyAndSaveAiScriptAnswers(answer, tasks, versionsAtStart = answerVersions)
                 aiReport = report
                 val message = report.fatalError
                     ?: "ИИ сохранил ${report.savedCount} из ${report.totalAttempted}"
@@ -240,6 +244,7 @@ fun CdzNativeScreen(
                 )
                 snackbar.showSnackbar(text)
             } finally {
+                viewModel.setAiStreamActive(false)
                 aiStreaming = false
                 aiApplyingScript = false
                 aiSolving = false
@@ -288,7 +293,6 @@ fun CdzNativeScreen(
                     onCopyForAi = {
                         aiExportFeedback = null
                         aiSheetVisible = true
-                        refreshAiAssetsFor(activeAiTasks)
                     },
                     onHistory = viewModel::showHistory,
                     onRefresh = viewModel::openChallenge,
@@ -387,16 +391,25 @@ fun CdzNativeScreen(
             )
         }
 
-        if (confirmFinish) {
+        if ((confirmFinish || viewModel.autoFinishNeedsConfirmation) && viewModel.result == null) {
             CdzConfirmFinishDialog(
                 done = viewModel.solvedCount,
                 total = viewModel.total,
                 hasUnsaved = viewModel.hasUnsaved,
+                enabled = !viewModel.busy && !aiStreaming,
+                timerExpired = viewModel.autoFinishNeedsConfirmation,
                 onConfirm = {
                     confirmFinish = false
+                    timerDialogVisible = false
                     viewModel.finishAttempt()
                 },
-                onDismiss = { confirmFinish = false },
+                onDismiss = {
+                    confirmFinish = false
+                    if (viewModel.autoFinishNeedsConfirmation) {
+                        timerDialogVisible = false
+                        viewModel.cancelAutoFinish()
+                    }
+                },
             )
         }
 
@@ -503,8 +516,7 @@ fun CdzNativeScreen(
                 onOnlyUnsolvedChange = { enabled ->
                     aiOnlyUnsolved = enabled
                     aiExportFeedback = null
-                    val nextTasks = if (hasPartialProgress && enabled) unsolvedTasks else viewModel.tasks
-                    refreshAiAssetsFor(nextTasks)
+                    if (aiScriptText.isBlank()) aiScriptTaskIds = null
                 },
                 imageCount = aiImageCount,
                 preparedImagesCount = aiPreparedAssets?.preparedImages?.size ?: 0,
@@ -520,6 +532,7 @@ fun CdzNativeScreen(
                             mode = mode,
                             assets = aiPreparedAssets,
                             destination = destination,
+                            taskNumbers = taskNumbers,
                         )
                         aiExportFeedback = status
                         showPlatformToast(status)
@@ -527,6 +540,8 @@ fun CdzNativeScreen(
                 },
                 scriptText = aiScriptText,
                 onScriptTextChange = {
+                    if (it.isBlank()) aiScriptTaskIds = null
+                    else if (aiScriptText.isBlank()) aiScriptTaskIds = activeAiTasks.map { task -> task.id }.toSet()
                     aiScriptText = it
                     if (aiReport != null) aiReport = null
                 },
@@ -535,12 +550,14 @@ fun CdzNativeScreen(
                     if (pasted.isBlank()) {
                         showPlatformToast("В буфере обмена нет текста")
                     } else {
+                        aiScriptTaskIds = activeAiTasks.map { it.id }.toSet()
                         aiScriptText = pasted
                         aiReport = null
                     }
                 },
                 onClearScript = {
                     aiScriptText = ""
+                    aiScriptTaskIds = null
                     aiReport = null
                     hasCachedAiResponse = false
                 },
@@ -562,7 +579,7 @@ fun CdzNativeScreen(
                     aiReport = null
                     coroutineScope.launch {
                         try {
-                            val res = viewModel.applyAndSaveAiScriptAnswers(aiScriptText, activeAiTasks)
+                            val res = viewModel.applyAndSaveAiScriptAnswers(aiScriptText, scriptTargetTasks())
                             aiReport = res
                             if (res.fatalError == null && res.savedCount > 0) {
                                 showPlatformToast("Сохранено ответов: ${res.savedCount} из ${res.totalAttempted}")
@@ -580,14 +597,15 @@ fun CdzNativeScreen(
                     aiReport = null
                     coroutineScope.launch {
                         try {
+                            val targetTasks = scriptTargetTasks()
                             val delaySec = if (viewModel.autoSolveDurationMinutes > 0) {
-                                ((viewModel.autoSolveDurationMinutes * 60) / activeAiTasks.size.coerceAtLeast(1)).coerceAtLeast(3)
+                                ((viewModel.autoSolveDurationMinutes * 60) / targetTasks.size.coerceAtLeast(1)).coerceAtLeast(3)
                             } else {
                                 15
                             }
                             val res = viewModel.applyAndSaveAiScriptAnswers(
                                 rawScript = aiScriptText,
-                                targetTasks = activeAiTasks,
+                                targetTasks = targetTasks,
                                 delayPerTaskSec = delaySec,
                             )
                             aiReport = res
@@ -607,7 +625,7 @@ fun CdzNativeScreen(
             )
         }
 
-        if (timerDialogVisible) {
+        if (timerDialogVisible && !viewModel.autoFinishNeedsConfirmation && viewModel.result == null) {
             CdzAutoFinishTimerDialog(
                 isActive = viewModel.autoFinishActive,
                 remainingSec = viewModel.autoFinishRemainingSec,
@@ -1406,7 +1424,7 @@ internal fun CdzGameTopStrip(
             if (autoFinishActive) {
                 Spacer(Modifier.width(5.dp))
                 Text(
-                    text = formatCdzTimer(autoFinishRemainingSec),
+                    text = if (autoFinishRemainingSec == 0L) "Ждём запрос" else formatCdzTimer(autoFinishRemainingSec),
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                 )
@@ -1488,7 +1506,11 @@ internal fun CdzAutoFinishTimerDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (isActive) {
                     Text(
-                        text = "Сейчас активен таймер: осталось ${formatCdzTimer(remainingSec)}",
+                        text = if (remainingSec == 0L) {
+                            "Время вышло. Ждём завершения текущего запроса."
+                        } else {
+                            "Сейчас активен таймер: осталось ${formatCdzTimer(remainingSec)}"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.SemiBold,
@@ -1532,9 +1554,9 @@ internal fun CdzAutoFinishTimerDialog(
                 }
                 Text(
                     text = if (mode == "INTERVAL") {
-                        "Попытка завершится автоматически по истечении указанного интервала."
+                        "Попытка завершится по истечении интервала. Если останутся несохранённые ответы, появится подтверждение."
                     } else {
-                        "Попытка завершится в указанное время суток (ЧЧ:ММ:СС)."
+                        "Попытка завершится в указанное время. Если останутся несохранённые ответы, появится подтверждение."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1583,11 +1605,14 @@ internal fun CdzConfirmFinishDialog(
     done: Int,
     total: Int,
     hasUnsaved: Boolean,
+    enabled: Boolean = true,
+    timerExpired: Boolean = false,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val incomplete = done < total || hasUnsaved
     val body = buildString {
+        if (timerExpired) append("Время вышло.\n")
         if (incomplete) {
             append("Сохранено только $done заданий из $total.")
             append("\nНесохранённые задания не будут отправлены.")
@@ -1620,6 +1645,7 @@ internal fun CdzConfirmFinishDialog(
             } else {
                 Button(
                     onClick = onConfirm,
+                    enabled = enabled,
                     shape = PillShape,
                 ) {
                     Text("Завершить")
@@ -1630,6 +1656,7 @@ internal fun CdzConfirmFinishDialog(
             if (incomplete) {
                 TextButton(
                     onClick = onConfirm,
+                    enabled = enabled,
                     colors = ButtonDefaults.textButtonColors(
                         contentColor = MaterialTheme.colorScheme.error,
                     ),

@@ -272,7 +272,7 @@ fun prefillAnswers(
     val result = LinkedHashMap<Long, JsonObject>()
     tasks.forEach { task ->
         if (task.serverAnswer != null || task.id in saved) return@forEach
-        if (hasAnswer(draft[task.id] ?: emptyJsonObject())) return@forEach
+        if (task.id in draft) return@forEach
         val source = correct.firstOrNull { sameCdzTask(task, it) } ?: return@forEach
         val answer = source.userAnswer ?: return@forEach
         result[task.id] = answer

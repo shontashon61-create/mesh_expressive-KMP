@@ -1,16 +1,16 @@
 package ru.mesh.expressive.ui.platform
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import ru.mesh.expressive.util.requestIosOpenUrl
-import platform.Foundation.NSData
 import platform.Foundation.NSDate
 import platform.Foundation.NSHTTPCookie
 import platform.Foundation.NSHTTPCookieStorage
 import platform.Foundation.NSURL
-import platform.Foundation.dataWithContentsOfURL
 import platform.Foundation.dateWithTimeIntervalSince1970
 import platform.WebKit.WKWebsiteDataStore
 import platform.darwin.dispatch_async
@@ -43,19 +43,23 @@ actual fun platformOpenAttachment(url: String, fileName: String) {
 
 actual fun platformGetDownloadedFileNames(): Set<String> = emptySet()
 
-actual suspend fun platformReadBytesFromUriOrPath(uriOrPath: String): Pair<String, Pair<String, ByteArray>>? =
-    withContext(Dispatchers.Default) {
+actual suspend fun platformReadBytesFromUriOrPath(uriOrPath: String, maxBytes: Long): Pair<String, Pair<String, ByteArray>>? =
+    withContext(Dispatchers.IO) {
         val url = if (uriOrPath.startsWith("file://", ignoreCase = true)) {
             NSURL.URLWithString(uriOrPath)
         } else {
             NSURL.fileURLWithPath(uriOrPath)
         } ?: return@withContext null
-        val data = NSData.dataWithContentsOfURL(url) ?: return@withContext null
-        val bytes = data.toByteArray().takeIf { it.isNotEmpty() } ?: return@withContext null
-        val fileName = url.lastPathComponent?.takeIf { it.isNotBlank() } ?: "file"
-        val extension = url.pathExtension?.takeIf { it.isNotBlank() }
-            ?: fileName.substringAfterLast('.', "")
-        fileName to (iosMimeTypeForExtension(extension) to bytes)
+        try {
+            val file = readIosPickedFile(url, maxBytes)
+            file.name to (file.mimeType to file.bytes)
+        } catch (e: FileSelectionError) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
 // Was a no-op on iOS: after logout the old MESH / Gosuslugi web session stayed in the
