@@ -2,6 +2,7 @@ package ru.mesh.expressive.data.repository
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.datetime.LocalDate
+import kotlinx.serialization.json.JsonObject
 import ru.mesh.expressive.data.remote.EpguDatamartResponse
 
 /** Single owner; multiple explicit refreshes coalesce into one follow-up pass. */
@@ -29,27 +30,39 @@ internal class ProfileRefreshGate {
     fun abort() { state.value = State.IDLE }
 }
 
-/** Empty days are authoritative only if every requested week was returned as a full snapshot. */
+/** A missing interval, failed decode, duplicate or delta is not an authoritative empty list. */
+internal fun hasFullEpguSnapshot(
+    responses: List<EpguDatamartResponse>,
+    type: String,
+    studentId: String,
+    intervals: List<String>,
+    decodedCount: Int,
+    validRow: (JsonObject) -> Boolean = { true },
+): Boolean {
+    val rows = responses.filter { it.objType == type }
+    if (intervals.isEmpty() || rows.size != intervals.size ||
+        rows.map { it.intervalId }.toSet() != intervals.toSet()) return false
+    if (rows.sumOf { it.data.orEmpty().size } != decodedCount) return false
+    return rows.all { item ->
+        (item.studentId.isBlank() || item.studentId == studentId) &&
+            item.prevHash.isNullOrBlank() &&
+            item.dataStatus.orEmpty().lowercase() in setOf("", "success", "ok") &&
+            item.data?.all { row ->
+                row.str("obj_action").isNullOrBlank() &&
+                    (row.str("student_id").isNullOrBlank() || row.str("student_id") == studentId) &&
+                    validRow(row)
+            } == true
+    }
+}
+
 internal fun hasFullLessonSnapshot(
     responses: List<EpguDatamartResponse>,
     type: String,
     studentId: String,
     weeks: List<String>,
     decodedCount: Int,
-): Boolean {
-    val lessons = responses.filter { it.objType == type }
-    if (weeks.isEmpty() || lessons.size != weeks.size ||
-        lessons.map { it.intervalId }.toSet() != weeks.toSet()) return false
-    if (lessons.sumOf { it.data.orEmpty().size } != decodedCount) return false
-    return lessons.all { item ->
-        (item.studentId.isBlank() || item.studentId == studentId) &&
-            item.prevHash.isNullOrBlank() &&
-            item.dataStatus.orEmpty().lowercase() in setOf("", "success", "ok") &&
-            item.data != null && item.data.all { row ->
-                row.str("obj_action").isNullOrBlank() &&
-                    runCatching { LocalDate.parse(row.str("start_datetime").orEmpty().take(10)) }.isSuccess
-            }
-    }
+): Boolean = hasFullEpguSnapshot(responses, type, studentId, weeks, decodedCount) { row ->
+    runCatching { LocalDate.parse(row.str("start_datetime").orEmpty().take(10)) }.isSuccess
 }
 
 internal fun formatBuffetPrice(kopecks: Long): String {

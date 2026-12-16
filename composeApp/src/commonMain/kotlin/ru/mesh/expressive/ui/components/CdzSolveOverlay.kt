@@ -39,6 +39,7 @@ fun CdzSolveOverlay(viewModel: MeshMainViewModel) {
         CdzSolveViewModel(
             sessionManager = viewModel.sessionManager,
             startUrl = current.url,
+            renewLaunch = current.renewLaunch,
         )
     }
     DisposableEffect(solveViewModel) {
@@ -76,16 +77,16 @@ fun CdzSolveOverlay(viewModel: MeshMainViewModel) {
             CdzNativeScreen(
                 viewModel = solveViewModel,
                 title = current.title,
-                pageUrl = current.url,
+                pageUrl = solveViewModel.launchUrl,
                 hasWallpaper = hasWallpaper,
                 onClose = { viewModel.closeCdzSolve() },
                 onOpenResult = { url -> viewModel.openCdzResult(url) },
                 onOpenInBrowser = {
                     viewModel.closeCdzSolve()
-                    viewModel.openTestInAppBrowser(current.url, current.title)
+                    viewModel.openTestInAppBrowser(solveViewModel.launchUrl, current.title)
                 },
                 onOpenExternalBrowser = {
-                    runCatching { openExternalUrl(current.url) }
+                    runCatching { openExternalUrl(solveViewModel.launchUrl) }
                 },
             )
         }

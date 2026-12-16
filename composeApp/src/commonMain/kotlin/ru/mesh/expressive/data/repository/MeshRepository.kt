@@ -13,7 +13,11 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.decodeURLPart
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.async
@@ -1008,8 +1012,41 @@ class MeshRepository(val sessionManager: SessionManager) {
 
     // A profile switch must not split a refresh between two children.
     private val profileDataMutex = Mutex()
+    private val profileReads = ProfileReadGate()
+    private val refreshEpoch = MutableStateFlow<Any?>(Any())
+    private val activeRefresh = MutableStateFlow<Job?>(null)
     private val refreshGate = ProfileRefreshGate()
     private val isFetchingRemote: Boolean get() = refreshGate.running
+
+    internal suspend fun beginProfileRead() = profileReads.begin()
+
+    // Cancel just the protected operation, not the caller's view model or background loop.
+    internal suspend fun <T> withProfileRefresh(block: suspend () -> T): T {
+        val epoch = refreshEpoch.value
+        return profileDataMutex.withLock {
+            coroutineScope {
+                activeRefresh.value = coroutineContext.job
+                try {
+                    if (epoch == null || epoch !== refreshEpoch.value) throw CancellationException("Profile changed")
+                    block()
+                } finally {
+                    activeRefresh.value = null
+                }
+            }
+        }
+    }
+
+    // Drain all child jobs before clearing. Even a transport swallowing cancellation must not
+    // be able to repopulate the profile or disk cache after logout returns.
+    private suspend fun resetProfileData(clear: () -> Unit) = withContext(NonCancellable) {
+        refreshEpoch.value = null
+        activeRefresh.value?.cancel()
+        try {
+            profileDataMutex.withLock { profileReads.reset(clear) }
+        } finally {
+            refreshEpoch.value = Any()
+        }
+    }
 
     init {
         MeshNetworkClient.onUnauthorizedListener = {
@@ -1834,10 +1871,12 @@ class MeshRepository(val sessionManager: SessionManager) {
     }
 
     suspend fun saveAuthToken(token: String) {
-        sessionManager.clearCache()
-        launchUrlCache.clear()
-        sessionManager.authToken = token
-        clearToEmpty()
+        resetProfileData {
+            sessionManager.clearCache()
+            launchUrlCache.clear()
+            sessionManager.authToken = token
+            clearToEmpty()
+        }
         fetchRemoteData()
     }
 
@@ -1892,7 +1931,7 @@ class MeshRepository(val sessionManager: SessionManager) {
      */
     suspend fun refreshMarksOnly() {
         if (isFetchingRemote) return
-        profileDataMutex.withLock { refreshCurrentMarks() }
+        withProfileRefresh { refreshCurrentMarks() }
     }
 
     private suspend fun refreshCurrentMarks() = withContext(Dispatchers.IO) {
@@ -1988,7 +2027,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         if (!refreshGate.tryStart(forceRefresh)) return@withContext
         var ownsRefresh = true
         try {
-            profileDataMutex.withLock {
+            withProfileRefresh {
                 var firstPass = true
                 do {
                     try {
@@ -2073,6 +2112,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         forceRefresh: Boolean = false,
         onCriticalDataReady: (() -> Unit)? = null
     ) = withContext(Dispatchers.IO) {
+        val profileRead = beginProfileRead()
         if (ru.mesh.expressive.data.remote.RegionRegistry.currentRegion.isGosuslugiProvider) {
             fetchGosuslugiRemoteDataInternal()
             return@withContext
@@ -2991,12 +3031,12 @@ class MeshRepository(val sessionManager: SessionManager) {
             val portfolioExamsJob = launch {
         // 3.2. Портфолио, олимпиады, награды и диагностики (Portfolio Gateway API)
         try {
-            fetchPortfolioInternal(bearerToken, dynamicProfileId, _studentProfile.value.contingentGuid)
+            fetchPortfolioInternal(bearerToken, dynamicProfileId, _studentProfile.value.contingentGuid, profileRead)
         } catch (_: Exception) {}
 
         // 3.3. Экзамены ГИА / Пробные и Подготовка ЕГЭ/ОГЭ
         try {
-            fetchExamsInternal(bearerToken, dynamicProfileId, _studentProfile.value.contingentGuid)
+            fetchExamsInternal(bearerToken, dynamicProfileId, _studentProfile.value.contingentGuid, profileRead)
         } catch (_: Exception) {}
             }
 
@@ -6021,8 +6061,13 @@ class MeshRepository(val sessionManager: SessionManager) {
         rawUrl: String,
         homeworkEntryId: Long? = null,
         materialUuid: String? = null,
-        lessonId: Long? = null
+        lessonId: Long? = null,
+        freshOnly: Boolean = false,
     ): String = withContext(Dispatchers.IO) {
+        // A rejected launch can only trigger a direct homework GET. Never request an
+        // EPGU agreement, search neighbouring materials, or return the old cached URL.
+        if (freshOnly && (RegionRegistry.currentRegion.isGosuslugiProvider ||
+                rawUrl.contains("gosuslugi.ru", ignoreCase = true))) return@withContext ""
         if ((RegionRegistry.currentRegion.isGosuslugiProvider || rawUrl.contains("gosuslugi.ru")) &&
             rawUrl.startsWith("http") &&
             !sessionManager.epguSessionId.isNullOrBlank()
@@ -6075,6 +6120,7 @@ class MeshRepository(val sessionManager: SessionManager) {
                         return@withContext freshUrl
                     }
                 }
+                if (freshOnly) return@withContext ""
                 if (lessonId != null && lessonId > 0L && token.isNotBlank() && pid > 0L) {
                     val lessonDetails = runCatching { fetchLessonDetails(lessonId) }.getOrNull()
                     val matchedMat = matchLaunchMaterial(
@@ -6105,7 +6151,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
         // Официальный клиент открывает /api/launcher/v1/launch и /api/materials/launcher/v1/launch
         // напрямую в WebView с cookies; эндпоинт /v1/url в API МЭШ не существует.
-        rawUrl
+        if (freshOnly) "" else rawUrl
     }
 
     private fun sanitizePeriodSchedule(items: List<PeriodScheduleItemDTO>): List<PeriodScheduleItemDTO> =
@@ -6534,7 +6580,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             var lastCoreError: String? = null
             for (chunk in coreRequests.chunked(25)) {
                 val dmResp = fetchDatamartChunkWithPolling(chunk)
-                if (!dmResp.isSuccessful) {
+                if (dmResp.code() != 200 && dmResp.code() != 202) {
                     ru.mesh.expressive.util.RegionDiagnosticsLog.log(
                         "EPGU_SYNC",
                         "fetchDatamart core failed: HTTP ${dmResp.code()}"
@@ -6565,7 +6611,7 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             for (chunk in optionalRequests.chunked(25)) {
                 val dmResp = fetchDatamartChunkWithPolling(chunk)
-                if (!dmResp.isSuccessful) {
+                if (dmResp.code() != 200 && dmResp.code() != 202) {
                     ru.mesh.expressive.util.RegionDiagnosticsLog.log(
                         "EPGU_SYNC",
                         "fetchDatamart optional failed: HTTP ${dmResp.code()}"
@@ -6589,7 +6635,13 @@ class MeshRepository(val sessionManager: SessionManager) {
                 return@withContext
             }
 
-            val validDmResponses = dmList.filter { !it.dataStatus.equals("error", ignoreCase = true) }
+            val validDmResponses = dmList.filter { response ->
+                (response.studentId.isBlank() || response.studentId == studentId) &&
+                    response.dataStatus.orEmpty().lowercase() in setOf("", "success", "ok") &&
+                    response.data?.all { row ->
+                        row.str("student_id").isNullOrBlank() || row.str("student_id") == studentId
+                    } == true
+            }
             if (validDmResponses.isEmpty()) {
                 ru.mesh.expressive.util.RegionDiagnosticsLog.log(
                     "EPGU_SYNC",
@@ -6605,40 +6657,49 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             val hasClasses = validDmResponses.any { it.objType == classesObjType }
             val hasLessons = validDmResponses.any { it.objType == lessonsObjType }
-            val hasMarks = validDmResponses.any { it.objType == marksObjType }
-            val hasHomeworks = validDmResponses.any { it.objType == hwObjType }
 
-            val classes = GosuslugiMapper.extractItems<EpguClassDto>(dmList, classesObjType)
+            val classes = GosuslugiMapper.extractItems<EpguClassDto>(validDmResponses, classesObjType)
             val lessons = if (isCollege) {
                 GosuslugiMapper.convertCollegeLessons(
-                    GosuslugiMapper.extractItems<EpguCollegeLessonDto>(dmList, lessonsObjType)
+                    GosuslugiMapper.extractItems<EpguCollegeLessonDto>(validDmResponses, lessonsObjType)
                 )
             } else {
-                GosuslugiMapper.extractItems<EpguLessonDto>(dmList, lessonsObjType)
+                GosuslugiMapper.extractItems<EpguLessonDto>(validDmResponses, lessonsObjType)
             }
             val marks = if (isCollege) {
                 GosuslugiMapper.convertCollegeMarks(
-                    GosuslugiMapper.extractItems<EpguCollegeMarkDto>(dmList, marksObjType)
+                    GosuslugiMapper.extractItems<EpguCollegeMarkDto>(validDmResponses, marksObjType)
                 )
             } else {
-                GosuslugiMapper.extractItems<EpguMarkDto>(dmList, marksObjType)
+                GosuslugiMapper.extractItems<EpguMarkDto>(validDmResponses, marksObjType)
             }
-            val periodMarks = GosuslugiMapper.extractItems<EpguPeriodMarkDto>(dmList, "student_pmarks")
-            val yearMarks = GosuslugiMapper.extractItems<EpguYearMarkDto>(dmList, "student_ymarks")
+            val periodMarks = GosuslugiMapper.extractItems<EpguPeriodMarkDto>(validDmResponses, "student_pmarks")
+            val yearMarks = GosuslugiMapper.extractItems<EpguYearMarkDto>(validDmResponses, "student_ymarks")
             val statSubjects = if (!isCollege) {
-                GosuslugiMapper.extractItems<EpguStatSubjectDto>(dmList, "student_statsubject")
+                GosuslugiMapper.extractItems<EpguStatSubjectDto>(validDmResponses, "student_statsubject")
             } else emptyList()
             val homeworks = if (isCollege) {
                 GosuslugiMapper.convertCollegeHomeworks(
-                    GosuslugiMapper.extractItems<EpguCollegeHomeworkDto>(dmList, hwObjType)
+                    GosuslugiMapper.extractItems<EpguCollegeHomeworkDto>(validDmResponses, hwObjType)
                 )
             } else {
-                GosuslugiMapper.extractItems<EpguHomeworkDto>(dmList, hwObjType)
+                GosuslugiMapper.extractItems<EpguHomeworkDto>(validDmResponses, hwObjType)
             }
-            val teachingStaff = GosuslugiMapper.extractItems<ru.mesh.expressive.data.remote.EpguTeachingStaffDto>(dmList, "school_teaching_staff")
+            val teachingStaff = GosuslugiMapper.extractItems<ru.mesh.expressive.data.remote.EpguTeachingStaffDto>(validDmResponses, "school_teaching_staff")
             val staffTeacherMap = GosuslugiMapper.buildTeacherMapFromStaff(teachingStaff)
 
-            val summaries = if (hasMarks || periodMarks.isNotEmpty() || yearMarks.isNotEmpty() || statSubjects.isNotEmpty()) {
+            // Validate each source independently. A successful week cannot vouch for a failed chunk.
+            val completeLessons = hasFullLessonSnapshot(dmList, lessonsObjType, studentId, weekIntervalIds, lessons.size)
+            val completeHomework = hasFullEpguSnapshot(dmList, hwObjType, studentId, weekIntervalIds, homeworks.size)
+            val completeMarks = hasFullEpguSnapshot(dmList, marksObjType, studentId, marksIntervalIds, marks.size) &&
+                (isCollege || (
+                    hasFullEpguSnapshot(dmList, "student_pmarks", studentId, listOf(yearIntervalId), periodMarks.size) &&
+                        hasFullEpguSnapshot(dmList, "student_ymarks", studentId, listOf(yearIntervalId), yearMarks.size)
+                    ))
+            if (!completeLessons || !completeHomework || !completeMarks) {
+                _epguSyncError.value = lastCoreError ?: "Часть данных ЕПГУ не обновилась. Повторите обновление позже."
+            }
+            val summaries = if (completeMarks) {
                 GosuslugiMapper.mapSubjectSummaries(
                     marks = marks,
                     periodMarks = periodMarks,
@@ -6662,7 +6723,11 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
 
             val validAvgs = summaries.map { it.averageMark }.filter { it > 0.0 }
-            val overallGpa = if (validAvgs.isNotEmpty()) validAvgs.average() else _studentProfile.value.gpa
+            val overallGpa = when {
+                !completeMarks -> _studentProfile.value.gpa
+                validAvgs.isNotEmpty() -> validAvgs.average()
+                else -> 0.0
+            }
 
             if (hasClasses || _studentProfile.value.id.isBlank()) {
                 val profileObj = GosuslugiMapper.mapStudentProfile(
@@ -6678,24 +6743,23 @@ class MeshRepository(val sessionManager: SessionManager) {
 
             if (hasLessons || lessons.isNotEmpty()) {
                 val mappedLessons = GosuslugiMapper.mapLessons(lessons, marks, homeworks)
-                val complete = hasFullLessonSnapshot(dmList, lessonsObjType, studentId, weekIntervalIds, lessons.size)
                 val events = mappedLessons.filter { it.date in rangeStart.toString()..rangeEnd.toString() }
                     .groupBy { it.date }
-                mergeScheduleWeekAndCache(events, todayStr, tomorrowStr, if (complete) rangeStart..rangeEnd else null)
-                if (complete || lessons.isNotEmpty()) {
+                mergeScheduleWeekAndCache(events, todayStr, tomorrowStr, if (completeLessons) rangeStart..rangeEnd else null)
+                if (completeLessons) {
                     val attendanceSummary = GosuslugiMapper.mapAttendance(lessons)
                     _attendance.value = attendanceSummary
                     sessionManager.cachedAttendance = attendanceSummary
                 }
             }
 
-            if (hasHomeworks || homeworks.isNotEmpty()) {
+            if (completeHomework) {
                 val mappedHw = GosuslugiMapper.mapHomeworks(homeworks)
                 _homeworkList.value = mappedHw
                 sessionManager.cachedHomeworkList = mappedHw
             }
 
-            if (hasMarks || summaries.isNotEmpty()) {
+            if (completeMarks) {
                 _subjectSummaries.value = summaries
                 sessionManager.cachedSubjectSummaries = summaries
             }
@@ -6870,7 +6934,7 @@ class MeshRepository(val sessionManager: SessionManager) {
         val start = runCatching { LocalDate.parse(beginDate.take(10)) }.getOrNull() ?: return false
         val end = runCatching { LocalDate.parse(endDate.take(10)) }.getOrNull() ?: return false
         if (start.daysUntil(end) !in 0..366) return false
-        return profileDataMutex.withLock { loadCurrentSchedule(start.toString(), end.toString()) }
+        return withProfileRefresh { loadCurrentSchedule(start.toString(), end.toString()) }
     }
 
     private suspend fun loadCurrentSchedule(beginDate: String, endDate: String): Boolean = withContext(Dispatchers.IO) {
@@ -6995,34 +7059,36 @@ class MeshRepository(val sessionManager: SessionManager) {
             val studentId = childId.toLongOrNull()?.takeIf { it > 0L }
             if (!isEpgu && studentId == null) return
 
-            sessionManager.selectedChildId = childId
-            if (isEpgu) {
-                sessionManager.epguStudentId = childId
-                sessionManager.epguMdmId = null
-            } else if (studentId != null) {
-                sessionManager.studentId = studentId
-                sessionManager.personId = studentId
+            profileReads.reset {
+                sessionManager.selectedChildId = childId
+                if (isEpgu) {
+                    sessionManager.epguStudentId = childId
+                    sessionManager.epguMdmId = null
+                } else if (studentId != null) {
+                    sessionManager.studentId = studentId
+                    sessionManager.personId = studentId
+                }
+                sessionManager.classUid = ""
+                sessionManager.classUnitId = 0L
+                sessionManager.clearCache()
+                sessionManager.cachedChildrenList = children
+                sessionManager.isParentAccount = _isParentAccount.value
+                clearToEmpty()
+                _studentProfile.value = StudentProfile(
+                    id = selected.id,
+                    personId = if (isEpgu) 0L else studentId ?: 0L,
+                    firstName = selected.firstName,
+                    lastName = selected.lastName,
+                    middleName = selected.middleName,
+                    className = selected.className,
+                    schoolName = selected.schoolName
+                )
             }
-            sessionManager.classUid = ""
-            sessionManager.classUnitId = 0L
-            sessionManager.clearCache()
-            sessionManager.cachedChildrenList = children
-            sessionManager.isParentAccount = _isParentAccount.value
-            clearToEmpty()
-            _studentProfile.value = StudentProfile(
-                id = selected.id,
-                personId = if (isEpgu) 0L else studentId ?: 0L,
-                firstName = selected.firstName,
-                lastName = selected.lastName,
-                middleName = selected.middleName,
-                className = selected.className,
-                schoolName = selected.schoolName
-            )
         }
         fetchRemoteData(forceRefresh = true)
     }
 
-    fun logout() {
+    suspend fun logout() = resetProfileData {
         _childrenList.value = emptyList()
         _isParentAccount.value = false
         sessionManager.logout()
@@ -7535,7 +7601,8 @@ class MeshRepository(val sessionManager: SessionManager) {
     private suspend fun fetchExamsInternal(
         bearerToken: String,
         profileId: Long,
-        contingentGuid: String
+        contingentGuid: String,
+        profileRead: ProfileReadGate.Read
     ) = kotlinx.coroutines.coroutineScope {
         val activeGuid = contingentGuid.trim()
         val mandatorySubjects = setOf(
@@ -7583,8 +7650,10 @@ class MeshRepository(val sessionManager: SessionManager) {
                             isMandatory = mandatorySubjects.any { subjLower.contains(it) }
                         )
                     }.sortedByDescending { it.date }
-                    _govExams.value = list
-                    sessionManager.cachedGovExams = list
+                    profileRead.publish {
+                        _govExams.value = list
+                        sessionManager.cachedGovExams = list
+                    }
                 }
             } catch (e: Exception) {
                 RegionDiagnosticsLog.log("MeshExams", "govexams/list error" + ": " + (e).message)
@@ -7620,8 +7689,10 @@ class MeshRepository(val sessionManager: SessionManager) {
                     }
                     RegionDiagnosticsLog.log("MeshExams", "egeoge parsed count=${flattened.size}")
                     if (flattened.isNotEmpty()) {
-                        _egeOgeExams.value = flattened
-                        sessionManager.cachedEgeOgeExams = flattened
+                        profileRead.publish {
+                            _egeOgeExams.value = flattened
+                            sessionManager.cachedEgeOgeExams = flattened
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -7634,11 +7705,12 @@ class MeshRepository(val sessionManager: SessionManager) {
     }
 
     suspend fun refreshExams() = withContext(Dispatchers.IO) {
+        val profileRead = beginProfileRead()
         val rawToken = sessionManager.authToken
         val profileId = sessionManager.profileId.toLongOrNull() ?: 0L
         if (!rawToken.isNullOrBlank() && profileId > 0L) {
             val bearer = if (rawToken.startsWith("Bearer ")) rawToken else "Bearer $rawToken"
-            fetchExamsInternal(bearer, profileId, _studentProfile.value.contingentGuid)
+            fetchExamsInternal(bearer, profileId, _studentProfile.value.contingentGuid, profileRead)
         }
     }
 
@@ -7680,7 +7752,8 @@ class MeshRepository(val sessionManager: SessionManager) {
     private suspend fun fetchPortfolioInternal(
         bearerToken: String,
         profileId: Long,
-        contingentGuid: String
+        contingentGuid: String,
+        profileRead: ProfileReadGate.Read
     ) = kotlinx.coroutines.coroutineScope {
         if (RegionRegistry.currentRegion.isCollege) {
             return@coroutineScope
@@ -7825,8 +7898,10 @@ class MeshRepository(val sessionManager: SessionManager) {
 
         if (achievements.isNotEmpty()) {
             val sorted = achievements.sortedByDescending { it.date }
-            _portfolioAchievements.value = sorted
-            sessionManager.cachedPortfolioAchievements = sorted
+            profileRead.publish {
+                _portfolioAchievements.value = sorted
+                sessionManager.cachedPortfolioAchievements = sorted
+            }
         }
 
         val diags = diagYears.flatMap { y ->
@@ -7857,17 +7932,20 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
         }.filter { it.subject.isNotBlank() && (it.id > 0L || it.percent > 0.0 || it.resultMark > 0) }
         if (diags.isNotEmpty()) {
-            _portfolioDiagnostics.value = diags
-            sessionManager.cachedPortfolioDiagnostics = diags
+            profileRead.publish {
+                _portfolioDiagnostics.value = diags
+                sessionManager.cachedPortfolioDiagnostics = diags
+            }
         }
     }
 
     suspend fun refreshPortfolio() = withContext(Dispatchers.IO) {
+        val profileRead = beginProfileRead()
         val rawToken = sessionManager.authToken
         val profileId = sessionManager.profileId.toLongOrNull() ?: 0L
         if (!rawToken.isNullOrBlank() && profileId > 0L) {
             val bearer = if (rawToken.startsWith("Bearer ")) rawToken else "Bearer $rawToken"
-            fetchPortfolioInternal(bearer, profileId, _studentProfile.value.contingentGuid)
+            fetchPortfolioInternal(bearer, profileId, _studentProfile.value.contingentGuid, profileRead)
         }
     }
 
@@ -8653,9 +8731,15 @@ class MeshRepository(val sessionManager: SessionManager) {
         )
     }
 
+    internal suspend fun publishWorkbookOverview(
+        read: ProfileReadGate.Read,
+        update: (WorkbookUiState) -> WorkbookUiState
+    ): Boolean = read.publish { _workbookState.update(update) }
+
     suspend fun fetchWorkbookOverview(forceRefresh: Boolean = false) = withContext(Dispatchers.IO) {
+        val profileRead = beginProfileRead()
         if (RegionRegistry.currentRegion.isGosuslugiProvider) {
-            _workbookState.value = WorkbookUiState(isUnsupportedRegion = true)
+            profileRead.publish { _workbookState.value = WorkbookUiState(isUnsupportedRegion = true) }
             return@withContext
         }
         val current = _workbookState.value
@@ -8665,22 +8749,20 @@ class MeshRepository(val sessionManager: SessionManager) {
         }
         val ctx = resolveWorkbookContext()
         if (ctx == null) {
-            _workbookState.value = current.copy(
-                isLoading = false,
-                error = "Профиль или токен авторизации не найден"
-            )
+            profileRead.publish {
+                _workbookState.update { it.copy(isLoading = false, error = "Профиль или токен авторизации не найден") }
+            }
             return@withContext
         }
 
-        _workbookState.value = current.copy(
-            isLoading = true,
-            isUnsupportedRegion = false,
-            error = null
-        )
+        val started = profileRead.publish {
+            _workbookState.update { it.copy(isLoading = true, isUnsupportedRegion = false, error = null) }
+        }
+        if (!started) return@withContext
 
         try {
             val api = ru.mesh.expressive.data.remote.MeshExtendedNetworkClient.workbookApi
-            coroutineScope {
+            val published = coroutineScope {
                 val periodsDeferred = async {
                     runCatching { api.getPeriods(ctx.bearer, ctx.subsystem, ctx.roleId) }.getOrNull()
                 }
@@ -8722,20 +8804,26 @@ class MeshRepository(val sessionManager: SessionManager) {
                     latestResp?.isSuccessful != true
                 val firstCode = periodsResp?.code() ?: subjectsResp?.code() ?: latestResp?.code()
 
-                _workbookState.value = _workbookState.value.copy(
+                publishWorkbookOverview(profileRead) { state ->
+                    state.copy(
+                        isLoading = false,
+                        periods = periods,
+                        subjects = subjects,
+                        latestWorks = latest,
+                        error = if (allFailed) "Не удалось загрузить электронную тетрадь (HTTP ${firstCode ?: "network"})" else null
+                    )
+                }
+            }
+            if (published) refreshActiveWorkbookLessons()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            publishWorkbookOverview(profileRead) { state ->
+                state.copy(
                     isLoading = false,
-                    periods = periods,
-                    subjects = subjects,
-                    latestWorks = latest,
-                    error = if (allFailed) "Не удалось загрузить электронную тетрадь (HTTP ${firstCode ?: "network"})" else null
+                    error = "Ошибка загрузки электронной тетради: ${e.message ?: e::class.simpleName}"
                 )
             }
-            refreshActiveWorkbookLessons()
-        } catch (e: Exception) {
-            _workbookState.value = _workbookState.value.copy(
-                isLoading = false,
-                error = "Ошибка загрузки электронной тетради: ${e.message ?: e::class.simpleName}"
-            )
         }
     }
 

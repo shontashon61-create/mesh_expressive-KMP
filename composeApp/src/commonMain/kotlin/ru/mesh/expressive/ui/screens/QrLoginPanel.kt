@@ -34,27 +34,28 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpMessage
 import io.ktor.http.contentType
+import io.ktor.http.renderCookieHeader
+import io.ktor.http.setCookie
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.Clock
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.jsonPrimitive
 import ru.mesh.expressive.data.local.CookieRefresh
 import ru.mesh.expressive.data.remote.ParsedUrl
 import ru.mesh.expressive.data.remote.createConfiguredHttpClient
-import ru.mesh.expressive.data.remote.meshJson
 import ru.mesh.expressive.data.remote.urlEncodeUtf8
 import ru.mesh.expressive.ui.platform.QrCodeCanvas
+import ru.mesh.expressive.ui.platform.QrCodeEncoder
 import ru.mesh.expressive.ui.platform.openExternalUrl
 
 private const val QR_LOGIN = "https://login.mos.ru"
@@ -69,7 +70,19 @@ private const val QR_HTML_ACCEPT =
     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 private const val QR_JSON_ACCEPT = "application/json, text/javascript, */*; q=0.01"
 
-private class QrLoginException(message: String) : Exception(message)
+// Some HTTP engines expose repeated fields as one string. In particular, a
+// comma inside Expires is not the start of a new field.
+internal fun qrCookieFields(response: HttpMessage): List<String> {
+    val raw = response.headers.getAll("Set-Cookie").orEmpty()
+    if (raw.none { ',' in it }) return raw
+    return try {
+        val cookies = response.setCookie()
+        if (cookies.size > raw.size) cookies.map { renderCookieHeader(it) } else raw
+    } catch (_: Exception) {
+        // A malformed optional attribute must not break otherwise readable fields.
+        raw
+    }
+}
 
 private class QrHttpResponse(
     val url: String,
@@ -104,8 +117,7 @@ private class QrLoginClient {
         cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
     private fun storeCookies(response: HttpResponse) {
-        val values = response.headers.getAll("Set-Cookie").orEmpty()
-        for (raw in values) {
+        for (raw in qrCookieFields(response)) {
             val pair = raw.substringBefore(';').trim()
             val idx = pair.indexOf('=')
             if (idx <= 0) continue
@@ -144,7 +156,14 @@ private class QrLoginClient {
         storeCookies(resp)
         val location = resp.headers["Location"]
         val contentType = resp.headers["Content-Type"]
-        val body = runCatching { resp.bodyAsText() }.getOrDefault("")
+        val body = try {
+            resp.bodyAsText()
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            // Do not turn an interrupted JSON read into an empty reply.
+            if (headers["Accept"] == QR_JSON_ACCEPT && resp.status.value in 200..299) throw e
+            ""
+        }
         return QrHttpResponse(url, resp.status.value, location, body, contentType)
     }
 
@@ -191,6 +210,7 @@ private class QrLoginClient {
                 )
             )
         }
+        checkQrStartPage(response.status)
         return response.url
     }
 
@@ -220,16 +240,6 @@ private class QrLoginClient {
             )
         )
 
-    private fun parseJsonObject(raw: String): JsonObject? = runCatching {
-        meshJson.parseToJsonElement(raw) as? JsonObject
-    }.getOrNull()
-
-    private fun JsonObject.optString(key: String): String {
-        val el = this[key] ?: return ""
-        if (el is JsonNull) return ""
-        return (el as? JsonPrimitive)?.content ?: runCatching { el.jsonPrimitive.content }.getOrDefault("")
-    }
-
     private suspend fun pull(pageUrl: String): JsonObject? {
         val url = "$QR_LOGIN/sps/login/methods/headless/qrCode/pull?_=${nowMs()}"
         val response = request(
@@ -240,7 +250,7 @@ private class QrLoginClient {
                 "Referer" to pageUrl
             )
         )
-        return parseJsonObject(response.body)
+        return parseQrEvent(response.status, response.body)
     }
 
     private suspend fun refreshQr(pageUrl: String): JsonObject? {
@@ -254,7 +264,7 @@ private class QrLoginClient {
                 "Origin" to QR_LOGIN
             )
         )
-        return parseJsonObject(response.body)
+        return parseQrEvent(response.status, response.body)
     }
 
     private suspend fun completeQr(pageUrl: String): QrHttpResponse = request(
@@ -308,18 +318,26 @@ private class QrLoginClient {
 
     suspend fun run(
         timeoutMs: Long,
-        onLink: (String) -> Unit,
+        onLink: (String?) -> Unit,
         onStatus: (String) -> Unit,
         onEmailCodeRequired: suspend () -> String?,
         onToken: (String) -> Unit
     ) {
         try {
-            val page = withContext(Dispatchers.Default) { openAuth() }
+            val page = withTimeoutOrNull(QR_START_TIMEOUT_MS) {
+                withContext(Dispatchers.Default) { openAuth() }
+            } ?: throw QrLoginException("Истекло время ожидания страницы входа.")
             if (page.startsWith(QR_SCHOOL)) {
                 withContext(Dispatchers.Default) { follow(page) }
             } else {
                 val pageUrl = page.ifBlank { "$QR_LOGIN/sps/login/methods/password" }
-                val confirmed = poll(pageUrl, timeoutMs, onLink, onStatus)
+                val confirmed = awaitQrConfirmation(
+                    timeoutMs = timeoutMs,
+                    pull = { withContext(Dispatchers.Default) { pull(pageUrl) } },
+                    refresh = { withContext(Dispatchers.Default) { refreshQr(pageUrl) } },
+                    onLink = onLink,
+                    onStatus = onStatus
+                )
                 if (!confirmed) throw QrLoginException("Время подтверждения QR истекло")
                 finish(pageUrl, onStatus, onEmailCodeRequired)
             }
@@ -340,74 +358,6 @@ private class QrLoginClient {
             hops++
             response = getPage(next, response.url)
         }
-    }
-
-    private suspend fun poll(
-        pageUrl: String,
-        timeoutMs: Long,
-        onLink: (String) -> Unit,
-        onStatus: (String) -> Unit
-    ): Boolean {
-        val deadline = nowMs() + timeoutMs
-        var lastCommand = ""
-        var lastLink = ""
-        var lastRefresh = 0L
-        var failures = 0
-        var unexpected = 0
-        while (nowMs() < deadline) {
-            val started = nowMs()
-            val data = withContext(Dispatchers.Default) { runCatching { pull(pageUrl) }.getOrNull() }
-            if (data == null) {
-                failures++
-                if (failures >= 15 && lastLink.isBlank()) {
-                    throw QrLoginException("МЭШ не вернул QR-ссылку. Попробуйте ещё раз")
-                }
-            } else {
-                failures = 0
-            }
-            if (data != null) {
-                val command = data.optString("command")
-                val known = command == "showQRCode" || command == "askForConfirm" ||
-                    command == "needComplete" || command == "needRefresh"
-                if (!known) {
-                    unexpected++
-                    if (unexpected >= 5 && lastLink.isBlank()) {
-                        val reason = data.optString("inquire").ifBlank { command.ifBlank { "неизвестный ответ" } }
-                        throw QrLoginException("QR-вход недоступен: $reason")
-                    }
-                } else {
-                    unexpected = 0
-                }
-                when (command) {
-                    "showQRCode" -> {
-                        val link = data.optString("link")
-                        if (link.isNotBlank() && link != lastLink) {
-                            lastLink = link
-                            onLink(link)
-                            onStatus("Отсканируйте QR или откройте ссылку и подтвердите вход в МЭШ")
-                        }
-                    }
-                    "askForConfirm" -> if (lastCommand != command) {
-                        onStatus("Код отсканирован. Подтвердите вход в приложении МЭШ")
-                    }
-                    "needComplete" -> {
-                        onStatus("Вход подтверждён, получаем токен…")
-                        return true
-                    }
-                    "needRefresh" -> {
-                        if (nowMs() - lastRefresh >= 3_000) {
-                            lastRefresh = nowMs()
-                            onStatus("Ссылка устарела, запрашиваем новую…")
-                            withContext(Dispatchers.Default) { runCatching { refreshQr(pageUrl) } }
-                        }
-                    }
-                }
-                if (command.isNotBlank()) lastCommand = command
-            }
-            val elapsed = nowMs() - started
-            if (elapsed < 1_000) delay(1_000 - elapsed)
-        }
-        return false
     }
 
     private suspend fun finish(
@@ -458,7 +408,7 @@ private class QrLoginClient {
             if (response.url.startsWith(QR_SCHOOL)) {
                 throw QrLoginException("school.mos.ru не выдал токен")
             }
-            throw QrLoginException("Неожиданная страница МЭШ: ${response.url}")
+            throw QrLoginException("Неожиданная страница МЭШ. Начните QR-вход заново.")
         }
         if (hasToken()) return
         throw QrLoginException("Не удалось завершить QR-вход")
@@ -496,7 +446,9 @@ fun QrLoginPanel(
     fun cancel() {
         job?.cancel()
         job = null
+        emailDeferred.value?.cancel()
         emailDeferred.value = null
+        emailInput = ""
         running = false
         awaitingEmail = false
         link = null
@@ -512,19 +464,15 @@ fun QrLoginPanel(
         status = "Готовим QR-сессию…"
         awaitingEmail = false
         emailInput = ""
-        val client = QrLoginClient()
         job = scope.launch {
             try {
+                val client = QrLoginClient()
                 client.run(
                     timeoutMs = 300_000,
-                    onLink = { value ->
-                        link = value
-                        status = "Отсканируйте QR или откройте ссылку и подтвердите вход в МЭШ"
-                    },
-                    onStatus = { status = it },
+                    onLink = { if (isActive) link = it },
+                    onStatus = { if (isActive) status = it },
                     onEmailCodeRequired = {
                         awaitingEmail = true
-                        status = "Введите код из письма МЭШ"
                         val deferred = CompletableDeferred<String?>()
                         emailDeferred.value = deferred
                         val result = deferred.await()
@@ -541,15 +489,20 @@ fun QrLoginPanel(
                         onToken(token, snapshot)
                     }
                 )
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Exception) {
-                val message = e.message ?: "QR-вход не удался"
+                // A cancelled panel must not overwrite a later login. A request
+                // timeout while this panel is active should re-enable its button.
+                currentCoroutineContext().ensureActive()
+                val message = (e as? QrLoginException)?.message
+                    ?: "Не удалось выполнить QR-вход. Проверьте соединение и попробуйте ещё раз."
+                status = ""
+                emailInput = ""
+                emailDeferred.value = null
                 error = message
-                onError(message)
                 link = null
                 running = false
                 awaitingEmail = false
+                onError(message)
             }
         }
     }
@@ -630,7 +583,7 @@ fun QrLoginPanel(
             )
         }
 
-        if (status.isNotBlank()) {
+        if (running && status.isNotBlank()) {
             Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
@@ -671,14 +624,22 @@ fun QrLoginPanel(
 
         error?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            if (!running) {
+                Text(
+                    "Для обычного входа нажмите «Назад», затем «Войти через mos.ru».",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun QrCodeImage(payload: String, size: Dp) {
-    QrCodeCanvas(
-        payload = payload,
-        modifier = Modifier.size(size)
-    )
+    if (remember(payload) { QrCodeEncoder.fits(payload) }) {
+        QrCodeCanvas(payload = payload, modifier = Modifier.size(size))
+    } else {
+        Text("Ссылка слишком длинная для QR-кода. Нажмите «Открыть ссылку».")
+    }
 }

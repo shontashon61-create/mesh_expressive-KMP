@@ -512,7 +512,7 @@ private fun convertTaskAnswer(
     return when {
         task.type == "answer/single" -> {
             val picked = when (raw) {
-                is JsonArray -> if (raw.isNotEmpty()) raw[0] else null
+                is JsonArray -> raw.singleOrNull()
                 else -> raw
             }
             val opt = resolveOption(picked, options)
@@ -523,11 +523,8 @@ private fun convertTaskAnswer(
             } to null
         }
         task.type == "answer/multiple" -> {
-            val arr = toItemList(raw)
-            val ids = arr.mapNotNull { resolveOption(it, options)?.id }.distinct()
-            if (ids.isEmpty()) {
-                return null to "Задание $taskNum: ни один из вариантов не распознан"
-            }
+            val ids = resolveOptionIds(raw, options)
+                ?: return null to "Задание $taskNum: проверьте все выбранные варианты"
             buildJsonObject {
                 put("@answer_type", task.type)
                 put("ids", buildJsonArray { ids.forEach { add(it) } })
@@ -547,9 +544,7 @@ private fun convertTaskAnswer(
                 ?: return null to "Задание $taskNum: '${rawToString(raw).trim()}' не является числом"
             buildJsonObject {
                 put("@answer_type", task.type)
-                put("number", buildJsonArray {
-                    if (parsedNum % 1.0 == 0.0) add(parsedNum.toLong()) else add(parsedNum)
-                })
+                put("number", buildJsonArray { add(parsedNum) })
             } to null
         }
         task.type == "answer/number/interval" -> {
@@ -599,14 +594,8 @@ private fun convertTaskAnswer(
             } to null
         }
         task.type == "answer/order" -> {
-            val items = toItemList(raw)
-            val resolved = items.mapNotNull { resolveOption(it, options)?.id }.distinct().toMutableList()
-            if (resolved.isEmpty()) {
-                return null to "Задание $taskNum: не удалось распознать порядок элементов"
-            }
-            options.forEach { opt ->
-                if (opt.id !in resolved) resolved += opt.id
-            }
+            val resolved = resolveOptionIds(raw, options, ordered = true)
+                ?: return null to "Задание $taskNum: укажите каждый вариант ровно один раз"
             buildJsonObject {
                 put("@answer_type", task.type)
                 put("ids_order", buildJsonArray { resolved.forEach { add(it) } })
@@ -619,14 +608,16 @@ private fun convertTaskAnswer(
             val right = options.filterNot { it.source }
             val obj = toMatchObject(raw, left)
                 ?: return null to "Задание $taskNum: для сопоставления ожидается JSON-объект {\"a\": \"1\"}"
+            val invalid = "Задание $taskNum: проверьте все пары соответствий"
+            if (left.isEmpty() || obj.size != left.size) return null to invalid
             val pairs = LinkedHashMap<String, String>()
-            obj.forEach { (leftKey, rightVal) ->
-                val leftOpt = resolveOption(JsonPrimitive(leftKey), left) ?: return@forEach
-                val rightOpt = resolveOption(rightVal, right) ?: return@forEach
-                pairs[leftOpt.id] = rightOpt.id
-            }
-            if (pairs.isEmpty()) {
-                return null to "Задание $taskNum: не удалось сопоставить ни одну пару"
+            val targets = mutableSetOf<String>()
+            for ((leftKey, rightVal) in obj) {
+                val source = resolveOption(JsonPrimitive(leftKey), left) ?: return null to invalid
+                val target = resolveOption(rightVal, right, numbered = true) ?: return null to invalid
+                // The manual matching UI also permits at most one link per endpoint.
+                if (source.id in pairs || !targets.add(target.id)) return null to invalid
+                pairs[source.id] = target.id
             }
             val baseMatch = matchAnswer(pairs)
             buildJsonObject {
@@ -733,20 +724,16 @@ private fun convertTaskAnswer(
             if (groups.isEmpty()) return null to "Задание $taskNum: цепочки не найдены"
             val obj = raw as? JsonObject
                 ?: return null to "Задание $taskNum: ожидается объект {\"G1\": [\"a\", ...]}"
+            val invalid = "Задание $taskNum: проверьте все цепочки и порядок вариантов"
+            if (obj.size != groups.size) return null to invalid
             val grouped = LinkedHashMap<String, List<String>>()
+            val remaining = obj.toMutableMap()
             groups.forEachIndexed { idx, group ->
-                val rawList = obj["G${idx + 1}"] ?: obj["${idx + 1}"] ?: obj[group.groupId]
-                val items = toItemList(rawList)
-                val resolved = items.mapNotNull { resolveOption(it, group.options)?.id }.distinct().toMutableList()
-                if (resolved.isNotEmpty()) {
-                    group.options.forEach { opt ->
-                        if (opt.id !in resolved) resolved += opt.id
-                    }
-                    grouped[group.groupId] = resolved
-                }
-            }
-            if (grouped.isEmpty()) {
-                return null to "Задание $taskNum: не распознано ни одной цепочки"
+                val rawList = remaining.remove("G${idx + 1}") ?: remaining.remove("${idx + 1}")
+                    ?: remaining.remove(group.groupId) ?: return null to invalid
+                if (group.groupId in grouped) return null to invalid
+                grouped[group.groupId] = resolveOptionIds(rawList, group.options, ordered = true)
+                    ?: return null to invalid
             }
             orderMultipleAnswer(grouped) to null
         }
@@ -844,76 +831,121 @@ private fun toItemList(raw: JsonElement?): List<JsonElement?> = when (raw) {
     }
 }
 
-private fun toMatchObject(raw: JsonElement?, leftOptions: List<CdzOption>): JsonObject? {
-    when (raw) {
-        is JsonObject -> return raw
-        is JsonArray -> {
-            val entries = linkedMapOf<String, JsonElement>()
-            for (i in 0 until raw.size) {
-                val item = raw[i]
-                when (item) {
-                    is JsonArray -> if (item.size >= 2) {
-                        val k = rawToString(item[0])
-                        if (k.isNotBlank()) entries[k] = item[1]
-                    }
-                    is JsonObject -> {
-                        val l = item["left"] ?: item["source"] ?: item["key"]
-                        val r = item["right"] ?: item["target"] ?: item["value"]
-                        if (l != null && r != null) {
-                            entries[rawToString(l)] = r
-                        } else {
-                            item.forEach { (k, v) -> entries[k] = v }
-                        }
-                    }
-                    else -> {
-                        val s = rawToString(item).trim()
-                        val m = Regex("""^([A-Za-zА-Яа-я0-9]+)\s*(?:->|→|[-:=])\s*(.+)$""").find(s)
-                        if (m != null) {
-                            entries[m.groupValues[1].trim()] = JsonPrimitive(m.groupValues[2].trim())
-                        } else if (i in leftOptions.indices && s.isNotBlank()) {
-                            entries[leftOptions[i].id] = JsonPrimitive(s)
-                        }
-                    }
-                }
-            }
-            if (entries.isEmpty()) return null
-            return buildJsonObject { entries.forEach { (k, v) -> put(k, v) } }
+/** Validate the whole selection before the batch can send any part of this answer. */
+private fun resolveOptionIds(
+    raw: JsonElement,
+    options: List<CdzOption>,
+    ordered: Boolean = false,
+): List<String>? {
+    if (raw is JsonObject) {
+        // A boolean selection map describes a set, never a sequence.
+        if (ordered) return null
+        val flags = mutableMapOf<String, Boolean>()
+        for ((key, value) in raw) {
+            val id = resolveOption(JsonPrimitive(key), options)?.id ?: return null
+            val enabled = (value as? JsonPrimitive)?.content?.lowercase()?.toBooleanStrictOrNull() ?: return null
+            if (flags.put(id, enabled) != null) return null
         }
-        is JsonPrimitive -> {
-            val t = raw.content.trim()
-            if (t.isBlank()) return null
-            if (t.startsWith("{")) return runCatching { meshJson.parseToJsonElement(t) as? JsonObject }.getOrNull()
-            if (t.startsWith("[")) return runCatching { meshJson.parseToJsonElement(t) as? JsonArray }.getOrNull()?.let { toMatchObject(it, leftOptions) }
-            val entries = linkedMapOf<String, JsonElement>()
-            t.split(Regex("[,;\n]+")).forEach { part ->
-                val m = Regex("""^([A-Za-zА-Яа-я0-9]+)\s*(?:->|→|[-:=])\s*(.+)$""").find(part.trim())
-                if (m != null) entries[m.groupValues[1].trim()] = JsonPrimitive(m.groupValues[2].trim())
-            }
-            if (entries.isEmpty()) return null
-            return buildJsonObject { entries.forEach { (k, v) -> put(k, v) } }
-        }
-        else -> return null
+        return flags.filterValues { it }.keys.toList().takeIf { it.isNotEmpty() }
     }
+    if (raw is JsonPrimitive && raw.isString) {
+        val text = raw.content.trim()
+        if (!text.startsWith("[") && text.split(',', ';', '\n').any { it.isBlank() }) return null
+    }
+    val items = toItemList(raw)
+    if (items.isEmpty() || (ordered && items.size != options.size)) return null
+    val ids = linkedSetOf<String>()
+    for (item in items) {
+        val id = resolveOption(item, options)?.id ?: return null
+        if (!ids.add(id)) return null
+    }
+    return ids.toList()
 }
 
-private fun parseFlexibleNumber(raw: String): Double? {
-    var text = raw.trim()
+private fun toMatchObject(raw: JsonElement?, leftOptions: List<CdzOption>): JsonObject? {
+    val entries = linkedMapOf<String, JsonElement>()
+    val pair = Regex("""^([A-Za-zА-Яа-я0-9]+)\s*(?:->|→|[-:=])\s*(.+)$""")
+    fun add(key: String, value: JsonElement): Boolean =
+        key.isNotBlank() && entries.put(key, value) == null
+
+    when (raw) {
+        is JsonObject -> return raw
+        is JsonArray -> raw.forEachIndexed { i, item ->
+            when (item) {
+                is JsonArray -> {
+                    if (item.size != 2 || !add(rawToString(item[0]), item[1])) return null
+                }
+                is JsonObject -> {
+                    val source = item["left"] ?: item["source"] ?: item["key"]
+                    val target = item["right"] ?: item["target"] ?: item["value"]
+                    if (source != null || target != null) {
+                        if (source == null || target == null || item.size != 2 ||
+                            !add(rawToString(source), target)
+                        ) return null
+                    } else {
+                        if (item.isEmpty() || !item.all { (k, v) -> add(k, v) }) return null
+                    }
+                }
+                is JsonPrimitive -> {
+                    val text = rawToString(item).trim()
+                    val match = pair.matchEntire(text)
+                    if (match != null) {
+                        if (!add(match.groupValues[1], JsonPrimitive(match.groupValues[2]))) return null
+                    } else if (i !in leftOptions.indices || text.isBlank() ||
+                        !add(indexToLetter(i), item)
+                    ) return null
+                }
+            }
+        }
+        is JsonPrimitive -> {
+            val text = raw.content.trim()
+            if (text.startsWith("{") || text.startsWith("[")) {
+                val decoded = runCatching { meshJson.parseToJsonElement(text) }.getOrNull()
+                if (decoded !is JsonObject && decoded !is JsonArray) return null
+                return toMatchObject(decoded, leftOptions)
+            }
+            for (part in text.split(Regex("[,;\n]+"))) {
+                val match = pair.matchEntire(part.trim()) ?: return null
+                if (!add(match.groupValues[1], JsonPrimitive(match.groupValues[2]))) return null
+            }
+        }
+        null -> return null
+    }
+    return JsonObject(entries)
+}
+
+private val decimalLiteral = Regex("""[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?""")
+
+private fun parseFlexibleNumber(raw: String): JsonPrimitive? {
+    val text = raw.trim()
         .replace('−', '-')
         .replace('–', '-')
         .replace('\u00A0', ' ')
         .replace(',', '.')
-    if (text.isBlank()) return null
-    text = text.replace(Regex("""^[A-Za-zА-Яа-я]+\s*=\s*"""), "").trim()
-    val frac = Regex("""^(-?\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)$""").find(text)
-    if (frac != null) {
-        val num = frac.groupValues[1].toDoubleOrNull()
-        val den = frac.groupValues[2].toDoubleOrNull()
-        if (num != null && den != null && den != 0.0) return num / den
+        .replace(Regex("""^[A-Za-zА-Яа-я]+\s*=\s*"""), "")
+    fun literal(token: String): Double? {
+        if (!decimalLiteral.matches(token)) return null
+        val number = token.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+        if (number == 0.0 && token.substringBefore('e').substringBefore('E').any { it in '1'..'9' }) return null
+        return number
     }
-    val compact = text.replace(" ", "")
-    compact.toDoubleOrNull()?.let { return it }
-    val numMatch = Regex("""-?\d+(?:\.\d+)?""").find(compact)
-    return numMatch?.value?.toDoubleOrNull()
+
+    // Do not salvage a prefix of an expression, list, zero-division or overflow.
+    val compact = if (Regex("""[+-]?\d{1,3}(?: \d{3})+(?:\.\d+)?""").matches(text)) {
+        text.replace(" ", "")
+    } else text
+    compact.toLongOrNull()?.let { return JsonPrimitive(it) }
+    val value = if ('/' in compact) {
+        val num = literal(compact.substringBefore('/').trim()) ?: return null
+        val den = literal(compact.substringAfter('/').trim()) ?: return null
+        if (den == 0.0) return null
+        (num / den).takeUnless { num != 0.0 && it == 0.0 } ?: return null
+    } else literal(compact) ?: return null
+    if (!value.isFinite()) return null
+    if (value % 1.0 != 0.0) return JsonPrimitive(value)
+    // Never silently saturate to Long.MAX_VALUE or round a larger integer via Double.
+    if (value !in -9007199254740991.0..9007199254740991.0) return null
+    return JsonPrimitive(value.toLong())
 }
 
 private fun rawToString(raw: JsonElement?): String = when (raw) {
@@ -938,39 +970,39 @@ private fun normalizeOptionText(value: String): String =
         .replace('–', '-')
         .replace(Regex("""\s+"""), " ")
 
-private fun resolveOption(raw: JsonElement?, options: List<CdzOption>): CdzOption? {
-    if (raw == null || raw is JsonNull || options.isEmpty()) return null
-    val rawText = rawToString(raw)
-    val token = normalizeOptionText(rawText)
+private fun resolveOption(
+    raw: JsonElement?,
+    options: List<CdzOption>,
+    numbered: Boolean = false,
+): CdzOption? {
+    val scalar = if (raw is JsonArray && numbered) raw.singleOrNull() else raw
+    if (scalar !is JsonPrimitive || scalar is JsonNull || options.isEmpty()) return null
+    val token = normalizeOptionText(rawToString(scalar))
     if (token.isBlank()) return null
 
-    options.firstOrNull { it.id == token }?.let { return it }
-    options.firstOrNull { normalizeOptionText(it.label()).equals(token, ignoreCase = true) }?.let { return it }
-    options.firstOrNull { normalizeOptionText(it.description).equals(token, ignoreCase = true) }?.let { return it }
-
+    // The prompt labels options by position, regardless of IDs or displayed text.
+    // Match targets are the exception: the right column is numbered from 1.
     val cleanToken = token.trimEnd(')', '.', ':').trim().lowercase()
-    letterToIndex(cleanToken)?.let { idx ->
-        if (idx in options.indices) return options[idx]
-    }
-    val prefixMatch = Regex("""^([A-Za-zА-Яа-я]|\d+)[).:]\s*(.+)$""").find(token)
-    if (prefixMatch != null) {
-        val marker = prefixMatch.groupValues[1].lowercase()
-        val body = normalizeOptionText(prefixMatch.groupValues[2])
-        options.firstOrNull { normalizeOptionText(it.label()).equals(body, ignoreCase = true) }?.let { return it }
-        letterToIndex(marker)?.let { idx -> if (idx in options.indices) return options[idx] }
-        marker.toIntOrNull()?.let { n -> if (n - 1 in options.indices) return options[n - 1] }
+    val marker = if (numbered) cleanToken.toIntOrNull()?.minus(1) else letterToIndex(cleanToken)
+    marker?.let { options.getOrNull(it)?.let { option -> return option } }
+
+    options.firstOrNull { it.id == token }?.let { return it }
+    options.singleOrNull { normalizeOptionText(it.label()).equals(token, ignoreCase = true) }?.let { return it }
+    options.singleOrNull { normalizeOptionText(it.description).equals(token, ignoreCase = true) }?.let { return it }
+
+    val prefix = Regex("""^([A-Za-zА-Яа-я]|\d+)[).:]\s*(.+)$""").matchEntire(token)
+    if (prefix != null) {
+        val key = prefix.groupValues[1].lowercase()
+        val index = letterToIndex(key) ?: key.toIntOrNull()?.minus(1)
+        val marked = index?.let { options.getOrNull(it) } ?: return null
+        val body = normalizeOptionText(prefix.groupValues[2])
+        val byText = options.singleOrNull { normalizeOptionText(it.label()).equals(body, ignoreCase = true) }
+        if (byText != null && marked.id != byText.id) return null
+        return marked
     }
 
-    if (raw is JsonPrimitive && !raw.isString) {
-        val n = raw.intOrNull
-        if (n != null && (n - 1) in options.indices) return options[n - 1]
-    }
-    cleanToken.toIntOrNull()?.let { n ->
-        val idx = n - 1
-        if (idx in options.indices) return options[idx]
-    }
-
-    return null
+    val other = if (numbered) letterToIndex(cleanToken) else cleanToken.toIntOrNull()?.minus(1)
+    return other?.let { options.getOrNull(it) }
 }
 
 private fun resolveGroup(raw: String, groups: List<CdzOption>): CdzOption? {

@@ -302,7 +302,7 @@ fun CdzNativeScreen(
             },
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
-                if (viewModel.phase == CdzPhase.Game) {
+                if (viewModel.phase == CdzPhase.Game && !viewModel.finishing) {
                     val currentId = viewModel.tasks.getOrNull(viewModel.current)?.id
                     val currentSaved = currentId != null && viewModel.isDone(currentId)
                     ProvideOpaqueCdzSurfaces {
@@ -343,7 +343,17 @@ fun CdzNativeScreen(
                                 onStart = { confirmStart = true },
                                 onHistory = viewModel::showHistory,
                             )
-                            CdzPhase.Game -> GamePanel(
+                            CdzPhase.Game -> if (viewModel.finishing) {
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    M3CircularWavyLoader(size = 36.dp)
+                                    Spacer(Modifier.height(12.dp))
+                                    Text("Завершаем попытку…")
+                                }
+                            } else GamePanel(
                                 viewModel = viewModel,
                                 onFinish = { confirmFinish = true },
                                 onTimerClick = { timerDialogVisible = true },
@@ -991,6 +1001,7 @@ private fun ChoicePanel(
         onStart = onStart,
         onHistory = onHistory,
         onRetry = viewModel::openChallenge,
+        needsFreshLink = viewModel.needsFreshLink,
     )
 }
 
@@ -1004,6 +1015,7 @@ internal fun CdzChoicePanelContent(
     onStart: () -> Unit,
     onHistory: () -> Unit,
     onRetry: () -> Unit,
+    needsFreshLink: Boolean = false,
 ) {
     val statusLine = when {
         attemptCount > 0 && hasLastAttempt -> "Попыток: $attemptCount · есть незавершённая"
@@ -1065,7 +1077,7 @@ internal fun CdzChoicePanelContent(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = if (hasLastAttempt) onContinue else onStart,
-                        enabled = !busy,
+                        enabled = !busy && !needsFreshLink,
                         shape = PillShape,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1090,7 +1102,7 @@ internal fun CdzChoicePanelContent(
                         ) {
                             FilledTonalButton(
                                 onClick = onStart,
-                                enabled = !busy,
+                                enabled = !busy && !needsFreshLink,
                                 shape = PillShape,
                                 modifier = Modifier
                                     .weight(1f)
@@ -1159,8 +1171,8 @@ internal fun CdzChoicePanelContent(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(errorMessage, color = MaterialTheme.colorScheme.error)
-                    TextButton(onClick = onRetry) {
-                        Text("Повторить")
+                    TextButton(onClick = onRetry, enabled = !busy) {
+                        Text(if (needsFreshLink) "Обновить ссылку" else "Повторить")
                     }
                 }
             }

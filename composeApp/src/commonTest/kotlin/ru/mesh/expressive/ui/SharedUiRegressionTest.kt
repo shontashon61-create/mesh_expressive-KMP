@@ -11,7 +11,11 @@ import ru.mesh.expressive.ui.platform.QrCodeEncoder
 class SharedUiRegressionTest {
     @Test
     fun qrSecondFormatCopyPreservesAllBitsAndTheFixedDarkModule() {
-        val capacities = listOf(17, 32, 53, 78, 106, 134, 154, 192, 230, 271, 321, 367)
+        val capacities = listOf(
+            17, 32, 53, 78, 106, 134, 154, 192, 230, 271, 321, 367, 425, 458, 520,
+            586, 644, 718, 792, 858, 929, 1003, 1091, 1171, 1273, 1367, 1465, 1528,
+            1628, 1732, 1840, 1952, 2068, 2188, 2303, 2431, 2563, 2699, 2809, 2953
+        )
         for ((i, length) in capacities.withIndex()) {
             val qr = assertNotNull(QrCodeEncoder.encode("x".repeat(length)))
             assertEquals(21 + i * 4, qr.size)
@@ -23,7 +27,7 @@ class SharedUiRegressionTest {
             }
             assertEquals(0x77C4, bits, "ECC-L, mask 0, version " + (i + 1))
         }
-        assertNull(QrCodeEncoder.encode("x".repeat(368)))
+        assertNull(QrCodeEncoder.encode("x".repeat(2954)))
     }
 
     @Test

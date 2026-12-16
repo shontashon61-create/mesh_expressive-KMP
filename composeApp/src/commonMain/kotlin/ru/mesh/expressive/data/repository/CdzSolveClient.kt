@@ -23,6 +23,7 @@ import ru.mesh.expressive.data.local.SessionManager
 import ru.mesh.expressive.data.remote.ApiResponse
 import ru.mesh.expressive.data.remote.CdzReadApi
 import ru.mesh.expressive.data.remote.CdzRefreshPayload
+import ru.mesh.expressive.data.remote.ParsedUrl
 import ru.mesh.expressive.data.remote.RegionRegistry
 import ru.mesh.expressive.data.remote.createPlatformHttpClient
 import ru.mesh.expressive.data.remote.meshJson
@@ -30,7 +31,10 @@ import ru.mesh.expressive.data.remote.urlDecodeUtf8
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
-class CdzSolveException(message: String) : Exception(message)
+class CdzSolveException(
+    message: String,
+    val launchLinkRejected: Boolean = false,
+) : Exception(message)
 
 /**
  * Клиент нативного решения ЦДЗ (`uchebnik.mos.ru`) на Ktor 3.
@@ -330,9 +334,7 @@ class CdzSolveClient private constructor(
                     ?: auth?.userId?.toLongOrNull()
                     ?: 0L
                 val regionCode = RegionRegistry.currentRegion.rgn.takeIf { it > 0 } ?: 77
-                val actorFromUrl = runCatching {
-                    urlDecodeUtf8(rawActor)
-                }.getOrNull()?.trim()?.takeIf { it.startsWith("{") }
+                val actorFromUrl = cdzActorFromDecodedParam(rawActor)
                 val actorStr = actorFromUrl ?: buildJsonObject {
                     put("objectType", "Agent")
                     put("account", buildJsonObject { put("name", "$regionCode:$personId") })
@@ -359,52 +361,16 @@ class CdzSolveClient private constructor(
                 null
             }
 
-            var response = withSessionRetry {
-                if (lrsBody != null) {
-                    api.startAttempt(
-                        challenge = challenge,
-                        headers = headers(pageUrl, contentType = "application/json"),
-                        body = lrsBody
-                    )
-                } else {
-                    api.startAttempt(
-                        challenge = challenge,
-                        headers = headers(pageUrl, contentType = null),
-                        body = null
-                    )
-                }
-            }
-            if (!response.isSuccessful && lrsBody != null && response.code() == 422) {
-                response = withSessionRetry {
-                    api.startAttempt(
-                        challenge = challenge,
-                        headers = headers(pageUrl, contentType = null),
-                        body = null
-                    )
-                }
-            }
-            if (!response.isSuccessful && response.code() == 422) {
-                response = withSessionRetry {
-                    api.startAttempt(
-                        challenge = challenge,
-                        headers = headers(pageUrl, contentType = "application/json"),
-                        body = "{}"
-                    )
-                }
-            }
-            if (!response.isSuccessful) {
-                val errDetail = response.errorBodyString()
-                    ?.take(180)?.takeIf { it.isNotBlank() }
-                throw CdzSolveException(
-                    "Не удалось начать попытку (HTTP ${response.code()})." +
-                        (errDetail?.let { " $it" } ?: "")
+            // A 422 is a refusal, not an invitation to strip the assignment context
+            // and try the same mutation again. Only the user can request another start.
+            val response = withSessionRetry {
+                api.startAttempt(
+                    challenge = challenge,
+                    headers = headers(pageUrl, contentType = if (lrsBody != null) "application/json" else null),
+                    body = lrsBody,
                 )
             }
-            val attempt = response.requireCdzObject("Не удалось прочитать данные попытки")
-            if (((attempt["challenge_attempt_id"] as? JsonPrimitive)?.longOrNull ?: 0L) <= 0L) {
-                throw CdzSolveException("Сервер не вернул номер попытки. Проверьте историю перед повторным запуском.")
-            }
-            attempt
+            response.requireStartedCdzAttempt()
         }
 
     /** Один ответ уходит на сервер только явным действием «Сохранить». */
@@ -587,4 +553,56 @@ internal fun ApiResponse<String>.requireCdzObject(message: String): JsonObject {
     if (!isSuccessful) throw CdzSolveException("$message (HTTP ${code()}).")
     return runCatching { meshJson.parseToJsonElement(body().orEmpty()) as? JsonObject }.getOrNull()
         ?: throw CdzSolveException("$message: сервер вернул некорректный ответ.")
+}
+
+/** param() already decodes once. Decoding JSON a second time corrupts literal '+' and '%xx'. */
+internal fun cdzActorFromDecodedParam(value: String): String? {
+    val actor = value.trim()
+    return if (actor.startsWith("{")) actor
+    else urlDecodeUtf8(actor).trim().takeIf { it.startsWith("{") }
+}
+
+internal fun ApiResponse<String>.requireStartedCdzAttempt(): JsonObject {
+    if (!isSuccessful) {
+        val status = code()
+        if (status == 422) {
+            // Only inspect the reason to classify the refusal. Do not copy the backend
+            // response, URLs or registration data into the UI, including malformed JSON.
+            val raw = errorBodyString().orEmpty().trim()
+            val reason = if (raw.startsWith("{")) {
+                val obj = runCatching { meshJson.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                (obj?.get("message") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            } else raw
+            val rejectedLink = reason.contains("ссылк", ignoreCase = true) ||
+                Regex("""\blink\b""", RegexOption.IGNORE_CASE).containsMatchIn(reason)
+            throw CdzSolveException(
+                if (rejectedLink) "МЭШ отклонила ссылку на ЦДЗ (HTTP 422). Обновите задание в дневнике и проверьте срок выполнения."
+                else "МЭШ не разрешила начать попытку (HTTP 422). Проверьте срок задания и историю попыток.",
+                launchLinkRejected = rejectedLink,
+            )
+        }
+        val suffix = if (status in 100..599) " (HTTP $status)" else ""
+        throw CdzSolveException("Не удалось подтвердить начало попытки$suffix. Перед повтором проверьте историю попыток.")
+    }
+    val attempt = requireCdzObject("Не удалось прочитать данные попытки")
+    if (((attempt["challenge_attempt_id"] as? JsonPrimitive)?.longOrNull ?: 0L) <= 0L) {
+        throw CdzSolveException("Сервер не вернул номер попытки. Проверьте историю перед повторным запуском.")
+    }
+    return attempt
+}
+
+private val cdzLaunchPath = Regex("""^/(?:webtests/)?exam/challenge/([0-9]+)/?$""")
+
+/** The requested homework may include several tests. A result link or another challenge
+ * must never replace the launch selected by the student, even if a query mentions it. */
+internal fun renewedCdzLaunch(current: String, candidate: String?): String? {
+    val fresh = candidate?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    fun page(url: String) = ParsedUrl.parse(CdzSolveClient.derivePageUrl(url) ?: url)
+    val previous = page(current)
+    val next = page(fresh)
+    val challenge = cdzLaunchPath.matchEntire(previous.path)?.groupValues?.get(1) ?: return null
+    if (cdzLaunchPath.matchEntire(next.path)?.groupValues?.get(1) != challenge) return null
+    if (next.scheme != "https" || next.host.lowercase() !in setOf("uchebnik.mos.ru", "uchebnik.mos.ru:443")) return null
+    if (next.queryParams.isEmpty() || next.queryParams == previous.queryParams) return null
+    return fresh
 }

@@ -11,36 +11,47 @@ import androidx.compose.ui.graphics.Color
 import kotlin.math.min
 
 /**
- * Pure Kotlin QR Code generator (Byte mode, ECC-L, versions 1..12) for Compose Multiplatform.
+ * Pure Kotlin QR Code generator (Byte mode, ECC-L, versions 1..40) for Compose Multiplatform.
  */
 object QrCodeEncoder {
-    private val CAPACITY_L = intArrayOf(
-        0, 17, 32, 53, 78, 106, 134, 154, 192, 230, 271, 321, 367
-    )
+    // QR Model 2, ECC-L: entries indexed by version. Entry zero is unused.
     private val TOTAL_CODEWORDS = intArrayOf(
-        0, 26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466
+        0, 26, 44, 70, 100, 134, 172, 196, 242, 292, 346,
+        404, 466, 532, 581, 655, 733, 815, 901, 991, 1085,
+        1156, 1258, 1364, 1474, 1588, 1706, 1828, 1921, 2051, 2185,
+        2323, 2465, 2611, 2761, 2876, 3034, 3196, 3362, 3532, 3706
     )
     private val ECC_PER_BLOCK = intArrayOf(
-        0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24
+        0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18,
+        20, 24, 26, 30, 22, 24, 28, 30, 28, 28,
+        28, 28, 30, 30, 26, 28, 30, 30, 30, 30,
+        30, 30, 30, 30, 30, 30, 30, 30, 30, 30
     )
     private val NUM_BLOCKS = intArrayOf(
-        0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4
+        0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4,
+        4, 4, 4, 4, 6, 6, 6, 6, 7, 8,
+        8, 9, 9, 10, 12, 12, 12, 13, 14, 15,
+        16, 17, 18, 19, 19, 20, 21, 22, 24, 25
     )
-    private val ALIGN_POS = arrayOf(
-        intArrayOf(),
-        intArrayOf(),
-        intArrayOf(6, 18),
-        intArrayOf(6, 22),
-        intArrayOf(6, 26),
-        intArrayOf(6, 30),
-        intArrayOf(6, 34),
-        intArrayOf(6, 22, 38),
-        intArrayOf(6, 24, 42),
-        intArrayOf(6, 26, 46),
-        intArrayOf(6, 28, 50),
-        intArrayOf(6, 30, 54),
-        intArrayOf(6, 32, 58)
-    )
+
+    private fun capacity(version: Int): Int {
+        // Four mode bits, 8 or 16 length bits and the four-bit terminator.
+        val headerBytes = if (version < 10) 2 else 3
+        return TOTAL_CODEWORDS[version] - ECC_PER_BLOCK[version] * NUM_BLOCKS[version] - headerBytes
+    }
+
+    private fun alignmentCenters(version: Int, size: Int): IntArray {
+        if (version == 1) return intArrayOf()
+        val count = version / 7 + 2
+        // Model 2 spaces the centers backwards from the last finder, in even steps.
+        val step = if (version == 32) 26 else 2 * ((version * 4 + 2 * count + 1) / (2 * count - 2))
+        return IntArray(count) { i -> if (i == 0) 6 else size - 7 - (count - 1 - i) * step }
+    }
+
+    internal fun fits(text: String): Boolean {
+        val max = capacity(TOTAL_CODEWORDS.lastIndex)
+        return text.length <= max && text.encodeToByteArray().size <= max
+    }
 
     private val GF_EXP = IntArray(512)
     private val GF_LOG = IntArray(256)
@@ -92,8 +103,9 @@ object QrCodeEncoder {
     }
 
     fun encode(text: String): Array<BooleanArray>? {
+        if (text.length > capacity(TOTAL_CODEWORDS.lastIndex)) return null
         val bytes = text.encodeToByteArray()
-        val ver = (1 until CAPACITY_L.size).firstOrNull { CAPACITY_L[it] >= bytes.size } ?: return null
+        val ver = (1..TOTAL_CODEWORDS.lastIndex).firstOrNull { capacity(it) >= bytes.size } ?: return null
         val totalCw = TOTAL_CODEWORDS[ver]
         val eccPerBlock = ECC_PER_BLOCK[ver]
         val blocks = NUM_BLOCKS[ver]
@@ -176,7 +188,7 @@ object QrCodeEncoder {
         drawFinder(0, size - 7)
         drawFinder(size - 7, 0)
 
-        val align = ALIGN_POS[ver]
+        val align = alignmentCenters(ver, size)
         for (r in align) {
             for (c in align) {
                 if ((r == 6 && c == 6) || (r == 6 && c == size - 7) || (r == size - 7 && c == 6)) continue
@@ -284,17 +296,18 @@ fun QrCodeCanvas(
         val m = matrix ?: return@Canvas
         val n = m.size
         val quiet = 4
-        val cell = min(size.width, size.height) / (n + quiet * 2)
-        val total = cell * (n + quiet * 2)
-        val offsetX = (size.width - total) / 2f + quiet * cell
-        val offsetY = (size.height - total) / 2f + quiet * cell
+        // Whole device pixels avoid blurred gaps and preserve the four-module quiet zone.
+        val available = min(size.width, size.height) / (n + quiet * 2)
+        val cell = if (available >= 1f) available.toInt().toFloat() else available
+        val offsetX = ((size.width - n * cell) / 2f).toInt().toFloat()
+        val offsetY = ((size.height - n * cell) / 2f).toInt().toFloat()
         for (r in 0 until n) {
             for (c in 0 until n) {
                 if (m[r][c]) {
                     drawRect(
                         color = darkColor,
                         topLeft = Offset(offsetX + c * cell, offsetY + r * cell),
-                        size = Size(cell + 0.5f, cell + 0.5f)
+                        size = Size(cell, cell)
                     )
                 }
             }

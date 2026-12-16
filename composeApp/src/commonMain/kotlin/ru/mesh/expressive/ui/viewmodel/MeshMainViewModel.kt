@@ -75,6 +75,7 @@ data class CdzSolveLaunch(
     val url: String,
     val title: String,
     val nonce: Long,
+    val renewLaunch: (suspend () -> String?)? = null,
 )
 
 enum class DashboardDay {
@@ -189,7 +190,18 @@ class MeshMainViewModel(
 
     private val _activeCdzSolve = MutableStateFlow<CdzSolveLaunch?>(null)
     val activeCdzSolve: StateFlow<CdzSolveLaunch?> = _activeCdzSolve.asStateFlow()
-    private var cdzSolveNonce = 0L
+    // Reserve before resolving a URL, not on completion: the last user action wins.
+    private var testLaunchNonce = 0L
+
+    private fun testLaunchGuard(nonce: Long): () -> Boolean {
+        val student = sessionManager.studentId
+        val owner = sessionManager.personId
+        val region = sessionManager.selectedRegionId
+        return {
+            nonce == testLaunchNonce && sessionManager.studentId == student &&
+                sessionManager.personId == owner && sessionManager.selectedRegionId == region
+        }
+    }
 
     private val _cookieSessionLogin = MutableStateFlow(sessionManager.resolveCookieSessionLogin())
     val cookieSessionLogin: StateFlow<Boolean> = _cookieSessionLogin.asStateFlow()
@@ -773,13 +785,15 @@ class MeshMainViewModel(
             customUrl != null &&
             RegionRegistry.normalizeBaseUrl(customUrl) != RegionRegistry.normalizeBaseUrl(prevCustomUrl)
         val regionChanged = prevRgn != rgn || customRegionUrlChanged
-        // Clear all previous profile state before either setter changes the active region.
-        if (regionChanged) logout()
-        if (customUrl != null) {
-            sessionManager.customRegionUrl = customUrl
+        fun applyRegion() {
+            if (customUrl != null) {
+                sessionManager.customRegionUrl = customUrl
+            }
+            sessionManager.selectedRegionId = rgn
+            _selectedRegion.value = sessionManager.getActiveRegion()
         }
-        sessionManager.selectedRegionId = rgn
-        _selectedRegion.value = sessionManager.getActiveRegion()
+        // Both setters affect the active region. Wait for pending profile writes to drain first.
+        if (regionChanged) logoutThen(::applyRegion) else applyRegion()
     }
 
     private val _isOAuthLoading = MutableStateFlow(false)
@@ -1321,8 +1335,12 @@ class MeshMainViewModel(
         repository.clearSoftSkillsActionMessage()
     }
 
+    private var workbookOverviewJob: Job? = null
+
     fun loadWorkbookOverview(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+        if (!forceRefresh && workbookOverviewJob?.isActive == true) return
+        workbookOverviewJob?.cancel()
+        workbookOverviewJob = viewModelScope.launch {
             repository.fetchWorkbookOverview(forceRefresh = forceRefresh)
         }
     }
@@ -2325,7 +2343,8 @@ class MeshMainViewModel(
                     )
                 }
                 if (_currentTab.value == MainTab.WORKBOOK || workbookState.value.subjects.isNotEmpty()) {
-                    repository.fetchWorkbookOverview(forceRefresh = force)
+                    loadWorkbookOverview(forceRefresh = force)
+                    workbookOverviewJob?.join()
                 }
                 launch {
                     runCatching { repository.refreshEventsFeed() }
@@ -2339,6 +2358,14 @@ class MeshMainViewModel(
     }
 
     private fun clearProfileUi() {
+        testLaunchNonce++
+        workbookOverviewJob?.cancel()
+        workbookOverviewJob = null
+        examsJob?.cancel()
+        examsJob = null
+        _isExamsLoading.value = false
+        portfolioJob?.cancel()
+        portfolioJob = null
         workbookWorksJob?.cancel()
         workbookWorksJob = null
         clearWorkbookDetail()
@@ -2390,14 +2417,19 @@ class MeshMainViewModel(
         }
     }
 
-    fun logout() {
+    fun logout() = logoutThen {}
+
+    private fun logoutThen(onCleared: () -> Unit) {
         resetOAuthState()
         platformClearWebCookies()
-        repository.logout()
-        sessionManager.authCookies = null
-        sessionManager.mosIdSession = null
-        setCookieSessionLogin(false)
-        showSignedOutScreen()
+        viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            repository.logout()
+            sessionManager.authCookies = null
+            sessionManager.mosIdSession = null
+            setCookieSessionLogin(false)
+            showSignedOutScreen()
+            onCleared()
+        }
     }
 
     fun autoCompleteAllQuests(onCompleted: (AutoCompleteResult) -> Unit) {
@@ -2900,6 +2932,7 @@ class MeshMainViewModel(
     private var lastTestLessonId: Long? = null
 
     fun openCdzResult(url: String, title: String = "Результат ЦДЗ") {
+        testLaunchNonce++
         closeLessonDetails()
         closeHomeworkDetails()
         if (!CdzResultUrl.isResultUrl(url)) {
@@ -2955,6 +2988,7 @@ class MeshMainViewModel(
         materialUuid: String? = null,
         lessonId: Long? = null
     ) {
+        testLaunchNonce++
         lastResultLaunchArgs = {
             openTestResults(url, title, homeworkEntryId, materialUuid, lessonId)
         }
@@ -3190,8 +3224,11 @@ class MeshMainViewModel(
         lastTestHomeworkEntryId = homeworkEntryId
         lastTestMaterialUuid = materialUuid
         lastTestLessonId = lessonId
+        val nonce = ++testLaunchNonce
+        val isCurrent = testLaunchGuard(nonce)
         viewModelScope.launch {
             val resolvedUrl = repository.resolveTestLaunchUrl(url, homeworkEntryId, materialUuid, lessonId)
+            if (!isCurrent()) return@launch
             val effectiveUrl = resolvedUrl.ifBlank { url }
             val derivedPage = ru.mesh.expressive.data.repository.CdzSolveClient.derivePageUrl(effectiveUrl)
             val inspectionUrl = derivedPage ?: effectiveUrl
@@ -3201,11 +3238,20 @@ class MeshMainViewModel(
                 _activeTestExecutionTitle.value = title
                 _activeTestExecutionUrl.value = effectiveUrl
             } else {
-                cdzSolveNonce += 1
+                val canRenew = isChallenge && !fromGamificationWork &&
+                    !RegionRegistry.currentRegion.isGosuslugiProvider &&
+                    !url.contains("gosuslugi.ru", ignoreCase = true)
                 _activeCdzSolve.value = CdzSolveLaunch(
                     url = effectiveUrl,
                     title = title,
-                    nonce = cdzSolveNonce
+                    nonce = nonce,
+                    // Use this launch's original material, not the most recently opened test.
+                    renewLaunch = if (!canRenew) null else suspend {
+                        if (_activeCdzSolve.value?.nonce != nonce || !isCurrent()) null
+                        else repository.resolveTestLaunchUrl(
+                            url, homeworkEntryId, materialUuid, lessonId, freshOnly = true,
+                        ).takeIf { _activeCdzSolve.value?.nonce == nonce && isCurrent() }
+                    },
                 )
             }
         }
@@ -3235,6 +3281,7 @@ class MeshMainViewModel(
         lastTestHomeworkEntryId = homeworkEntryId
         lastTestMaterialUuid = materialUuid
         lastTestLessonId = lessonId
+        testLaunchNonce++
         _activeTestExecutionTitle.value = title
         _activeTestExecutionUrl.value = url
     }
@@ -3259,29 +3306,31 @@ class MeshMainViewModel(
         lastTestHomeworkEntryId = homeworkEntryId
         lastTestMaterialUuid = materialUuid
         lastTestLessonId = lessonId
-        _activeTestExecutionTitle.value = title
+        val isCurrent = testLaunchGuard(++testLaunchNonce)
         viewModelScope.launch {
             val resolvedUrl = repository.resolveTestLaunchUrl(url, homeworkEntryId, materialUuid, lessonId)
+            if (!isCurrent()) return@launch
+            _activeTestExecutionTitle.value = title
             _activeTestExecutionUrl.value = resolvedUrl
         }
     }
 
     fun closeCdzSolve() {
+        testLaunchNonce++
         _activeCdzSolve.value = null
         refreshGamificationWorksIfNeeded()
     }
 
     fun refreshTestExecution(): Boolean {
         val rawUrl = lastTestRawUrl ?: return false
-        if (isGamificationWorkActive) return false
+        if (isGamificationWorkActive || _activeTestExecutionUrl.value == null) return false
+        val isCurrent = testLaunchGuard(++testLaunchNonce)
+        val homeworkEntryId = lastTestHomeworkEntryId
+        val materialUuid = lastTestMaterialUuid
+        val lessonId = lastTestLessonId
         viewModelScope.launch {
-            val resolvedUrl = repository.resolveTestLaunchUrl(
-                rawUrl = rawUrl,
-                homeworkEntryId = lastTestHomeworkEntryId,
-                materialUuid = lastTestMaterialUuid,
-                lessonId = lastTestLessonId
-            )
-            _activeTestExecutionUrl.value = resolvedUrl
+            val resolvedUrl = repository.resolveTestLaunchUrl(rawUrl, homeworkEntryId, materialUuid, lessonId)
+            if (isCurrent()) _activeTestExecutionUrl.value = resolvedUrl
         }
         return true
     }
@@ -3319,6 +3368,7 @@ class MeshMainViewModel(
     }
 
     fun closeTestExecution() {
+        testLaunchNonce++
         _activeTestExecutionUrl.value = null
         _activeTestExecutionTitle.value = null
         refreshGamificationWorksIfNeeded()
@@ -3438,15 +3488,28 @@ class MeshMainViewModel(
         }
     }
 
-    suspend fun refreshExamsSuspend() {
+    private var examsJob: Job? = null
+    private var portfolioJob: Job? = null
+
+    suspend fun refreshExamsSuspend() = coroutineScope {
+        examsJob?.cancel()
+        val refresh = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                repository.refreshExams()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+        examsJob = refresh
         _isExamsLoading.value = true
         try {
-            repository.refreshExams()
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (_: Exception) {
+            refresh.join()
         } finally {
-            _isExamsLoading.value = false
+            if (examsJob === refresh) {
+                examsJob = null
+                _isExamsLoading.value = false
+            }
         }
     }
 
@@ -3485,9 +3548,18 @@ class MeshMainViewModel(
     private val portfolioRead = LatestUiRead()
     val isPortfolioDetailLoading: StateFlow<Boolean> = portfolioRead.loading.asStateFlow()
 
-    suspend fun refreshPortfolioSuspend() {
-        repository.refreshPortfolio()
-        repository.refreshExams()
+    suspend fun refreshPortfolioSuspend() = coroutineScope {
+        portfolioJob?.cancel()
+        val refresh = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            repository.refreshPortfolio()
+            repository.refreshExams()
+        }
+        portfolioJob = refresh
+        try {
+            refresh.join()
+        } finally {
+            if (portfolioJob === refresh) portfolioJob = null
+        }
     }
 
     fun loadPortfolioItemDetail(entityType: String, id: Long) {

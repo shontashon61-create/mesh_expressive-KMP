@@ -34,6 +34,7 @@ import ru.mesh.expressive.data.remote.meshJson
 import ru.mesh.expressive.data.repository.CdzFizikonClient
 import ru.mesh.expressive.data.repository.CdzSolveClient
 import ru.mesh.expressive.data.repository.CdzSolveException
+import ru.mesh.expressive.data.repository.renewedCdzLaunch
 import ru.mesh.expressive.ui.platform.PlatformDownloadResult
 import ru.mesh.expressive.ui.platform.platformDownloadFile
 import kotlin.random.Random
@@ -56,12 +57,21 @@ data class CdzHistoryEntry(
  */
 class CdzSolveViewModel(
     private val sessionManager: SessionManager,
-    private val startUrl: String,
+    startUrl: String,
+    private val renewLaunch: (suspend () -> String?)? = null,
 ) : ViewModel() {
+
+    var launchUrl by mutableStateOf(startUrl)
+        private set
+    var needsFreshLink by mutableStateOf(false)
+        private set
 
     var phase by mutableStateOf(CdzPhase.Loading)
         private set
     var busy by mutableStateOf(false)
+        private set
+    // Ordinary answer saves must still allow concurrent edits. Only final submission locks the form.
+    var finishing by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
         private set
@@ -159,6 +169,11 @@ class CdzSolveViewModel(
         viewModelScope.launch {
             busy = true
             try {
+                if (needsFreshLink) {
+                    refreshRejectedLaunch()
+                    return@launch
+                }
+                val startUrl = launchUrl
                 val derivedPage = CdzSolveClient.derivePageUrl(startUrl)
                 val derivedChallenge = CdzSolveClient.challengeOf(startUrl)
                     ?: derivedPage?.let { CdzSolveClient.challengeOf(it) }
@@ -231,23 +246,61 @@ class CdzSolveViewModel(
 
     private suspend fun loadAttempts() {
         val api = client ?: return
-        val info = api.challengeInfo(challenge)
+        showAttempts(api.challengeInfo(challenge))
+    }
+
+    private fun showAttempts(info: JsonObject) {
         attemptCount = maxOf(info.optInt("number_of_attempt", 0), readLocalAttempts().size)
         lastAttemptId = info.optString("last_attempt_id")
             .takeIf { it.isNotBlank() && it != "null" }
         phase = CdzPhase.Choice
     }
 
+    // A replacement link is only checked with a read. No start, answer or finish is
+    // submitted here, even if the server provided a different attempt in the meantime.
+    private suspend fun refreshRejectedLaunch() {
+        needsFreshLink = true
+        phase = CdzPhase.Choice
+        error = null
+        try {
+            if (!canWriteLocalData()) return
+            val url = renewedCdzLaunch(launchUrl, renewLaunch?.invoke()) ?: return
+            if (!canWriteLocalData()) return
+            val replacement = CdzSolveClient.create(sessionManager, url)
+            val info = replacement.challengeInfo(challenge)
+            if (!canWriteLocalData()) return
+            client = replacement
+            launchUrl = url
+            showAttempts(info)
+            needsFreshLink = false
+            error = null
+            message = "МЭШ отклонила ссылку (422). Ссылка обновлена. Проверьте историю и запустите попытку ещё раз."
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Keep the original refusal and the manual refresh action; don't expose the URL.
+        } finally {
+            if (needsFreshLink) {
+                error = "МЭШ отклонила ссылку (HTTP 422). Проверьте срок выполнения. Если обновление не поможет, откройте задание заново из дневника."
+            }
+        }
+    }
+
     /** Старт и продолжение — один серверный вызов, только по кнопке. */
     fun beginAttempt() {
-        if (busy) return
+        if (busy || phase != CdzPhase.Choice || !canWriteLocalData()) return
         val api = client ?: return
         flushDraft()
         cancelAutoFinish()
         error = null
+        message = null
+        busy = true
         viewModelScope.launch {
-            busy = true
             try {
+                if (needsFreshLink) {
+                    refreshRejectedLaunch()
+                    return@launch
+                }
                 val attempt = api.startAttempt(challenge)
                 attemptId = attempt.optLong("challenge_attempt_id")
                 attemptStartedAt = attempt.optString("challenge_attempt_started_at")
@@ -261,8 +314,14 @@ class CdzSolveViewModel(
                 viewModelScope.launch { prefillFromPreviousAttempts(parsed, startedAttemptId) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (failure: Exception) {
-                message = failure.message ?: "Не удалось начать попытку."
+            } catch (failure: CdzSolveException) {
+                if (failure.launchLinkRejected && renewLaunch != null) {
+                    refreshRejectedLaunch()
+                } else {
+                    error = failure.message
+                }
+            } catch (_: Exception) {
+                error = "Не удалось подтвердить начало попытки. Перед повтором проверьте историю попыток."
             } finally {
                 busy = false
             }
@@ -274,7 +333,7 @@ class CdzSolveViewModel(
     }
 
     fun updateAnswer(taskId: Long, answer: JsonObject) {
-        if (phase != CdzPhase.Game || result != null) return
+        if (phase != CdzPhase.Game || finishing || result != null) return
         val before = CdzDraftState(draft, saved)
         val after = updateCdzDraft(before, taskId, answer)
         if (after === before) return
@@ -590,6 +649,7 @@ class CdzSolveViewModel(
         if (api == null && fiz == null) return
         autoFinishNeedsConfirmation = false
         flushDraft()
+        finishing = true
         busy = true
         viewModelScope.launch {
             try {
@@ -631,6 +691,7 @@ class CdzSolveViewModel(
             } catch (failure: Exception) {
                 message = failure.message ?: "Не удалось завершить попытку."
             } finally {
+                finishing = false
                 busy = false
             }
         }
