@@ -3,12 +3,14 @@ package ru.mesh.expressive.data.repository
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.forms.FormDataContent
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.Parameters
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
@@ -24,6 +26,12 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import ru.mesh.expressive.data.local.CdzCookieJar
 import ru.mesh.expressive.data.local.CdzSessionBootstrap
+import ru.mesh.expressive.data.local.CdzTrustedOrigin
+import ru.mesh.expressive.data.local.fizikonLaunchOrigin
+import ru.mesh.expressive.data.local.fizikonPlayerOrigin
+import ru.mesh.expressive.data.local.fizikonResultsUrl
+import ru.mesh.expressive.data.local.legacyCookies
+import ru.mesh.expressive.data.local.platformCookies
 import ru.mesh.expressive.data.local.CookieJarStore
 import ru.mesh.expressive.data.local.SessionManager
 import ru.mesh.expressive.data.remote.ParsedUrl
@@ -249,16 +257,16 @@ class CdzFizikonClient private constructor(
         private const val UA = "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0"
 
         fun isFizikonUrl(url: String): Boolean {
-            fun matches(candidate: String): Boolean {
-                val low = candidate.lowercase()
-                return low.contains("mes-physicon.mos.ru") ||
-                    low.contains("physicon") ||
-                    low.contains("oblakoz") ||
-                    low.contains("fizikon")
-            }
-            if (matches(url)) return true
+            if (CdzTrustedOrigin.of(url) == CdzTrustedOrigin.PHYSICON_PLAYER) return true
+            if (fizikonLaunchOrigin(url) == null) return false
             val derived = CdzSolveClient.derivePageUrl(url)
-            return derived != null && matches(derived)
+            if (derived != null && CdzTrustedOrigin.of(derived) == CdzTrustedOrigin.PHYSICON_PLAYER) return true
+            return listOfNotNull(url, derived)
+                .filter { fizikonLaunchOrigin(it) != null }
+                .any { target ->
+                    val lower = target.lowercase()
+                    lower.contains("fizikon") || lower.contains("physicon") || lower.contains("oblakoz")
+                }
         }
 
         suspend fun open(
@@ -284,7 +292,7 @@ class CdzFizikonClient private constructor(
                 ?: throw CdzSolveException("Нет токена МЭШ. Войдите заново.")
 
             val physUrl = resolvePhysiconUrl(client, jar, schoolToken, startUrl)
-            val html = loadPhysiconPlayerHtml(client, schoolToken, physUrl)
+            val html = loadPhysiconPlayerHtml(client, schoolToken, physUrl, jar)
             val cfg = parsePlayerConfig(html)
 
             val manifestXml = fetchText(client, cfg.courseManifest)
@@ -336,99 +344,138 @@ class CdzFizikonClient private constructor(
             schoolToken: String,
             startUrl: String,
         ): String {
-            if (startUrl.contains("mes-physicon.mos.ru")) {
-                return sanitizeActivityId(startUrl)
+            val startOrigin = CdzTrustedOrigin.of(startUrl)
+            if (startOrigin == CdzTrustedOrigin.PHYSICON_PLAYER) return sanitizeActivityId(startUrl)
+            if (fizikonLaunchOrigin(startUrl) == null) throw unsupportedFizikonLink()
+            val derived = CdzSolveClient.derivePageUrl(startUrl)
+            if (derived != null && CdzTrustedOrigin.of(derived) == CdzTrustedOrigin.PHYSICON_PLAYER) {
+                return sanitizeActivityId(derived)
             }
 
-            var eomToken = jar["aupd_token"]?.takeIf { it.isNotBlank() }
-            if (eomToken.isNullOrBlank() || !CdzCookieJar.hasSessionCookies(jar)) {
-                val boot = CdzSessionBootstrap.bootstrap(jar, client)
-                if (boot != null) {
-                    jar.putAll(boot.cookies)
-                    if (!boot.token.isNullOrBlank()) eomToken = boot.token
+            var eomToken = jar["aupd_token"]?.takeIf { it.isNotBlank() && it != schoolToken }
+            suspend fun textbookToken(): String {
+                val cached = eomToken
+                if (cached != null && CdzCookieJar.hasSessionCookies(jar)) return cached
+                val boot = CdzSessionBootstrap.bootstrap(jar.filterValues { it != schoolToken }.toMutableMap().also {
+                    // The initial authorize request can use the school credential only at the school origin.
+                    it["aet"] = schoolToken
+                }, client) ?: throw unsupportedFizikonLink()
+                val token = boot.token?.takeIf { it.isNotBlank() && it != schoolToken }
+                    ?: throw CdzSolveException("Не удалось открыть сессию «Учебника». Откройте задание в браузере.")
+                jar.putAll(boot.cookies)
+                jar["aupd_token"] = token
+                eomToken = token
+                return token
+            }
+
+            suspend fun request(url: String, origin: CdzTrustedOrigin, bearer: Boolean): io.ktor.client.statement.HttpResponse {
+                if (fizikonLaunchOrigin(url) != origin) throw unsupportedFizikonLink()
+                val token = if (origin == CdzTrustedOrigin.SCHOOL) schoolToken else textbookToken()
+                val scopedCookies = (origin.legacyCookies(jar) + origin.platformCookies()).toMutableMap()
+                if (origin == CdzTrustedOrigin.TEXTBOOK) {
+                    scopedCookies.remove("aet")
+                    scopedCookies.remove("auth_token")
+                    scopedCookies["aupd_token"] = token
                 }
-            }
-            val token = eomToken ?: schoolToken
-            val profileId = extractEomProfileId(token)
-
-            val launchPageUrl = if (startUrl.contains("/launcher/api/v1/launch") || startUrl.contains("/launcher/api/v2/launch")) {
-                startUrl
-            } else {
-                val cmsUrl = CdzSolveClient.derivePageUrl(startUrl) ?: startUrl
-                val resp = client.get(cmsUrl) {
-                    header("Auth-Token", token)
-                    if (profileId.isNotBlank()) header("Profile-Id", profileId)
-                    if (jar.isNotEmpty()) header("Cookie", CdzCookieJar.header(jar))
+                return client.get(url) {
+                    if (bearer) header("Authorization", "Bearer $token") else header("Auth-Token", token)
+                    if (origin == CdzTrustedOrigin.TEXTBOOK) {
+                        extractEomProfileId(token).takeIf { it.isNotBlank() }?.let { header("Profile-Id", it) }
+                    }
+                    setScopedCookieHeader(scopedCookies)
                     header("User-Agent", UA)
                 }
+            }
+
+            val launchPageUrl = if (ParsedUrl.parse(startUrl).path.let { path ->
+                path.contains("/launcher/api/v1/launch") || path.contains("/launcher/api/v2/launch") ||
+                    path.contains("/launcher/v1/launch")
+            }) {
+                startUrl
+            } else {
+                val cmsUrl = derived ?: startUrl
+                val cmsOrigin = fizikonLaunchOrigin(cmsUrl) ?: throw unsupportedFizikonLink()
+                val resp = request(cmsUrl, cmsOrigin, bearer = false)
                 resp.headers["Location"]?.let { resolveUri(cmsUrl, it) }
                     ?: throw CdzSolveException("Не удалось получить ссылку запуска Облака знаний (HTTP ${resp.status.value}).")
             }
 
+            if (CdzTrustedOrigin.of(launchPageUrl) == CdzTrustedOrigin.PHYSICON_PLAYER) {
+                return sanitizeActivityId(launchPageUrl)
+            }
+            val launchOrigin = fizikonLaunchOrigin(launchPageUrl) ?: throw unsupportedFizikonLink()
+            val path = ParsedUrl.parse(launchPageUrl).path
             val urlEndpoint = when {
-                launchPageUrl.contains("/v2/launch") -> launchPageUrl.replace("/v2/launch", "/v2/url")
-                launchPageUrl.contains("/v1/launch") -> launchPageUrl.replace("/v1/launch", "/v1/url")
+                path.endsWith("/v2/launch") -> launchPageUrl.replaceFirst("$path", path.removeSuffix("/launch") + "/url")
+                path.endsWith("/v1/launch") -> launchPageUrl.replaceFirst("$path", path.removeSuffix("/launch") + "/url")
                 else -> launchPageUrl
             }
-            val resp2 = client.get(urlEndpoint) {
-                header("Authorization", "Bearer $token")
-                if (profileId.isNotBlank()) header("Profile-Id", profileId)
-                if (jar.isNotEmpty()) header("Cookie", CdzCookieJar.header(jar))
-                header("User-Agent", UA)
+            // Recompute/validate each outgoing destination before creating authenticated headers.
+            val resp = request(urlEndpoint, launchOrigin, bearer = true)
+            val target = resp.bodyAsText().trim()
+            if (resp.status.value !in 200..299) {
+                throw CdzSolveException("Не удалось получить URL курса Облака знаний (HTTP ${resp.status.value}).")
             }
-            val body = runCatching { resp2.bodyAsText() }.getOrDefault("").trim()
-            if (resp2.status.value !in 200..299 || !body.startsWith("http")) {
-                throw CdzSolveException("Не удалось получить URL курса Облака знаний (HTTP ${resp2.status.value}).")
-            }
-            return sanitizeActivityId(body)
+            if (CdzTrustedOrigin.of(target) != CdzTrustedOrigin.PHYSICON_PLAYER) throw unsupportedFizikonLink()
+            return sanitizeActivityId(target)
         }
+
+        private fun HttpRequestBuilder.setScopedCookieHeader(cookies: Map<String, String>) {
+            if (cookies.isNotEmpty()) header("Cookie", CdzCookieJar.header(cookies))
+        }
+
+        private fun unsupportedFizikonLink() = CdzSolveException(
+            "Нативный режим не поддерживает этот адрес Облака знаний. Откройте задание в браузере."
+        )
 
         private suspend fun loadPhysiconPlayerHtml(
             client: HttpClient,
             schoolToken: String,
             physUrl: String,
+            legacyJar: Map<String, String>,
         ): String {
             var current = physUrl
-            val physCookies = LinkedHashMap<String, String>()
+            val cookiesByOrigin = mutableMapOf<CdzTrustedOrigin, MutableMap<String, String>>()
             for (hop in 0 until 12) {
-                val normalized = if (current.contains("school.mos.ru/v1/oauth/authorize")) {
-                    current.replace("school.mos.ru/v1/oauth/authorize", "school.mos.ru/v1/oauth/sudir/authorize")
+                val origin = fizikonPlayerOrigin(current) ?: throw unsupportedFizikonLink()
+                val currentPath = ParsedUrl.parse(current).path
+                val normalized = if (origin == CdzTrustedOrigin.SCHOOL && currentPath == "/v1/oauth/authorize") {
+                    current.replaceFirst(currentPath, "/v1/oauth/sudir/authorize")
                 } else current
-                val host = ParsedUrl.parse(normalized).host
+                if (fizikonPlayerOrigin(normalized) != origin) throw unsupportedFizikonLink()
+                val cookies = cookiesByOrigin[origin] ?: (origin.legacyCookies(legacyJar) + origin.platformCookies())
+                    .toMutableMap().apply {
+                        if (origin == CdzTrustedOrigin.SCHOOL) {
+                            if ("aet" !in this) put("aet", schoolToken)
+                            if ("auth_token" !in this) put("auth_token", schoolToken)
+                        }
+                    }.also { cookiesByOrigin[origin] = it }
                 val resp = client.get(normalized) {
                     header("User-Agent", UA)
                     header("Accept", "text/html,application/xhtml+xml,*/*")
-                    if (host.contains("school.mos.ru") || host.contains("login.mos.ru")) {
+                    if (origin == CdzTrustedOrigin.SCHOOL) {
                         header("Authorization", "Bearer $schoolToken")
-                        header("Cookie", "aet=$schoolToken; auth_token=$schoolToken")
-                    } else if (host.contains("mes-physicon.mos.ru") && physCookies.isNotEmpty()) {
-                        header("Cookie", physCookies.entries.joinToString("; ") { "${it.key}=${it.value}" })
                     }
+                    setScopedCookieHeader(cookies)
                 }
-                if (host.contains("mes-physicon.mos.ru")) {
-                    resp.headers.getAll("Set-Cookie").orEmpty().forEach { setCookie ->
-                        val pair = setCookie.substringBefore(';').trim()
-                        val k = pair.substringBefore('=').trim()
-                        val v = pair.substringAfter('=', "").trim()
-                        if (k.isNotBlank()) physCookies[k] = v
-                    }
-                }
+                CdzCookieJar.store(resp.headers.getAll("Set-Cookie").orEmpty(), cookies)
                 val code = resp.status.value
-                val loc = resp.headers["Location"]
-                val body = runCatching { resp.bodyAsText() }.getOrDefault("")
-
-                if (!loc.isNullOrBlank()) {
-                    current = resolveUri(normalized, loc)
-                    continue
-                }
-                val meta = CdzSessionBootstrap.metaRefreshUrl(body)
-                if (!meta.isNullOrBlank()) {
-                    current = resolveUri(normalized, meta)
+                val location = resp.headers["Location"]
+                if (code in 300..399 && !location.isNullOrBlank()) {
+                    current = resolveUri(normalized, location)
                     continue
                 }
                 if (code !in 200..299) {
                     throw CdzSolveException("Ошибка загрузки Облака знаний (HTTP $code).")
                 }
+                val body = resp.bodyAsText()
+                val meta = CdzSessionBootstrap.metaRefreshUrl(body)
+                if (!meta.isNullOrBlank()) {
+                    current = resolveUri(normalized, meta)
+                    continue
+                }
+                // Sign-in pages cannot supply a player configuration.
+                if (origin != CdzTrustedOrigin.PHYSICON_PLAYER) throw unsupportedFizikonLink()
                 return body
             }
             throw CdzSolveException("Слишком много редиректов при входе в Облако знаний.")
@@ -441,6 +488,8 @@ class CdzFizikonClient private constructor(
                 ?: throw CdzSolveException("Некорректная конфигурация плеера Облака знаний.")
             val error = obj.str("error").takeIf { it.isNotBlank() && it != "null" }
             if (error != null) throw CdzSolveException(error)
+            val apiUrl = fizikonResultsUrl(obj.str("API_URL").ifBlank { "https://appmes.oblakoz.ru/api/" })
+                ?: throw unsupportedFizikonLink()
             return PlayerConfig(
                 userLogin = obj.str("userLogin"),
                 sessionKey = obj.str("sessionKey"),
@@ -450,7 +499,7 @@ class CdzFizikonClient private constructor(
                 courseManifest = obj.str("courseManifest"),
                 contentPath = obj.str("contentPath"),
                 registration = obj.str("registration"),
-                apiUrl = obj.str("API_URL").ifBlank { "https://appmes.oblakoz.ru/api/" },
+                apiUrl = apiUrl,
                 contextExtensions = obj["contextExtensions"] as? JsonObject,
             )
         }
@@ -668,10 +717,14 @@ class CdzFizikonClient private constructor(
 
         private suspend fun fetchText(client: HttpClient, url: String): String? {
             if (url.isBlank()) return null
-            return runCatching {
+            return try {
                 val resp = client.get(url) { header("User-Agent", UA) }
                 if (resp.status.value in 200..299) resp.bodyAsText() else null
-            }.getOrNull()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
         }
 
         private fun resolveUri(base: String, ref: String): String {
@@ -680,6 +733,7 @@ class CdzFizikonClient private constructor(
             ) {
                 return ref
             }
+            if (ref.startsWith("//")) return "https:$ref"
             val parsed = ParsedUrl.parse(base)
             val origin = "${parsed.scheme.ifBlank { "https" }}://${parsed.host}"
             return if (ref.startsWith("/")) {

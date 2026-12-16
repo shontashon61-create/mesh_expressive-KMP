@@ -4,6 +4,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
@@ -82,8 +83,8 @@ object CdzSessionBootstrap {
 
     internal fun isUchebnikAuth(url: String): Boolean {
         val parsed = ParsedUrl.parse(url)
-        return parsed.host.equals("uchebnik.mos.ru", ignoreCase = true) &&
-            parsed.path.startsWith("/authenticate")
+        return cdzBootstrapOrigin(url) == CdzTrustedOrigin.TEXTBOOK &&
+            parsed.path.trimEnd('/') == "/authenticate"
     }
 
     internal fun codeAndState(url: String): Pair<String, String>? {
@@ -100,12 +101,26 @@ object CdzSessionBootstrap {
     ): Result? = withContext(Dispatchers.IO) {
         if (cookies.isEmpty()) return@withContext null
         val state = Uuid.random().toString().replace("-", "")
+        val scoped = mutableMapOf<CdzTrustedOrigin, MutableMap<String, String>>()
+        suspend fun cookiesFor(origin: CdzTrustedOrigin): MutableMap<String, String> {
+            scoped[origin]?.let { return it }
+            val legacy = origin.legacyCookies(cookies).toMutableMap()
+            if (origin == CdzTrustedOrigin.TEXTBOOK) {
+                val schoolToken = cookies["aet"] ?: cookies["auth_token"]
+                if (legacy["aupd_token"] == schoolToken) legacy.remove("aupd_token")
+            }
+            legacy.putAll(origin.platformCookies())
+            scoped[origin] = legacy
+            return legacy
+        }
+
         var current = authorizeUrl(state)
         var code: String? = null
         var callbackState: String? = null
 
         for (hop in 0 until 8) {
-            val response = get(client, current, cookies, HTML_ACCEPT) ?: return@withContext null
+            val origin = cdzBootstrapOrigin(current) ?: return@withContext null
+            val response = get(client, current, cookiesFor(origin), origin, HTML_ACCEPT) ?: return@withContext null
             if (response.status !in 200..399) return@withContext null
             val next = response.location ?: metaRefreshUrl(response.body) ?: return@withContext null
             val resolved = resolveUrl(current, next)
@@ -122,10 +137,12 @@ object CdzSessionBootstrap {
         val freshState = callbackState ?: return@withContext null
         if (freshState != state) return@withContext null
 
+        val textbookCookies = cookiesFor(CdzTrustedOrigin.TEXTBOOK)
         val callback = get(
             client,
             callbackUrl(freshState, freshCode),
-            cookies,
+            textbookCookies,
+            CdzTrustedOrigin.TEXTBOOK,
             "application/json, text/plain, */*"
         ) ?: return@withContext null
         if (callback.status !in 200..299) return@withContext null
@@ -137,10 +154,14 @@ object CdzSessionBootstrap {
                 (obj?.get("accessTokenEom") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
             }.getOrNull()
 
-        if (token.isNullOrBlank() && !CdzCookieJar.hasSessionCookies(cookies)) {
+        if (token.isNullOrBlank() && !CdzCookieJar.hasSessionCookies(textbookCookies)) {
             return@withContext null
         }
-        Result(token, cookies.toMap())
+        // Only the known durable credentials go back into the old flat store.
+        // Cookies like CSRF nonces from a redirect cannot migrate into other origins.
+        val persisted = cookies.toMutableMap()
+        scoped.forEach { (origin, jar) -> persisted.putAll(origin.legacyCookies(jar)) }
+        Result(token, persisted)
     }
 
     private class HttpResponse(
@@ -153,31 +174,38 @@ object CdzSessionBootstrap {
         client: HttpClient,
         url: String,
         cookies: MutableMap<String, String>,
+        origin: CdzTrustedOrigin,
         accept: String
-    ): HttpResponse? = runCatching {
-        val schoolHost = ParsedUrl.parse(url).host
-        val bearer = cookies["aet"]?.takeIf { it.isNotBlank() }
-            ?: cookies["auth_token"]?.takeIf { it.isNotBlank() }
-        val resp = client.get(url) {
-            header("User-Agent", UA)
-            header("Accept", accept)
-            header("Accept-Language", "ru-RU,ru;q=0.9")
-            header("Referer", "$BASE/exam/")
-            if ((schoolHost.contains("school.mos.ru") || schoolHost.contains("login.mos.ru")) && !bearer.isNullOrBlank()) {
-                header("Authorization", "Bearer $bearer")
+    ): HttpResponse? {
+        if (cdzBootstrapOrigin(url) != origin) return null
+        return try {
+            val bearer = cookies["aet"]?.takeIf { it.isNotBlank() }
+                ?: cookies["auth_token"]?.takeIf { it.isNotBlank() }
+            val resp = client.get(url) {
+                header("User-Agent", UA)
+                header("Accept", accept)
+                header("Accept-Language", "ru-RU,ru;q=0.9")
+                header("Referer", "$BASE/exam/")
+                if (origin == CdzTrustedOrigin.SCHOOL && !bearer.isNullOrBlank()) {
+                    header("Authorization", "Bearer $bearer")
+                }
+                if (cookies.isNotEmpty()) {
+                    header("Cookie", CdzCookieJar.header(cookies))
+                }
             }
-            if (cookies.isNotEmpty()) {
-                header("Cookie", CdzCookieJar.header(cookies))
-            }
+            val setCookies = resp.headers.getAll("Set-Cookie").orEmpty()
+            CdzCookieJar.store(setCookies, cookies)
+            HttpResponse(
+                status = resp.status.value,
+                location = resp.headers["Location"],
+                body = resp.bodyAsText()
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
-        val setCookies = resp.headers.getAll("Set-Cookie").orEmpty()
-        CdzCookieJar.store(setCookies, cookies)
-        HttpResponse(
-            status = resp.status.value,
-            location = resp.headers["Location"],
-            body = runCatching { resp.bodyAsText() }.getOrDefault("")
-        )
-    }.getOrNull()
+    }
 
     private fun resolveUrl(base: String, location: String): String {
         if (location.startsWith("http://", ignoreCase = true) ||
@@ -185,6 +213,7 @@ object CdzSessionBootstrap {
         ) {
             return location
         }
+        if (location.startsWith("//")) return "https:$location"
         val parsed = ParsedUrl.parse(base)
         val origin = "${parsed.scheme.ifBlank { "https" }}://${parsed.host}"
         return if (location.startsWith("/")) {

@@ -21,6 +21,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import ru.mesh.expressive.data.local.SessionManager
+import ru.mesh.expressive.data.local.SessionRefreshGate
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.uuid.ExperimentalUuidApi
@@ -341,26 +342,34 @@ class GosuslugiAuthManager(
         }
     }
 
-    suspend fun refreshSession(forceEsiaRefresh: Boolean = false): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun refreshSession(forceEsiaRefresh: Boolean = false): Result<String> =
+        refreshSession(sessionManager.refreshes.begin(), forceEsiaRefresh)
+
+    internal suspend fun refreshSession(
+        attempt: SessionRefreshGate.Attempt,
+        forceEsiaRefresh: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
         try {
+            attempt.ensureCurrent()
             val accessToken = sessionManager.epguAccessToken?.takeIf { it.isNotBlank() }
                 ?: return@withContext Result.failure(IllegalStateException("Отсутствует epguAccessToken для обновления сессии"))
             val userId = sessionManager.epguUserId?.takeIf { it.isNotBlank() }
-                ?: extractOidFromJwt(accessToken)?.also { sessionManager.epguUserId = it }
+                ?: extractOidFromJwt(accessToken)?.also { attempt.publish { sessionManager.epguUserId = it } }
                 ?: return@withContext Result.failure(IllegalStateException("Отсутствует epguUserId для обновления сессии"))
             val deviceId = sessionManager.epguDeviceId?.takeIf { it.isNotBlank() }
-                ?: Uuid.random().toString().also { sessionManager.epguDeviceId = it }
+                ?: Uuid.random().toString().also { attempt.publish { sessionManager.epguDeviceId = it } }
             val entToken = sessionManager.epguEntToken?.takeIf { it.isNotBlank() }
-                ?: buildEntToken(deviceId).also { sessionManager.epguEntToken = it }
+                ?: buildEntToken(deviceId).also { attempt.publish { sessionManager.epguEntToken = it } }
 
             val refreshToken = sessionManager.epguRefreshToken?.takeIf { it.isNotBlank() }
             if (forceEsiaRefresh && refreshToken != null) {
-                val refreshed = refreshEsiaAndCreateSession(userId, refreshToken, deviceId, entToken)
+                val refreshed = refreshEsiaAndCreateSession(attempt, userId, refreshToken, deviceId, entToken)
                 if (refreshed != null) {
                     return@withContext Result.success(refreshed)
                 }
             }
 
+            attempt.ensureCurrent()
             val vendor = "Android"
             val reqObj = CreateSessionRequest(
                 userId = userId,
@@ -382,16 +391,18 @@ class GosuslugiAuthManager(
                     ?: return@withContext Result.failure(IllegalStateException("Сервер не вернул новый sessionId"))
                 val newAccessToken = parsed.accessToken?.takeIf { it.isNotBlank() } ?: accessToken
 
-                sessionManager.epguSessionId = newSessionId
-                sessionManager.epguAccessToken = newAccessToken
-                sessionManager.authToken = newAccessToken
+                attempt.publish {
+                    sessionManager.epguSessionId = newSessionId
+                    sessionManager.epguAccessToken = newAccessToken
+                    sessionManager.authToken = newAccessToken
+                }
 
                 return@withContext Result.success(newAccessToken)
             }
 
             val errCode = response.status.value
             if ((errCode == 401 || errCode == 403 || errCode == 400) && refreshToken != null) {
-                val refreshed = refreshEsiaAndCreateSession(userId, refreshToken, deviceId, entToken)
+                val refreshed = refreshEsiaAndCreateSession(attempt, userId, refreshToken, deviceId, entToken)
                 if (refreshed != null) {
                     return@withContext Result.success(refreshed)
                 }
@@ -401,17 +412,20 @@ class GosuslugiAuthManager(
                 IllegalStateException("Ошибка обновления сессии Госуслуг: HTTP $errCode $respJson")
             )
         } catch (e: Exception) {
+            attempt.ensureCurrent()
             Result.failure(e)
         }
     }
 
     private suspend fun refreshEsiaAndCreateSession(
+        attempt: SessionRefreshGate.Attempt,
         userId: String,
         refreshToken: String,
         deviceId: String,
         entToken: String
     ): String? {
         return try {
+            attempt.ensureCurrent()
             val clientSecret = sessionManager.epguClientSecret ?: return null
             val timeMarker = sessionManager.epguTimeMarker ?: return null
             val state = sessionManager.epguRefreshState ?: Uuid.random().toString()
@@ -435,6 +449,7 @@ class GosuslugiAuthManager(
             }
             if (!resp.status.isSuccess()) return null
             val esiaTokens = meshJson.decodeFromString<EsiaTokenResponse>(resp.bodyAsText())
+            attempt.ensureCurrent()
             val saveReq = SaveTokensRequest(
                 id = deviceId,
                 userId = esiaTokens.oid?.takeIf { it.isNotBlank() } ?: userId,
@@ -454,15 +469,18 @@ class GosuslugiAuthManager(
             val parsed = meshJson.decodeFromString<EpguSessionResponse>(saveResp.bodyAsText())
             val newSessionId = parsed.sessionId ?: return null
             val newAccess = parsed.accessToken?.takeIf { it.isNotBlank() } ?: esiaTokens.accessToken
-            sessionManager.epguSessionId = newSessionId
-            sessionManager.epguAccessToken = newAccess
-            if (!esiaTokens.refreshToken.isNullOrBlank()) {
-                sessionManager.epguRefreshToken = esiaTokens.refreshToken
+            attempt.publish {
+                sessionManager.epguSessionId = newSessionId
+                sessionManager.epguAccessToken = newAccess
+                if (!esiaTokens.refreshToken.isNullOrBlank()) {
+                    sessionManager.epguRefreshToken = esiaTokens.refreshToken
+                }
+                sessionManager.epguRefreshState = state
+                sessionManager.authToken = newAccess
             }
-            sessionManager.epguRefreshState = state
-            sessionManager.authToken = newAccess
             newAccess
         } catch (_: Exception) {
+            attempt.ensureCurrent()
             null
         }
     }

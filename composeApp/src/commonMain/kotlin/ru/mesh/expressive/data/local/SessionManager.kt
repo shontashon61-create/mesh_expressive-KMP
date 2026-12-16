@@ -36,6 +36,8 @@ import ru.mesh.expressive.data.remote.meshJson
 class SessionManager(
     private val settings: Settings = Settings()
 ) {
+    internal val refreshes = SessionRefreshGate()
+
     init {
         RegionRegistry.setActiveRegion(selectedRegionId, customRegionUrl)
         RegionRegistry.setCollegeRoleId(collegeRoleId)
@@ -347,6 +349,10 @@ class SessionManager(
         settings.remove("selected_child_id")
         settings.remove("is_parent_account")
         settings.remove("cached_children_list")
+        settings.remove("epgu_student_id")
+        settings.remove("epgu_mdm_id")
+        settings.remove("epgu_role")
+        settings.remove("epgu_is_college")
         RegionRegistry.setCollegeRoleId("32")
     }
 
@@ -453,6 +459,33 @@ class SessionManager(
         get() = settings.getString("start_tab", "DASHBOARD")
         set(value) = settings.putString("start_tab", value)
 
+    var homeworkTabsOrder: List<String>
+        get() {
+            val raw = settings.getString("homework_tabs_order", "")
+            val parsed = raw.split("|").map { it.trim() }.filter { it in DEFAULT_HOMEWORK_TABS }.distinct()
+            val missing = DEFAULT_HOMEWORK_TABS.filterNot { it in parsed }
+            return if (parsed.isEmpty()) DEFAULT_HOMEWORK_TABS else parsed + missing
+        }
+        set(value) {
+            val cleaned = value.filter { it in DEFAULT_HOMEWORK_TABS }.distinct()
+            val missing = DEFAULT_HOMEWORK_TABS.filterNot { it in cleaned }
+            settings.putString("homework_tabs_order", (cleaned + missing).joinToString("|"))
+        }
+
+    var homeworkDefaultTab: String
+        get() {
+            val saved = settings.getString("homework_default_tab", "На завтра")
+            return if (saved in DEFAULT_HOMEWORK_TABS) saved else "На завтра"
+        }
+        set(value) {
+            val normalized = if (value in DEFAULT_HOMEWORK_TABS) value else "На завтра"
+            settings.putString("homework_default_tab", normalized)
+        }
+
+    var customDisplayName: String
+        get() = settings.getString("custom_display_name", "")
+        set(value) = settings.putString("custom_display_name", value.trim())
+
     var hapticFeedbackEnabled: Boolean
         get() = settings.getBoolean("haptic_feedback_enabled", true)
         set(value) = settings.putBoolean("haptic_feedback_enabled", value)
@@ -460,6 +493,24 @@ class SessionManager(
     var hideCompletedHomework: Boolean
         get() = settings.getBoolean("hide_completed_homework", false)
         set(value) = settings.putBoolean("hide_completed_homework", value)
+
+    var privacyModeConfig: ru.mesh.expressive.data.model.PrivacyModeConfig
+        get() = ru.mesh.expressive.data.model.PrivacyModeConfig(
+            isEnabled = settings.getBoolean("privacy_mode_enabled", false),
+            hideName = settings.getBoolean("privacy_hide_name", true),
+            hideSchool = settings.getBoolean("privacy_hide_school", true),
+            hideLessons = settings.getBoolean("privacy_hide_lessons", false),
+            hideHomework = settings.getBoolean("privacy_hide_homework", false),
+            hideMarks = settings.getBoolean("privacy_hide_marks", false)
+        )
+        set(value) {
+            settings.putBoolean("privacy_mode_enabled", value.isEnabled)
+            settings.putBoolean("privacy_hide_name", value.hideName)
+            settings.putBoolean("privacy_hide_school", value.hideSchool)
+            settings.putBoolean("privacy_hide_lessons", value.hideLessons)
+            settings.putBoolean("privacy_hide_homework", value.hideHomework)
+            settings.putBoolean("privacy_hide_marks", value.hideMarks)
+        }
 
     var themeMode: String
         get() = settings.getString("theme_mode", "SYSTEM")
@@ -980,5 +1031,9 @@ class SessionManager(
 
     fun clear() {
         settings.clear()
+    }
+
+    companion object {
+        val DEFAULT_HOMEWORK_TABS = listOf("На сегодня", "На завтра", "Все", "Прошлые", "Активные", "с ЦДЗ")
     }
 }

@@ -169,8 +169,22 @@ class MeshMainViewModel(
     private val _startTab = MutableStateFlow(sessionManager.startTab)
     val startTab: StateFlow<String> = _startTab.asStateFlow()
 
+    private val _homeworkTabsOrder = MutableStateFlow(sessionManager.homeworkTabsOrder)
+    val homeworkTabsOrder: StateFlow<List<String>> = _homeworkTabsOrder.asStateFlow()
+
+    private val _homeworkDefaultTab = MutableStateFlow(sessionManager.homeworkDefaultTab)
+    val homeworkDefaultTab: StateFlow<String> = _homeworkDefaultTab.asStateFlow()
+
+    private val _customDisplayName = MutableStateFlow(sessionManager.customDisplayName).also {
+        ru.mesh.expressive.util.ProfileNameFormatter.customDisplayNameOverride = it.value
+    }
+    val customDisplayName: StateFlow<String> = _customDisplayName.asStateFlow()
+
     private val _hapticFeedbackEnabled = MutableStateFlow(sessionManager.hapticFeedbackEnabled)
     val hapticFeedbackEnabled: StateFlow<Boolean> = _hapticFeedbackEnabled.asStateFlow()
+
+    private val _privacyMode = MutableStateFlow(sessionManager.privacyModeConfig)
+    val privacyMode: StateFlow<ru.mesh.expressive.data.model.PrivacyModeConfig> = _privacyMode.asStateFlow()
 
     private val gitHubUpdateManager = GitHubUpdateManager()
 
@@ -911,25 +925,11 @@ class MeshMainViewModel(
         saveAuthToken(token)
     }
 
-    private fun tryCookieRefreshOrFail() {
-        val raw = sessionManager.authCookies
-        if (raw.isNullOrBlank()) {
-            onTokenRefreshFailed()
-            return
-        }
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val jar = CookieRefresh.parseJar(raw)
-                    CookieRefresh.refresh(jar)
-                }.getOrNull()
-            }
-            if (result != null) {
-                sessionManager.authCookies = CookieRefresh.jarToJson(result.jar)
-                onTokenRefreshSuccess(result.token)
-            } else {
-                onTokenRefreshFailed()
-            }
+    // Keep fallback work in the same cancellable job as the primary refresh.
+    private suspend fun tryCookieRefresh(): CookieRefresh.Result? {
+        val raw = sessionManager.authCookies?.takeIf { it.isNotBlank() } ?: return null
+        return withContext(Dispatchers.IO) {
+            runCatching { CookieRefresh.refresh(CookieRefresh.parseJar(raw)) }.getOrNull()
         }
     }
 
@@ -948,24 +948,35 @@ class MeshMainViewModel(
     private var consecutivePostRefresh401Count: Int = 0
 
     fun triggerTokenRefresh() {
-        if (!sessionManager.isLoggedIn || _isTokenRefreshing.value) return
-        _isTokenRefreshing.value = true
-        _isTokenRefreshOverlayDismissed.value = false
-        viewModelScope.launch {
-            val res = if (selectedRegion.value.isGosuslugiProvider) {
-                gosuslugiAuthManager.refreshSession()
-            } else {
-                oauthManager.refreshTokens()
+        if (!sessionManager.isLoggedIn) return
+        sessionManager.refreshes.launchOnce(viewModelScope) { attempt ->
+            attempt.publish {
+                _isTokenRefreshing.value = true
+                _isTokenRefreshOverlayDismissed.value = false
             }
-            res.onSuccess { newToken ->
-                val safeToken = newToken?.takeIf { it.isNotBlank() }
-                if (safeToken != null) {
-                    onTokenRefreshSuccess(safeToken)
-                } else {
-                    tryCookieRefreshOrFail()
+            val result = if (selectedRegion.value.isGosuslugiProvider) {
+                gosuslugiAuthManager.refreshSession(attempt)
+            } else {
+                oauthManager.refreshTokens(attempt)
+            }
+            attempt.ensureCurrent()
+            val renewed = !result.getOrNull().isNullOrBlank()
+            val fallback = if (renewed) null else tryCookieRefresh()
+            attempt.publish {
+                // A successful primary refresh already persisted its result in the manager.
+                if (fallback != null) {
+                    sessionManager.authCookies = CookieRefresh.jarToJson(fallback.jar)
+                    sessionManager.authToken = fallback.token
                 }
-            }.onFailure {
-                tryCookieRefreshOrFail()
+                _isTokenRefreshing.value = false
+                _isTokenRefreshOverlayDismissed.value = false
+                if (renewed || fallback != null) {
+                    lastAutoRefreshSuccessMs = Clock.System.now().toEpochMilliseconds()
+                    refreshData()
+                } else {
+                    _showReAuthDialog.value = true
+                    repository.loadCachedData()
+                }
             }
         }
     }
@@ -980,19 +991,12 @@ class MeshMainViewModel(
         repository.loadCachedData()
     }
 
-    fun onTokenRefreshSuccess(newToken: String) {
-        lastAutoRefreshSuccessMs = Clock.System.now().toEpochMilliseconds()
+    private fun resetTokenRefreshUi() {
+        lastAutoRefreshSuccessMs = 0L
+        consecutivePostRefresh401Count = 0
         _isTokenRefreshing.value = false
         _isTokenRefreshOverlayDismissed.value = false
-        sessionManager.authToken = newToken
-        refreshData()
-    }
-
-    fun onTokenRefreshFailed() {
-        _isTokenRefreshing.value = false
-        _isTokenRefreshOverlayDismissed.value = false
-        _showReAuthDialog.value = true
-        repository.loadCachedData()
+        _showReAuthDialog.value = false
     }
 
     fun dismissReAuthDialog() {
@@ -1009,11 +1013,15 @@ class MeshMainViewModel(
         }
         viewModelScope.launch {
             OAuthRedirectBus.redirects.collect { redirectUrl ->
-                handleAuthDeepLink(redirectUrl)
+                if (!handleAuthDeepLink(redirectUrl) && _isOAuthLoading.value) {
+                    _isOAuthLoading.value = false
+                    _oAuthError.value = "Не удалось подтвердить сессию авторизации. Попробуйте войти снова."
+                }
             }
         }
         viewModelScope.launch {
             repository.unauthorizedEvent.collect {
+                if (!sessionManager.refreshes.accepting || !sessionManager.isLoggedIn) return@collect
                 val now = Clock.System.now().toEpochMilliseconds()
                 if (now - lastAutoRefreshSuccessMs < 60_000L) {
                     consecutivePostRefresh401Count++
@@ -1539,6 +1547,36 @@ class MeshMainViewModel(
         _startTab.value = tabName
     }
 
+    fun setHomeworkTabsOrder(order: List<String>) {
+        sessionManager.homeworkTabsOrder = order
+        _homeworkTabsOrder.value = sessionManager.homeworkTabsOrder
+    }
+
+    fun moveHomeworkTab(index: Int, delta: Int) {
+        val current = _homeworkTabsOrder.value.toMutableList()
+        val target = index + delta
+        if (index !in current.indices || target !in current.indices) return
+        val item = current.removeAt(index)
+        current.add(target, item)
+        setHomeworkTabsOrder(current)
+    }
+
+    fun resetHomeworkTabsOrder() {
+        setHomeworkTabsOrder(SessionManager.DEFAULT_HOMEWORK_TABS)
+    }
+
+    fun setHomeworkDefaultTab(tab: String) {
+        sessionManager.homeworkDefaultTab = tab
+        _homeworkDefaultTab.value = sessionManager.homeworkDefaultTab
+    }
+
+    fun setCustomDisplayName(name: String) {
+        val trimmed = name.trim()
+        sessionManager.customDisplayName = trimmed
+        ru.mesh.expressive.util.ProfileNameFormatter.customDisplayNameOverride = trimmed
+        _customDisplayName.value = trimmed
+    }
+
     fun toggleHapticFeedback(enabled: Boolean) {
         sessionManager.hapticFeedbackEnabled = enabled
         _hapticFeedbackEnabled.value = enabled
@@ -1665,6 +1703,31 @@ class MeshMainViewModel(
         val clamped = blur.coerceIn(0f, 50f)
         sessionManager.wallpaperBlur = clamped
         _wallpaperBlur.value = clamped
+    }
+
+    private fun updatePrivacyMode(transform: (ru.mesh.expressive.data.model.PrivacyModeConfig) -> ru.mesh.expressive.data.model.PrivacyModeConfig) {
+        val next = transform(_privacyMode.value)
+        sessionManager.privacyModeConfig = next
+        _privacyMode.value = next
+    }
+
+    fun setPrivacyModeEnabled(enabled: Boolean) {
+        updatePrivacyMode { it.withEnabled(enabled) }
+    }
+
+    fun disablePrivacyMode() {
+        updatePrivacyMode { it.withEnabled(false) }
+    }
+
+    fun setPrivacyCategory(
+        category: ru.mesh.expressive.data.model.PrivacyMaskCategory,
+        hidden: Boolean
+    ) {
+        updatePrivacyMode { it.withCategory(category, hidden) }
+    }
+
+    fun applyPrivacyPreset(preset: ru.mesh.expressive.data.model.PrivacyPreset) {
+        updatePrivacyMode { it.withPreset(preset) }
     }
 
     fun toggleTranslucentCards(enabled: Boolean) {
@@ -2298,6 +2361,7 @@ class MeshMainViewModel(
     }
 
     fun saveAuthToken(token: String) {
+        resetTokenRefreshUi()
         if (sessionManager.authToken != token) {
             clearProfileUi()
             tabHistory.clear()
@@ -2392,6 +2456,7 @@ class MeshMainViewModel(
     }
 
     private fun showSignedOutScreen() {
+        resetTokenRefreshUi()
         clearProfileUi()
         tabHistory.clear()
         _currentTab.value = MainTab.AUTH
@@ -2400,7 +2465,7 @@ class MeshMainViewModel(
 
     fun clearCache() {
         resetOAuthState()
-        viewModelScope.launch {
+        viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             platformClearWebCookies()
             repository.logout()
             sessionManager.clear()
@@ -2749,7 +2814,12 @@ class MeshMainViewModel(
                     val detailed = repository.fetchLessonDetails(lessonId)
                     if (detailed != null) {
                         fetchedFromServer = true
-                        resolvedFiles = detailed.fileMaterials
+                        resolvedFiles = detailed.fileMaterials.filterNot { mat ->
+                            mat.isLessonMaterial && ru.mesh.expressive.data.repository.isExplicitDigitalTest(
+                                type = null,
+                                typeName = mat.typeName
+                            )
+                        }
                         if (detailed.testMaterials.isNotEmpty()) resolvedTests = detailed.testMaterials
                     }
                 }
@@ -3230,9 +3300,11 @@ class MeshMainViewModel(
             val resolvedUrl = repository.resolveTestLaunchUrl(url, homeworkEntryId, materialUuid, lessonId)
             if (!isCurrent()) return@launch
             val effectiveUrl = resolvedUrl.ifBlank { url }
-            val derivedPage = ru.mesh.expressive.data.repository.CdzSolveClient.derivePageUrl(effectiveUrl)
-            val inspectionUrl = derivedPage ?: effectiveUrl
-            val isChallenge = ru.mesh.expressive.data.repository.CdzSolveClient.challengeOf(inspectionUrl) != null
+            val nativeTargetUrl = ru.mesh.expressive.data.repository.CdzSolveClient.nativeChallengePage(effectiveUrl)
+            val inspectionUrl = nativeTargetUrl
+                ?: ru.mesh.expressive.data.repository.CdzSolveClient.derivePageUrl(effectiveUrl)
+                ?: effectiveUrl
+            val isChallenge = nativeTargetUrl != null
             val isFizikon = ru.mesh.expressive.data.repository.CdzFizikonClient.isFizikonUrl(inspectionUrl)
             if (!isChallenge && !isFizikon) {
                 _activeTestExecutionTitle.value = title
@@ -3242,7 +3314,7 @@ class MeshMainViewModel(
                     !RegionRegistry.currentRegion.isGosuslugiProvider &&
                     !url.contains("gosuslugi.ru", ignoreCase = true)
                 _activeCdzSolve.value = CdzSolveLaunch(
-                    url = effectiveUrl,
+                    url = nativeTargetUrl ?: effectiveUrl,
                     title = title,
                     nonce = nonce,
                     // Use this launch's original material, not the most recently opened test.

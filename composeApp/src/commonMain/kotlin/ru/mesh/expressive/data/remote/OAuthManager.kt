@@ -25,6 +25,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import ru.mesh.expressive.data.local.SessionManager
+import ru.mesh.expressive.data.local.SessionRefreshGate
 import ru.mesh.expressive.data.local.TokenUtils
 import ru.mesh.expressive.util.RegionDiagnosticsLog
 import kotlin.io.encoding.Base64
@@ -176,8 +177,16 @@ class OAuthManager(
         isCollege: Boolean = sessionManager.getActiveRegion().isCollege,
         checkTtl: Boolean = false,
         forceReRegister: Boolean = false
+    ): Pair<String, String> = getOrRegisterClient(isCollege, checkTtl, forceReRegister, null)
+
+    private suspend fun getOrRegisterClient(
+        isCollege: Boolean,
+        checkTtl: Boolean,
+        forceReRegister: Boolean,
+        refresh: SessionRefreshGate.Attempt?
     ): Pair<String, String> = withContext(Dispatchers.IO) {
         registerMutex.withLock {
+            refresh?.ensureCurrent()
             val currentDeviceType = getDeviceTypeForOAuth()
             val existingClientId = if (isCollege) sessionManager.oauthClientIdPo else sessionManager.oauthClientId
             val existingClientSecret = if (isCollege) sessionManager.oauthClientSecretPo else sessionManager.oauthClientSecret
@@ -225,17 +234,20 @@ class OAuthManager(
                 throw IllegalStateException("Пустой ответ от сервера регистрации")
             }
             val parsed = meshJson.decodeFromString<RegisterResponse>(respBody)
-            if (isCollege) {
-                sessionManager.oauthClientIdPo = parsed.clientId
-                sessionManager.oauthClientSecretPo = parsed.clientSecret
-                sessionManager.oauthClientRegisteredAtPo = now
-                sessionManager.oauthClientDeviceTypePo = currentDeviceType
-            } else {
-                sessionManager.oauthClientId = parsed.clientId
-                sessionManager.oauthClientSecret = parsed.clientSecret
-                sessionManager.oauthClientRegisteredAt = now
-                sessionManager.oauthClientDeviceType = currentDeviceType
+            val saveClient = {
+                if (isCollege) {
+                    sessionManager.oauthClientIdPo = parsed.clientId
+                    sessionManager.oauthClientSecretPo = parsed.clientSecret
+                    sessionManager.oauthClientRegisteredAtPo = now
+                    sessionManager.oauthClientDeviceTypePo = currentDeviceType
+                } else {
+                    sessionManager.oauthClientId = parsed.clientId
+                    sessionManager.oauthClientSecret = parsed.clientSecret
+                    sessionManager.oauthClientRegisteredAt = now
+                    sessionManager.oauthClientDeviceType = currentDeviceType
+                }
             }
+            if (refresh == null) saveClient() else refresh.publish(saveClient)
             Pair(parsed.clientId, parsed.clientSecret)
         }
     }
@@ -308,6 +320,10 @@ class OAuthManager(
         try {
             val uri = ParsedUrl.parse(uriString)
             RegionDiagnosticsLog.log("OAUTH", "step=1/3 redirect received: ${uri.scheme}://${uri.host}")
+            val region = sessionManager.getActiveRegion()
+            val isRegionalRedirect = uri.host == "authRegionRedirect" ||
+                uri.host == "oauth2redirect-region" ||
+                !region.usesMosRuOAuth
             val state = uri.getQueryParameter("state")?.takeIf { it.isNotBlank() }
             val attempt = withContext(Dispatchers.Main) {
                 if (attemptGeneration != null && sessionManager.oauthAttemptGeneration != attemptGeneration) {
@@ -343,11 +359,6 @@ class OAuthManager(
                     RegionDiagnosticsLog.log("OAUTH_REDIRECT", "Missing 'code' param on redirect: ${uri.scheme}://${uri.host}")
                     return@withContext Result.failure(IllegalArgumentException("Параметр 'code' отсутствует в ссылке возврата"))
                 }
-
-            val region = sessionManager.getActiveRegion()
-            val isRegionalRedirect = uri.host == "authRegionRedirect" ||
-                uri.host == "oauth2redirect-region" ||
-                !region.usesMosRuOAuth
 
             if (isRegionalRedirect) {
                 val tokenUrl = "${region.apiSchoolUrl.trimEnd('/')}/v3/auth/token" +
@@ -494,9 +505,12 @@ class OAuthManager(
         }
     }
 
-    suspend fun refreshTokens(): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun refreshTokens(): Result<String> = refreshTokens(sessionManager.refreshes.begin())
+
+    internal suspend fun refreshTokens(attempt: SessionRefreshGate.Attempt): Result<String> = withContext(Dispatchers.IO) {
         refreshMutex.withLock {
             try {
+                attempt.ensureCurrent()
                 val region = sessionManager.getActiveRegion()
                 val refreshUrl = "${region.apiSchoolUrl.trimEnd('/')}/v3/token/refresh"
 
@@ -512,9 +526,11 @@ class OAuthManager(
                     if (response.status.isSuccess()) {
                         val (parsedToken, parsedRefresh, _) = parseMeshAuthJson(body)
                         if (!parsedToken.isNullOrBlank()) {
-                            sessionManager.authToken = parsedToken
-                            if (!parsedRefresh.isNullOrBlank()) {
-                                sessionManager.meshRefreshToken = parsedRefresh
+                            attempt.publish {
+                                sessionManager.authToken = parsedToken
+                                if (!parsedRefresh.isNullOrBlank()) {
+                                    sessionManager.meshRefreshToken = parsedRefresh
+                                }
                             }
                             return@withLock Result.success(parsedToken)
                         }
@@ -524,11 +540,12 @@ class OAuthManager(
                             "v3/token/refresh -> HTTP ${response.status.value} ${body.take(160)}"
                         )
                         if (response.status.value in listOf(400, 401, 403)) {
-                            sessionManager.meshRefreshToken = null
+                            attempt.publish { sessionManager.meshRefreshToken = null }
                         }
                     }
                 }
 
+                attempt.ensureCurrent()
                 val mosRefresh = sessionManager.mosRefreshToken
                 if (!mosRefresh.isNullOrBlank()) {
                     val clientOrder = listOf(
@@ -537,7 +554,10 @@ class OAuthManager(
                     ).distinct()
                     var clearedByAuthRejection = false
                     for (clientIsCollege in clientOrder) {
-                        val (clientId, clientSecret) = getOrRegisterClient(clientIsCollege)
+                        val (clientId, clientSecret) = getOrRegisterClient(
+                            clientIsCollege, checkTtl = false, forceReRegister = false, refresh = attempt
+                        )
+                        attempt.ensureCurrent()
                         val basicCredentials = Base64.Default.encode("$clientId:$clientSecret".encodeToByteArray())
 
                         val tokenResponse = httpClient.submitForm(
@@ -554,10 +574,12 @@ class OAuthManager(
                         val mosTokenJson = tokenResponse.bodyAsText()
                         if (tokenResponse.status.isSuccess()) {
                             val mosTokens = meshJson.decodeFromString<MosTokenResponse>(mosTokenJson)
-                            sessionManager.oauthClientScopeIsCollege = clientIsCollege
-                            sessionManager.mosAccessToken = mosTokens.accessToken
-                            if (!mosTokens.refreshToken.isNullOrBlank()) {
-                                sessionManager.mosRefreshToken = mosTokens.refreshToken
+                            attempt.publish {
+                                sessionManager.oauthClientScopeIsCollege = clientIsCollege
+                                sessionManager.mosAccessToken = mosTokens.accessToken
+                                if (!mosTokens.refreshToken.isNullOrBlank()) {
+                                    sessionManager.mosRefreshToken = mosTokens.refreshToken
+                                }
                             }
 
                             val meshRequestBody = MeshAuthRequest(
@@ -571,9 +593,11 @@ class OAuthManager(
                             if (meshResponse.status.isSuccess()) {
                                 val (meshToken, meshRefreshToken, _) = parseMeshAuthJson(meshRespJson)
                                 if (!meshToken.isNullOrBlank()) {
-                                    sessionManager.authToken = meshToken
-                                    if (!meshRefreshToken.isNullOrBlank()) {
-                                        sessionManager.meshRefreshToken = meshRefreshToken
+                                    attempt.publish {
+                                        sessionManager.authToken = meshToken
+                                        if (!meshRefreshToken.isNullOrBlank()) {
+                                            sessionManager.meshRefreshToken = meshRefreshToken
+                                        }
                                     }
                                     return@withLock Result.success(meshToken)
                                 }
@@ -591,31 +615,34 @@ class OAuthManager(
                             if (mosTokenJson.contains("invalid_client", ignoreCase = true) ||
                                 mosTokenJson.contains("unauthorized_client", ignoreCase = true)
                             ) {
-                                if (clientIsCollege) {
-                                    sessionManager.oauthClientIdPo = null
-                                    sessionManager.oauthClientSecretPo = null
-                                } else {
-                                    sessionManager.oauthClientId = null
-                                    sessionManager.oauthClientSecret = null
+                                attempt.publish {
+                                    if (clientIsCollege) {
+                                        sessionManager.oauthClientIdPo = null
+                                        sessionManager.oauthClientSecretPo = null
+                                    } else {
+                                        sessionManager.oauthClientId = null
+                                        sessionManager.oauthClientSecret = null
+                                    }
                                 }
                                 shouldTryOtherClient = true
                             } else if (tokenResponse.status.value == 400 && mosTokenJson.contains("invalid_grant", ignoreCase = true)) {
                                 shouldTryOtherClient = true
                                 clearedByAuthRejection = true
                             } else if (tokenResponse.status.value in listOf(400, 401, 403)) {
-                                sessionManager.mosRefreshToken = null
+                                attempt.publish { sessionManager.mosRefreshToken = null }
                                 clearedByAuthRejection = true
                             }
                         }
                         if (!shouldTryOtherClient) break
                     }
                     if (clearedByAuthRejection) {
-                        sessionManager.mosRefreshToken = null
+                        attempt.publish { sessionManager.mosRefreshToken = null }
                     }
                 }
 
                 Result.failure(IllegalStateException("Не удалось обновить токен в фоне"))
             } catch (e: Exception) {
+                attempt.ensureCurrent()
                 Result.failure(e)
             }
         }

@@ -57,7 +57,10 @@ import ru.mesh.expressive.ui.components.computeNextSchoolDayInfo
 import ru.mesh.expressive.ui.components.expressiveBounceClick
 import ru.mesh.expressive.ui.components.formatRussianTasksRemaining
 import ru.mesh.expressive.ui.components.formatWeightSuperscript
+import androidx.compose.foundation.combinedClickable
+import ru.mesh.expressive.ui.components.LocalOpenPrivacyModeSheet
 import ru.mesh.expressive.ui.components.matchesNextSchoolDay
+import ru.mesh.expressive.ui.components.privacyCategoryBlur
 import kotlinx.datetime.Clock
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.TimeZone
@@ -819,6 +822,7 @@ fun DashboardContent(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DashboardBlockItemContent(
     block: DashboardBlockType,
@@ -854,6 +858,8 @@ private fun DashboardBlockItemContent(
 ) {
     when (block) {
         DashboardBlockType.PROFILE_HEADER -> {
+            val openPrivacySheet = LocalOpenPrivacyModeSheet.current
+            val profileHaptic = LocalHapticFeedback.current
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = ExpressiveHeroShape,
@@ -872,6 +878,11 @@ private fun DashboardBlockItemContent(
                         modifier = Modifier
                             .size(64.dp)
                             .clip(M3Cookie7Shape(7))
+                            .privacyCategoryBlur(
+                                category = PrivacyMaskCategory.NAME,
+                                shape = M3Cookie7Shape(7),
+                                blurRadius = 10.dp
+                            )
                             .background(MaterialTheme.colorScheme.primary),
                         contentAlignment = Alignment.Center
                     ) {
@@ -908,7 +919,21 @@ private fun DashboardBlockItemContent(
                             },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
-                            color = if (display.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer
+                            color = if (display.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .combinedClickable(
+                                    onClick = {},
+                                    onDoubleClick = {
+                                        profileHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        openPrivacySheet()
+                                    }
+                                )
+                                .privacyCategoryBlur(
+                                    category = PrivacyMaskCategory.NAME,
+                                    shape = RoundedCornerShape(8.dp),
+                                    blurRadius = 10.dp
+                                )
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         if (profile.className.isNotBlank() || profile.schoolName.isNotBlank()) {
@@ -916,7 +941,12 @@ private fun DashboardBlockItemContent(
                                 if (profile.className.isNotBlank()) {
                                     Surface(
                                         shape = PillShape,
-                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+                                        modifier = Modifier.privacyCategoryBlur(
+                                            category = PrivacyMaskCategory.SCHOOL,
+                                            shape = PillShape,
+                                            blurRadius = 9.dp
+                                        )
                                     ) {
                                         Text(
                                             text = profile.className,
@@ -934,7 +964,12 @@ private fun DashboardBlockItemContent(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.privacyCategoryBlur(
+                                            category = PrivacyMaskCategory.SCHOOL,
+                                            shape = RoundedCornerShape(6.dp),
+                                            blurRadius = 9.dp
+                                        )
                                     )
                                 }
                             }
@@ -996,7 +1031,12 @@ private fun DashboardBlockItemContent(
                         text = if (activeGpa > 0.0) formatDecimal(activeGpa, 2) else "—",
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
-                        color = if (activeGpa > 0.0) ScoreGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (activeGpa > 0.0) ScoreGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.privacyCategoryBlur(
+                            category = PrivacyMaskCategory.MARKS,
+                            shape = RoundedCornerShape(10.dp),
+                            blurRadius = 10.dp
+                        )
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
@@ -1529,6 +1569,11 @@ fun LessonCard(
                                 modifier = Modifier
                                     .weight(1f)
                                     .padding(end = 8.dp)
+                                    .privacyCategoryBlur(
+                                        category = PrivacyMaskCategory.LESSONS,
+                                        shape = RoundedCornerShape(6.dp),
+                                        blurRadius = 9.dp
+                                    )
                             )
 
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1556,7 +1601,13 @@ fun LessonCard(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .privacyCategoryBlur(
+                                        category = PrivacyMaskCategory.LESSONS,
+                                        shape = RoundedCornerShape(6.dp),
+                                        blurRadius = 8.dp
+                                    )
                             )
                             if (lesson.isMergedPair) {
                                 Surface(
@@ -1601,7 +1652,13 @@ fun LessonCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(start = 36.dp)
+                        modifier = Modifier
+                            .padding(start = 36.dp)
+                            .privacyCategoryBlur(
+                                category = PrivacyMaskCategory.HOMEWORK,
+                                shape = RoundedCornerShape(6.dp),
+                                blurRadius = 9.dp
+                            )
                     )
                 }
             }
@@ -1690,7 +1747,12 @@ fun LessonCard(
                             text = timeAndRoom,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.privacyCategoryBlur(
+                                category = PrivacyMaskCategory.LESSONS,
+                                shape = RoundedCornerShape(6.dp),
+                                blurRadius = 8.dp
+                            )
                         )
                     }
 
@@ -1708,7 +1770,13 @@ fun LessonCard(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f, fill = false)
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .privacyCategoryBlur(
+                                category = PrivacyMaskCategory.LESSONS,
+                                shape = RoundedCornerShape(8.dp),
+                                blurRadius = 10.dp
+                            )
                     )
                     if (lesson.isMergedPair) {
                         Spacer(modifier = Modifier.width(8.dp))
@@ -1752,7 +1820,13 @@ fun LessonCard(
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .privacyCategoryBlur(
+                                category = PrivacyMaskCategory.HOMEWORK,
+                                shape = RoundedCornerShape(10.dp),
+                                blurRadius = 10.dp
+                            )
                     ) {
                         Row(
                             modifier = Modifier.padding(10.dp),

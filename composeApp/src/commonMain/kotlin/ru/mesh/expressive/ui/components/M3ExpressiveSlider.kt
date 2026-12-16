@@ -117,10 +117,10 @@ fun M3ExpressiveSlider(
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        down.consume()
-                        isDragging = true
-                        wasAtEdge = false
-                        lastStepIndex = -1
+                        val startX = down.position.x
+                        val startY = down.position.y
+                        val slop = viewConfiguration.touchSlop
+                        var dragStarted = false
 
                         fun updateFromX(x: Float) {
                             val rawF = ((x - currentEdgePad) / currentTrackWidth).coerceIn(0f, 1f)
@@ -145,17 +145,45 @@ fun M3ExpressiveSlider(
                         }
 
                         try {
-                            updateFromX(down.position.x)
                             while (true) {
-                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                                change.consume()
-                                if (!change.pressed) break
-                                updateFromX(change.position.x)
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    if (!dragStarted && !change.isConsumed) {
+                                        wasAtEdge = false
+                                        lastStepIndex = -1
+                                        updateFromX(change.position.x)
+                                        currentOnFinished?.invoke()
+                                    }
+                                    break
+                                }
+                                if (!dragStarted) {
+                                    if (change.isConsumed) break
+                                    val dx = kotlin.math.abs(change.position.x - startX)
+                                    val dy = kotlin.math.abs(change.position.y - startY)
+                                    if (dy > slop && dy > dx) {
+                                        break
+                                    }
+                                    if (dx > slop) {
+                                        dragStarted = true
+                                        isDragging = true
+                                        wasAtEdge = false
+                                        lastStepIndex = -1
+                                        change.consume()
+                                        updateFromX(change.position.x)
+                                    }
+                                } else {
+                                    change.consume()
+                                    updateFromX(change.position.x)
+                                }
+                            }
+
+                            if (dragStarted) {
+                                currentOnFinished?.invoke()
                             }
                         } finally {
                             isDragging = false
                         }
-                        currentOnFinished?.invoke()
                     }
                 }
         ) {

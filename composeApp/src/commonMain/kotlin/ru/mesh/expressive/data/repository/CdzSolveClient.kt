@@ -2,6 +2,8 @@ package ru.mesh.expressive.data.repository
 
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.http.URLBuilder
+import io.ktor.http.encodedPath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
@@ -14,6 +16,8 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import ru.mesh.expressive.data.local.CdzCookieJar
@@ -51,8 +55,7 @@ class CdzSolveClient private constructor(
         private const val UA =
             "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0"
 
-        private val CHALLENGE = Regex("/exam/challenge/([0-9]+)")
-
+        private val CHALLENGE = Regex("""(?:/webtests)?(?:/exam)?/challenge/([0-9]+)""")
         /** Достаёт UUID/страницу ЦДЗ из launcher-ссылки `activity_url`. */
         fun derivePageUrl(startUrl: String): String? {
             val query = startUrl.substringBefore('#').substringAfter('?', "")
@@ -73,19 +76,30 @@ class CdzSolveClient private constructor(
             return "$page$separator$rest$fragment"
         }
 
-        fun challengeOf(url: String): String? =
-            CHALLENGE.find(url)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        private fun trustedChallengeId(page: String): String? {
+            // The native client is explicitly tied to this service. A launcher
+            // may carry an encoded URL, but no redirect can expand this scope.
+            if (!page.startsWith("https://", ignoreCase = true)) return null
+            val url = runCatching { URLBuilder(page).build() }.getOrNull() ?: return null
+            if (url.protocol.name != "https" || url.host != "uchebnik.mos.ru" ||
+                url.port != 443 || url.user != null || url.password != null) return null
+            return CHALLENGE.matchEntire(url.encodedPath.trimEnd('/'))?.groupValues?.get(1)
+        }
+
+        fun challengeOf(url: String): String? = trustedChallengeId(url)
+
+        internal fun nativeChallengePage(startUrl: String): String? {
+            val trimmed = startUrl.trim()
+            val page = derivePageUrl(trimmed) ?: trimmed
+            return page.takeIf { trustedChallengeId(it) != null }
+        }
 
         suspend fun create(
             sessionManager: SessionManager,
             startUrl: String,
         ): CdzSolveClient {
-            val pageUrl = derivePageUrl(startUrl)
-                ?: startUrl.takeIf { challengeOf(it) != null }
+            val pageUrl = nativeChallengePage(startUrl)
                 ?: throw CdzSolveException("В ссылке запуска нет задания ЦДЗ.")
-            if (challengeOf(pageUrl) == null) {
-                throw CdzSolveException("В ссылке запуска нет задания ЦДЗ.")
-            }
             return CdzSolveClient(sessionManager, pageUrl)
         }
     }

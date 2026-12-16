@@ -37,16 +37,19 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
     val isAttachmentUploading by viewModel.isAttachmentUploading.collectAsState()
     val showToast = rememberPlatformToast()
     val clipboardManager = LocalClipboardManager.current
+    val privacy = LocalPrivacyMode.current
+    var revealed by remember(selectedHw?.id, privacy) { mutableStateOf(false) }
+    val hideHomework = privacy.shouldHideHomework && !revealed
 
     val hwEntryIdForUpload = selectedHw?.homeworkEntryStudentId
-    var pickingFor by remember(hwEntryIdForUpload) { mutableStateOf<Long?>(null) }
-    var pendingFile by remember(hwEntryIdForUpload) { mutableStateOf<PickedFile?>(null) }
+    var pickingFor by remember(hwEntryIdForUpload, hideHomework) { mutableStateOf<Long?>(null) }
+    var pendingFile by remember(hwEntryIdForUpload, hideHomework) { mutableStateOf<PickedFile?>(null) }
     val attachFileLauncher = rememberFilePickerLauncher { file ->
         val entry = pickingFor
         pickingFor = null
         if (entry != null && entry == hwEntryIdForUpload) pendingFile = file
     }
-    pendingFile?.let { file ->
+    pendingFile?.takeUnless { hideHomework }?.let { file ->
         val target = hwEntryIdForUpload ?: return@let
         AlertDialog(
             onDismissRequest = { pendingFile = null },
@@ -83,6 +86,10 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
                 }
             }
         ) {
+            if (hideHomework) {
+                HiddenHomeworkDetails(onReveal = { revealed = true })
+                return@PlatformModalBottomSheet
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -101,6 +108,11 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp)
             ) {
+                if (privacy.shouldHideHomework && revealed) {
+                    TextButton(onClick = { revealed = false }, modifier = Modifier.align(Alignment.End)) {
+                        Text("Скрыть задание")
+                    }
+                }
                 // Hero Header (M3 Expressive)
                 Surface(
                     shape = ExpressiveSheetCardShape,
@@ -644,5 +656,17 @@ fun HomeworkDetailBottomSheet(viewModel: MeshMainViewModel) {
                 }
             }
         }
+    }
+}
+
+
+@Composable
+internal fun HiddenHomeworkDetails(onReveal: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("Задание скрыто", style = MaterialTheme.typography.titleMedium)
+        TextButton(onClick = onReveal) { Text("Показать это задание") }
     }
 }

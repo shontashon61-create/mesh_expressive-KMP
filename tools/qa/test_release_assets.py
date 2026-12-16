@@ -1,5 +1,7 @@
 """Offline release regressions. Run with python tools/qa/test_release_assets.py."""
 import os
+import plistlib
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +17,19 @@ class ReleaseAssets(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def test_version_consistency_across_android_desktop_and_ios(self):
+        gradle = (ROOT / 'composeApp/build.gradle.kts').read_text(encoding="utf-8")
+        android = re.search(r'versionName\s*=\s*"([^"]+)"', gradle).group(1)
+        android_code = re.search(r'versionCode\s*=\s*(\d+)', gradle).group(1)
+        desktop = re.search(r'packageVersion\s*=\s*"([^"]+)"', gradle).group(1)
+        shared = (ROOT / 'composeApp/src/commonMain/kotlin/ru/mesh/expressive/data/remote/PlatformNetworkAuth.kt').read_text(encoding="utf-8")
+        reported = re.search(r'const val APP_VERSION_NAME\s*=\s*"([^"]+)"', shared).group(1)
+        ios = plistlib.loads((ROOT / 'iosApp/iosApp/Info.plist').read_bytes())
+        self.assertEqual(android, desktop)
+        self.assertEqual(android, reported)
+        self.assertEqual(android, ios["CFBundleShortVersionString"])
+        self.assertEqual(android_code, ios["CFBundleVersion"])
 
     def test_only_real_installers_and_portable_zip(self):
         app = self.root / "composeApp"
