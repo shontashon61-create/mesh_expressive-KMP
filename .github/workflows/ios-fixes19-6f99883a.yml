@@ -1,0 +1,216 @@
+name: Build and verify Mesh 3.0.0 iOS prerelease with 19 fixes
+
+on:
+  push:
+    branches:
+      - build/ios-v300-fixes19-6f99883a
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mesh-ios-v300-fixes19-6f99883a
+  cancel-in-progress: false
+
+env:
+  TAG: ios-3.0.0-fixes19-6f99883a
+  IPA: MeshExpressive-3.0.0-fixes19-6f99883a-ios-arm64.ipa
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  build:
+    if: github.repository == 'shontashon61-create/mesh_expressive-KMP' && github.ref == 'refs/heads/build/ios-v300-fixes19-6f99883a'
+    runs-on: macos-26-intel
+    timeout-minutes: 140
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Verify the integrated application source and release recipe
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^')" = 'e123156f0fc5f1ae68ec442de75e5b1642fa6681'
+          test "$(git rev-parse 'HEAD^^{tree}')" = '90280e1815f7549fcf0f9c0cd5adee731dbf5e34'
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/ios-fixes19-6f99883a.yml'
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          cache-read-only: true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Run Kotlin and packaging regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :composeApp:desktopTest --no-daemon
+          python3 tools/qa/test_release_assets.py -v
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in Path("composeApp/build/test-results/desktopTest").glob("TEST-*.xml")]
+          totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "failures", "errors", "skipped")}
+          assert totals == dict(tests=181, failures=0, errors=0, skipped=0), totals
+          print("181 Kotlin regression tests passed")
+          PY
+
+      - name: Select Xcode 26 and iPhoneOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          for candidate in /Applications/Xcode_26.6.app/Contents/Developer "$(xcode-select -p)" /Applications/Xcode_26*.app/Contents/Developer; do
+            [[ -x "$candidate/usr/bin/xcodebuild" ]] || continue
+            export DEVELOPER_DIR="$candidate"
+            xcodebuild -version | grep -E '^Xcode 26\.' || continue
+            xcrun --sdk iphoneos --show-sdk-version | grep -E '^26\.' || continue
+            xcrun --sdk iphoneos --find clang >/dev/null || continue
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            exit 0
+          done
+          echo 'Xcode 26 with an iPhoneOS 26 SDK is required.' >&2
+          exit 1
+
+      - name: Link ComposeApp Release framework and sync resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILT_PRODUCTS_DIR="$PWD/iosApp/build" CONTENTS_FOLDER_PATH=resources \
+            PLATFORM_NAME=iphoneos ARCHS=arm64 ./gradlew \
+            --max-workers=1 "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=768M -XX:+UseG1GC -Dfile.encoding=UTF-8" \
+            :composeApp:linkReleaseFrameworkIosArm64 :composeApp:syncComposeResourcesForIos --no-daemon
+          test -s composeApp/build/bin/iosArm64/releaseFramework/ComposeApp.framework/ComposeApp
+          test -n "$(find iosApp/build/resources/compose-resources -type f -name '*.ttf' -print -quit)"
+
+      - name: Generate project and archive unsigned iOS app
+        working-directory: iosApp
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          xcodebuild archive -project MeshExpressive.xcodeproj -scheme MeshExpressive \
+            -configuration Release -sdk iphoneos -destination "generic/platform=iOS" \
+            -archivePath "$PWD/build/MeshExpressive.xcarchive" \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify archived bundle, package IPA and check SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ipa/Payload build/release
+          cp -R iosApp/build/MeshExpressive.xcarchive/Products/Applications/MeshExpressive.app build/ipa/Payload/
+          app=build/ipa/Payload/MeshExpressive.app
+          plist_read() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist"; }
+          test "$(plist_read CFBundleIdentifier)" = 'ru.mesh.expressive'
+          test "$(plist_read CFBundleShortVersionString)" = '3.0.0'
+          test "$(plist_read CFBundleVersion)" = '44'
+          test "$(plist_read MinimumOSVersion)" = '15.0'
+          test "$(plist_read CFBundleExecutable)" = 'MeshExpressive'
+          test -x "$app/MeshExpressive"
+          test "$(xcrun lipo -archs "$app/MeshExpressive")" = arm64
+          xcrun vtool -show-build "$app/MeshExpressive" | tee build/ipa/macho.txt
+          grep -Eq '^[[:space:]]*platform (IOS|2)$' build/ipa/macho.txt
+          test ! -f "$app/embedded.mobileprovision"
+          plist_read CFBundleIcons >/dev/null
+          (cd build/ipa && zip -qry "../release/$IPA" Payload)
+          unzip -tq "build/release/$IPA"
+          unzip -Z1 "build/release/$IPA" > build/ipa/entries.txt
+          grep -Fx 'Payload/MeshExpressive.app/Assets.car' build/ipa/entries.txt
+          grep -Fx 'Payload/MeshExpressive.app/MeshExpressive' build/ipa/entries.txt
+          while IFS= read -r resource; do
+            relative="$(printf '%s' "$resource" | sed 's#^iosApp/build/resources/##')"
+            grep -Fx "Payload/MeshExpressive.app/$relative" build/ipa/entries.txt >/dev/null
+          done < <(find iosApp/build/resources/compose-resources -type f)
+          (cd build/release && shasum -a 256 "$IPA" > "$IPA.sha256" && shasum -a 256 -c "$IPA.sha256" && cat "$IPA.sha256")
+
+      - name: Upload the checked IPA and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mesh-ios-fixes19-6f99883a-ipa
+          path: build/release/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.repository == 'shontashon61-create/mesh_expressive-KMP' && github.ref == 'refs/heads/build/ios-v300-fixes19-6f99883a'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the verified build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mesh-ios-fixes19-6f99883a-ipa
+          path: release
+
+      - name: Verify transferred IPA
+        working-directory: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 2
+          sha256sum --check --strict "$IPA.sha256"
+          python3 - <<'PY'
+          import os, plistlib, zipfile
+          with zipfile.ZipFile(os.environ["IPA"]) as z:
+              assert z.testzip() is None
+              assert z.namelist().count("Payload/MeshExpressive.app/Info.plist") == 1
+              p = plistlib.loads(z.read("Payload/MeshExpressive.app/Info.plist"))
+              assert p["CFBundleIdentifier"] == "ru.mesh.expressive"
+              assert p["CFBundleShortVersionString"] == "3.0.0"
+              assert p["CFBundleVersion"] == "44"
+              assert p["MinimumOSVersion"] == "15.0"
+              assert "Payload/MeshExpressive.app/MeshExpressive" in z.namelist()
+              assert "Payload/MeshExpressive.app/embedded.mobileprovision" not in z.namelist()
+          PY
+
+      - name: Create unique draft and publish the verified prerelease
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          Неофициальная тестовая сборка Mesh Expressive 3.0.0 (44) для iPhone и iPad на iOS 15 и новее. Версия внутри приложения прежняя. Новый файл отличается пометкой `fixes19-6f99883a`.
+
+          19 исправлений по результатам повторной проверки:
+
+          - ЦДЗ: в режиме «Только нерешённые» задания сохраняют свои номера. Правка во время отправки не пропадает. Таймер ждёт текущего запроса и предупреждает о черновиках. Правильность ответов ИИ нужно проверять отдельно.
+          - Дневник: обновляются оценки за период и открытая неделя. Если есть занятия в воскресенье, расписание показывает седьмой день. В тетради не нужно заново открывать экран к началу урока.
+          - Файлы и синхронизация: чтение документов перенесено в фон. При запуске убрана лишняя полная загрузка, а проверка оценок через ЕПГУ больше не перезапрашивает всё расписание.
+          - Проверки: 181 тест Kotlin на Desktop и 2 проверки упаковки. Xcode собрал архив для iOS arm64, проверены пакет и SHA-256.
+
+          IPA без подписи. Для обычной установки на iPhone нужна подпись. Запуск на физическом устройстве и вход с реальным аккаунтом МЭШ или ЕПГУ не проверялись.
+          NOTES
+          printf '\nИсходники: %s. [Сборка GitHub Actions](%s/%s/actions/runs/%s).\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> notes.md
+          gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --jq .ref
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" "$IPA" "$IPA.sha256" --draft --prerelease --latest=false \
+            --verify-tag --title 'Mesh Expressive 3.0.0 · iOS · 19 исправлений' --notes-file notes.md
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          mkdir release-download
+          gh release download "$TAG" --pattern "$IPA" --pattern "$IPA.sha256" --dir release-download
+          cmp "$IPA.sha256" "release-download/$IPA.sha256"
+          (cd release-download && sha256sum --check --strict "$IPA.sha256")
+          gh release edit "$TAG" --draft=false --prerelease --latest=false
+          test "$(gh release view "$TAG" --json isDraft,isPrerelease,tagName --jq '[.isDraft,.isPrerelease,.tagName] | @tsv')" = "$(printf 'false\ttrue\t%s' "$TAG")"
+          gh release view "$TAG" --json isDraft,isPrerelease,tagName,url,assets
